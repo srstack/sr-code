@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os/exec"
 	"strconv"
 	"strings"
 	"testing"
@@ -193,6 +194,46 @@ func TestProxyNotReady(t *testing.T) {
 	}
 }
 
+func TestProxyFollowsChildRestart(t *testing.T) {
+	upstream1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, "one")
+	}))
+	p := newTestProcess(upstream1.URL)
+	proxy := httptest.NewServer(p.Handler())
+	defer proxy.Close()
+
+	get := func() string {
+		resp, err := http.Get(proxy.URL + "/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body %q)", resp.StatusCode, body)
+		}
+		return string(body)
+	}
+
+	if got := get(); got != "one" {
+		t.Fatalf("first upstream body = %q, want %q", got, "one")
+	}
+
+	// The supervisor restarts a crashed child on a fresh port; the proxy,
+	// built once at startup, must follow it instead of staying on the dead
+	// port (which surfaced as a 502 "not ready").
+	upstream1.Close()
+	upstream2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, "two")
+	}))
+	defer upstream2.Close()
+	p.childURL.Store(upstream2.URL)
+
+	if got := get(); got != "two" {
+		t.Fatalf("body after restart = %q, want %q", got, "two")
+	}
+}
+
 func TestProxyWebSocketUpgrade(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/ws" {
@@ -371,4 +412,39 @@ func parseBasic(h string) (user, pass string, ok bool) {
 	}
 	u, p, found := strings.Cut(string(raw), ":")
 	return u, p, found
+}
+
+// The path bootstrap must preserve native constructor constants. Otherwise
+// socket?.readyState === WebSocket.OPEN is true before a socket exists.
+func TestBootstrapPreservesStreamConstructors(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node is needed to execute the browser bootstrap")
+	}
+	script := `const assert = require('node:assert/strict');
+const vm = require('node:vm');
+class Socket { static CONNECTING=0; static OPEN=1; static CLOSING=2; static CLOSED=3; constructor(url, protocols) { this.url=url; this.protocols=protocols; } }
+class Events { static CONNECTING=0; static OPEN=1; static CLOSED=2; constructor(url, options) { this.url=url; this.options=options; } }
+const context = {URL, Request, WebSocket:Socket, EventSource:Events,
+ location:{href:'https://usher.test/embed/dsh/',origin:'https://usher.test'},
+ XMLHttpRequest:class {open(){}}, history:{pushState(){},replaceState(){}}};
+context.window=context;
+vm.runInNewContext(` + strconv.Quote(string(BootstrapJS("/embed/dsh"))) + `,context);
+for (const name of ['CONNECTING','OPEN','CLOSING','CLOSED']) assert.equal(context.WebSocket[name],Socket[name],name);
+for (const name of ['CONNECTING','OPEN','CLOSED']) assert.equal(context.EventSource[name],Events[name],name);
+assert.notEqual(undefined,context.WebSocket.OPEN,'an absent socket must not look open');
+const socket = new context.WebSocket('wss://usher.test/api/stream',['rpc']);
+assert.ok(socket instanceof Socket);
+assert.ok(socket instanceof context.WebSocket);
+assert.equal(socket.url,'wss://usher.test/embed/dsh/api/stream');
+assert.deepEqual(socket.protocols,['rpc']);
+const events = new context.EventSource('/plugins/events',{withCredentials:true});
+assert.ok(events instanceof Events);
+assert.ok(events instanceof context.EventSource);
+assert.equal(events.url,'/embed/dsh/plugins/events');
+assert.equal(events.options.withCredentials,true);
+`
+	if out, err := exec.Command(node, "-e", script).CombinedOutput(); err != nil {
+		t.Fatalf("bootstrap stream constructors: %v\n%s", err, out)
+	}
 }

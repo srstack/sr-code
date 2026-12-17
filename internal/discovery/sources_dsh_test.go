@@ -2,6 +2,7 @@ package discovery
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -170,6 +171,79 @@ func TestDshSource_TitleFallback(t *testing.T) {
 		`{"rows":{"title":{"ver":1,"seq":3,"val":{"title":"object title"}}}}`)
 	if got := s.cachedTitle(dshUUID2); got != "object title" {
 		t.Errorf("cachedTitle(object val) = %q, want 'object title'", got)
+	}
+}
+
+func TestDshSource_SkipsBlankRootSession(t *testing.T) {
+	home := t.TempDir()
+	sessionsDir := filepath.Join(home, "sessions")
+	blankDir := filepath.Join(sessionsDir, "--tmp-proj--", dshUUID2)
+	blankPath := writeDshLog(t, blankDir, "session.v4.jsonl", false,
+		`{"type":"session","version":4,"id":"`+dshUUID2+`","createdAt":1789064460603,"cwd":"/tmp/proj","isSeeded":false,"delegationDepth":0,"agentPreset":"standard"}`,
+		`{"type":"permission/preset","seq":0,"time":1789064460604,"data":{"preset":"workspace-write"}}`,
+		`{"type":"sandbox/mode","seq":1,"time":1789064460604,"data":{"mode":"workspace-write"}}`,
+	)
+	writeDshLog(t, filepath.Join(sessionsDir, "--tmp-proj--", dshUUID1), "session.v4.jsonl", false,
+		`{"type":"session","version":4,"id":"`+dshUUID1+`","createdAt":1789064460603,"cwd":"/tmp/proj","isSeeded":false,"delegationDepth":0,"agentPreset":"standard"}`,
+		dshUserMessage("real session"))
+
+	src := NewDshSource(sessionsDir)
+	if _, err := src.ReadMeta(blankPath); !errors.Is(err, ErrSkipSession) {
+		t.Fatalf("blank ReadMeta error = %v, want ErrSkipSession", err)
+	}
+	d, err := NewMulti(slog.New(slog.NewTextHandler(io.Discard, nil)), src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.watcher.Close() })
+	if err := d.scan(); err != nil {
+		t.Fatal(err)
+	}
+	roots := d.List()
+	if len(roots) != 1 || roots[0].ID != dshUUID1 {
+		t.Fatalf("List = %+v, want only real session %s", roots, dshUUID1)
+	}
+	if _, ok := d.Get(dshUUID2); ok {
+		t.Errorf("blank session %s still discoverable", dshUUID2)
+	}
+}
+
+// TestDshSource_ExternalArchive proves dsh's workspace.json archivedSessionIds
+// feed the source's external archive lookup, update live on rewrite, and keep
+// the last good snapshot across a malformed write.
+func TestDshSource_ExternalArchive(t *testing.T) {
+	home := t.TempDir()
+	sessionsDir := filepath.Join(home, "sessions")
+	wsPath := filepath.Join(home, "storages", "workspace.json")
+	writeFile(t, wsPath, `{"global":{"archivedSessionIds":["`+dshUUID1+`","`+dshUUID2+`"]}}`)
+
+	src := NewDshSource(sessionsDir)
+	if !src.IsExternallyArchived(dshUUID1) || !src.IsExternallyArchived(dshUUID2) {
+		t.Fatalf("archived ids not reported: %v %v",
+			src.IsExternallyArchived(dshUUID1), src.IsExternallyArchived(dshUUID2))
+	}
+	if src.IsExternallyArchived(dshUUID3) {
+		t.Errorf("unarchived id reported as archived")
+	}
+
+	writeFile(t, wsPath, `{"global":{"archivedSessionIds":["`+dshUUID2+`"]}}`)
+	if src.IsExternallyArchived(dshUUID1) {
+		t.Errorf("unarchived id still reported after workspace.json rewrite")
+	}
+	if !src.IsExternallyArchived(dshUUID2) {
+		t.Errorf("remaining archived id lost after workspace.json rewrite")
+	}
+
+	writeFile(t, wsPath, `{not json`)
+	if !src.IsExternallyArchived(dshUUID2) {
+		t.Errorf("malformed workspace.json dropped last good archive snapshot")
+	}
+
+	if err := os.Remove(wsPath); err != nil {
+		t.Fatal(err)
+	}
+	if src.IsExternallyArchived(dshUUID2) {
+		t.Errorf("missing workspace.json should mean no external archives")
 	}
 }
 

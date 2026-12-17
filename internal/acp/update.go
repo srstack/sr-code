@@ -19,6 +19,10 @@ type Update struct {
 	Status     string          `json:"status"` // pending | in_progress | completed | failed
 	RawInput   json.RawMessage `json:"rawInput"`
 
+	// usage_update carries context occupancy (used / size tokens).
+	Used int64 `json:"used"`
+	Size int64 `json:"size"`
+
 	// kiro session_info_update carries context usage under _meta.
 	Meta json.RawMessage `json:"_meta"`
 }
@@ -65,11 +69,13 @@ func (u *Update) ToolOutputText() string {
 	return out
 }
 
-// ContextUsagePct extracts kiro's _meta.kiro.contextUsage.usagePercentage.
+// ContextUsagePct extracts kiro's _meta.kiro.contextUsage.usagePercentage
+// (v2 layout) or _meta.kiro.usagePercentage (v3 session_info_update).
 func (u Update) ContextUsagePct() float64 {
 	var m struct {
 		Kiro struct {
-			ContextUsage struct {
+			UsagePercentage float64 `json:"usagePercentage"`
+			ContextUsage    struct {
 				UsagePercentage float64 `json:"usagePercentage"`
 			} `json:"contextUsage"`
 		} `json:"kiro"`
@@ -77,5 +83,8 @@ func (u Update) ContextUsagePct() float64 {
 	if json.Unmarshal(u.Meta, &m) != nil {
 		return 0
 	}
-	return m.Kiro.ContextUsage.UsagePercentage
+	if m.Kiro.ContextUsage.UsagePercentage > 0 {
+		return m.Kiro.ContextUsage.UsagePercentage
+	}
+	return m.Kiro.UsagePercentage
 }

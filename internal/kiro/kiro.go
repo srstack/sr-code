@@ -81,10 +81,9 @@ func (r *Runtime) acpArgs(id string) []string {
 	if isV3(id) {
 		return []string{"acp", "--agent-engine", "v3", "--auth-method", "cli"}
 	}
-	// Legacy (v2 engine): --auth-method is a v3-only flag; the v2 ACP process
-	// misbehaves with it (loads fine, then prompts return instantly without
-	// touching the transcript).
-	return []string{"acp"}
+	// Legacy (v2 engine): name the harness explicitly (Kiro 3.x defaults new
+	// ACP clients to v3), and omit v3-only --auth-method.
+	return []string{"acp", "--agent-engine", "v2"}
 }
 
 // spawnWorker starts a kiro ACP child for cwd.
@@ -173,7 +172,8 @@ func (r *Runtime) Start(ctx context.Context, req backend.StartRequest) (string, 
 	if err != nil {
 		return "", nil, err
 	}
-	id, err := w.conn.SessionNew(ctx, req.Cwd)
+	meta := kiroSessionMeta(req.Model)
+	id, err := w.conn.SessionNewWithMeta(ctx, req.Cwd, meta)
 	if err != nil || id == "" {
 		w.conn.Close()
 		if err == nil {
@@ -186,7 +186,57 @@ func (r *Runtime) Start(ctx context.Context, req backend.StartRequest) (string, 
 	r.workers[id] = w
 	r.evictIdleLocked()
 	r.mu.Unlock()
-	return id, r.runTurn(ctx, w, req.Prompt, req.Model, true), nil
+	return id, r.runTurn(ctx, w, req.Prompt, true), nil
+}
+
+// kiroSessionMeta builds v3 session/new _meta.kiro initial selection from
+// usher's model[#effort] reference.
+func kiroSessionMeta(model string) map[string]any {
+	modelName, effort, _ := strings.Cut(model, "#")
+	if modelName == "default" {
+		modelName = ""
+	}
+	kiro := map[string]any{}
+	if modelName != "" {
+		kiro["modelId"] = modelName
+	}
+	if effort != "" {
+		kiro["effortLevel"] = effort
+	}
+	if len(kiro) == 0 {
+		return nil
+	}
+	return map[string]any{"kiro": kiro}
+}
+
+// applyModel selects a per-turn model/effort through the ACP generation's
+// supported config channel.
+func (r *Runtime) applyModel(ctx context.Context, w *worker, model string) {
+	if model == "" || model == "default" {
+		return
+	}
+	modelName, effort, _ := strings.Cut(model, "#")
+	if modelName == "default" {
+		modelName = ""
+	}
+	if isV3(w.id) {
+		if modelName != "" {
+			if err := w.conn.SessionSetConfigOption(ctx, w.id, "model", modelName); err != nil {
+				r.logger.Warn("kiro set model failed; sending with current", "session", w.id, "model", modelName, "err", err)
+			}
+		}
+		if effort != "" {
+			if err := w.conn.SessionSetConfigOption(ctx, w.id, "effortLevel", effort); err != nil {
+				r.logger.Warn("kiro set effort failed; sending with current", "session", w.id, "effort", effort, "err", err)
+			}
+		}
+		return
+	}
+	if modelName != "" {
+		if err := w.conn.SessionSetModel(ctx, w.id, modelName); err != nil {
+			r.logger.Warn("kiro set model failed; sending with current", "session", w.id, "model", modelName, "err", err)
+		}
+	}
 }
 
 func (r *Runtime) Send(ctx context.Context, id, prompt, cwd string) (<-chan backend.Event, error) {
@@ -198,11 +248,12 @@ func (r *Runtime) SendWithModel(ctx context.Context, id, prompt, cwd, model stri
 	if err != nil {
 		return nil, err
 	}
-	return r.runTurn(ctx, w, prompt, model, false), nil
+	r.applyModel(ctx, w, model)
+	return r.runTurn(ctx, w, prompt, false), nil
 }
 
 // runTurn executes one prompt and streams display events until it ends.
-func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt, model string, fresh bool) <-chan backend.Event {
+func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh bool) <-chan backend.Event {
 	out := make(chan backend.Event, 64)
 	r.mu.Lock()
 	w.busy = true
@@ -299,14 +350,17 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt, model string, 
 	return out
 }
 
-// emitRuntime reports context occupancy for the turn.
+// emitRuntime reports the session's model/effort and context occupancy for
+// the turn.
 func (r *Runtime) emitRuntime(out chan<- backend.Event, ctx context.Context, id string, usagePct float64) {
-	if usagePct <= 0 {
+	model, effort := r.runtimeOf(id)
+	if model == "" && effort == "" && usagePct <= 0 {
 		return
 	}
-	model := r.modelOf(id)
-	rt := core.SessionRuntime{Model: model, ContextWindow: r.models.ContextWindow(ctx, model)}
-	rt.ContextTokens = int64(usagePct / 100 * float64(rt.ContextWindow))
+	rt := core.SessionRuntime{Model: model, Effort: effort, ContextWindow: r.models.ContextWindow(ctx, model)}
+	if usagePct > 0 {
+		rt.ContextTokens = int64(usagePct / 100 * float64(rt.ContextWindow))
+	}
 	raw, _ := json.Marshal(rt)
 	select {
 	case out <- backend.Event{Type: backend.EventRuntime, Raw: raw}:
@@ -414,29 +468,29 @@ func (r *Runtime) handleServerRequest(w *worker, reqID int64, m acp.ServerReques
 	})
 }
 
-// modelOf reads the session's model from session.json (v3); legacy sessions
-// carry it in the sidecar's rts_model_state.
-func (r *Runtime) modelOf(id string) string {
+// runtimeOf reads the session's model/effort from session.json (v3); legacy
+// sessions carry the model in the sidecar's rts_model_state.
+func (r *Runtime) runtimeOf(id string) (model, effort string) {
 	p := r.locate(id)
 	if p == "" {
-		return ""
+		return "", ""
 	}
 	if !isV3(id) {
 		raw, err := os.ReadFile(strings.TrimSuffix(p, ".jsonl") + ".json")
 		if err != nil {
-			return ""
+			return "", ""
 		}
 		var sc legacySidecar
 		if json.Unmarshal(raw, &sc) == nil {
-			return sc.SessionState.RtsModelState.ModelInfo.ModelID
+			return sc.SessionState.RtsModelState.ModelInfo.ModelID, ""
 		}
-		return ""
+		return "", ""
 	}
 	s, err := readSessionJSON(filepath.Dir(p))
 	if err != nil {
-		return ""
+		return "", ""
 	}
-	return s.ModelID
+	return s.ModelID, s.Meta.Kiro.EffortLevel
 }
 
 // cwdFor returns the cwd recorded for a session ("" when unknown; the worker

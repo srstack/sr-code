@@ -8,6 +8,7 @@ package discovery
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -135,6 +136,21 @@ func (d *Discovery) addWatches() error {
 // this so the id resolves immediately instead of racing the watcher.
 func (d *Discovery) Upsert(path string) { d.upsert(path) }
 
+// IsExternallyArchived reports whether a source's native metadata marks id as
+// archived (e.g. dsh's workspace.json). It is read on demand so changes made
+// in the native UI take effect without a usher restart.
+func (d *Discovery) IsExternallyArchived(id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, s := range d.sources {
+		if ea, ok := s.(ExternalArchiver); ok && ea.IsExternallyArchived(id) {
+			return true
+		}
+	}
+	return false
+}
+
 // upsert reads and caches a jsonl file's metadata. Known sessions are re-read
 // when the file changes so cumulative usage stays current in the projection.
 func (d *Discovery) upsert(path string) {
@@ -157,12 +173,10 @@ func (d *Discovery) upsert(path string) {
 	d.mu.RUnlock()
 
 	if known {
-		// opencode v1 and v2 share the ses_ id space with independent native
-		// stores, and each store's sync mirrors into its own tree — the same
-		// id can have a file per source. The binding follows the newest file,
-		// so the transcript (and send routing, via Backend) tracks whichever
-		// CLI is actually being driven; events from an older mirror are
-		// ignored entirely so they can't contaminate the cached metadata.
+		// If two mirrors ever report the same id, the binding follows the
+		// newest file so the transcript (and send routing, via Backend) tracks
+		// the active copy; events from an older mirror are ignored entirely so
+		// they can't contaminate the cached metadata.
 		if bound != "" && path != bound {
 			if bfi, statErr := os.Stat(bound); statErr == nil && !info.ModTime().After(bfi.ModTime()) {
 				return
@@ -207,7 +221,11 @@ func (d *Discovery) upsert(path string) {
 				}
 			}
 		}
-		if meta, err := src.ReadMeta(path); err == nil {
+		meta, err := src.ReadMeta(path)
+		if errors.Is(err, ErrSkipSession) {
+			return
+		}
+		if err == nil {
 			// Claude's status-line callback is the authoritative source for the
 			// context window because it includes the effective max — a later
 			// fsnotify scan must not erase a captured window. That guard
@@ -262,6 +280,9 @@ func (d *Discovery) upsert(path string) {
 	}
 
 	meta, err := src.ReadMeta(path)
+	if errors.Is(err, ErrSkipSession) {
+		return
+	}
 	if err != nil {
 		d.logger.Warn("read session meta", "path", path, "err", err)
 		return

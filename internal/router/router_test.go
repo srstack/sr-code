@@ -681,6 +681,37 @@ func newReadOnlyTestRouter(t *testing.T) (r *Router, dshID, claudeID string) {
 	return r, dshID, claudeID
 }
 
+// TestDshExternalArchive proves dsh's own archive metadata hides the session
+// in usher without requiring a matching local sessionmeta decision.
+func TestDshExternalArchive(t *testing.T) {
+	r, dshID, claudeID := newReadOnlyTestRouter(t)
+	path, ok := r.discovery.Path(dshID)
+	if !ok {
+		t.Fatalf("no path for %s", dshID)
+	}
+	sessionsDir := filepath.Dir(filepath.Dir(filepath.Dir(path)))
+	wsPath := filepath.Join(filepath.Dir(sessionsDir), "storages", "workspace.json")
+	if err := os.MkdirAll(filepath.Dir(wsPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(wsPath, []byte(`{"global":{"archivedSessionIds":["`+dshID+`"]}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if !r.IsArchived(dshID) {
+		t.Errorf("dsh session archived in workspace.json is not archived in usher")
+	}
+	if r.IsArchived(claudeID) {
+		t.Errorf("unrelated claude session marked archived")
+	}
+
+	// Local archive decisions for other backends still work.
+	r.Archive(claudeID)
+	if !r.IsArchived(claudeID) {
+		t.Errorf("local archive decision lost")
+	}
+}
+
 // TestReadOnlyBackend proves a transcript-only backend is safe for reads and
 // fails cleanly (never panics) on writes.
 func TestReadOnlyBackend(t *testing.T) {

@@ -18,6 +18,11 @@ type sessionJSON struct {
 	LastModifiedAt time.Time `json:"lastModifiedAt"`
 	ModelID        string    `json:"modelId"`
 	Status         string    `json:"status"`
+	Meta           struct {
+		Kiro struct {
+			EffortLevel string `json:"effortLevel"`
+		} `json:"kiro"`
+	} `json:"_meta"`
 }
 
 func readSessionJSON(dir string) (sessionJSON, error) {

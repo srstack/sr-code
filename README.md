@@ -105,7 +105,8 @@ most common:
 | `--pi-args` | empty | Extra flags passed to spawned pi RPC workers. |
 | `--dsh` | `dsh` | dsh binary for the embedded DeepSeek Harness UI; empty disables. |
 | `--dsh-port` | `7781` | usher-side port for the embedded dsh UI; `0` disables. |
-| `--opencode-web-port` | `7782` | usher-side port for the embedded OpenCode web UI (reuses the `--opencode` binary); `0` disables. |
+| `--opencode2` | `opencode2` | OpenCode 2 executable for the backend and embedded web UI; empty disables. |
+| `--opencode-web-port` | `7782` | usher-side port for the embedded OpenCode web UI (uses `--opencode2`); `0` disables. |
 | `--kimi` | empty | Moonshot kimi-cli binary for the embedded Kimi Code web UI; off by default. |
 | `--kimi-port` | `7783` | usher-side port for the embedded Kimi Code UI; `0` disables. |
 | `--kiro` | `kiro-cli` | kiro-cli executable (Kiro v3 backend); the backend auto-enables when its session dir exists. |

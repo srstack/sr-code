@@ -453,8 +453,6 @@ export const BACKEND_MARKS = {
   pi: '<path fill="currentColor" fill-rule="evenodd" d="M4.96 4.96H15.52V12H12V15.52H8.48V19.04H4.96Z'
     + 'M8.48 8.48V12H12V8.48Z"/>'
     + '<path fill="currentColor" d="M15.52 12H19.04V19.04H15.52Z"/>',
-  opencode: '<path d="M12 3.2 19.6 7.6v8.8L12 20.8 4.4 16.4V7.6L12 3.2Z" fill="none" stroke="currentColor" stroke-width="2"/>'
-    + '<path d="M9.25 9.3 6.85 12l2.4 2.7M14.75 9.3l2.4 2.7-2.4 2.7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>',
   opencode2: '<path d="M12 3.2 19.6 7.6v8.8L12 20.8 4.4 16.4V7.6L12 3.2Z" fill="none" stroke="currentColor" stroke-width="2"/>'
     + '<path d="M9.25 9.3 6.85 12l2.4 2.7M14.75 9.3l2.4 2.7-2.4 2.7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>'
     + '<circle cx="12" cy="12" r="1.6" fill="currentColor"/>',

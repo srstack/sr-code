@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/nexustar/usher/internal/codexrollout"
@@ -27,20 +28,100 @@ type DshSource struct {
 	root          string // <dsh-home>/sessions
 	cacheDir      string // <dsh-home>/storages/session_projcache/sessions
 	quarantineDir string // <dsh-home>/quarantine
+	archived      *dshArchiveCache
 }
 
 // NewDshSource builds a source over dsh's sessions dir; the projection cache
-// (fast title path) sits at the sibling storages/ tree of the same DSH_HOME.
+// (fast title path) and the workspace archive set sit at the sibling storages/
+// tree of the same DSH_HOME.
 func NewDshSource(sessionsDir string) DshSource {
+	dshHome := filepath.Dir(sessionsDir)
 	return DshSource{
 		root:          sessionsDir,
-		cacheDir:      filepath.Join(filepath.Dir(sessionsDir), "storages", "session_projcache", "sessions"),
-		quarantineDir: filepath.Join(filepath.Dir(sessionsDir), "quarantine"),
+		cacheDir:      filepath.Join(dshHome, "storages", "session_projcache", "sessions"),
+		quarantineDir: filepath.Join(dshHome, "quarantine"),
+		archived:      &dshArchiveCache{path: filepath.Join(dshHome, "storages", "workspace.json")},
 	}
 }
 
 func (s DshSource) Backend() string { return "dsh" }
 func (s DshSource) Root() string    { return s.root }
+
+// IsExternallyArchived reports whether dsh has archived sessionID in its
+// workspace store. The archive set is cached by file stat so listing hundreds
+// of sessions doesn't reparse workspace.json per session.
+func (s DshSource) IsExternallyArchived(sessionID string) bool {
+	return s.archived.contains(sessionID)
+}
+
+// dshArchiveCache caches global.archivedSessionIds from dsh's workspace.json,
+// refreshing whenever the file's size or mtime changes (dsh writes it
+// atomically via rename on archive/unarchive).
+type dshArchiveCache struct {
+	path string
+
+	mu      sync.Mutex
+	loaded  bool
+	modTime time.Time
+	size    int64
+	ids     map[string]struct{}
+}
+
+func (c *dshArchiveCache) contains(id string) bool {
+	if c == nil || id == "" {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	info, err := os.Stat(c.path)
+	if err != nil {
+		c.loaded = false
+		c.ids = nil
+		return false
+	}
+	if c.loaded && info.ModTime().Equal(c.modTime) && info.Size() == c.size {
+		_, ok := c.ids[id]
+		return ok
+	}
+	ids, err := readDshArchivedIDs(c.path)
+	if err != nil {
+		// Keep the last good snapshot across a transient read/parse failure;
+		// only a genuinely unreadable file on first load yields empty.
+		if c.loaded {
+			_, ok := c.ids[id]
+			return ok
+		}
+		return false
+	}
+	c.ids = ids
+	c.modTime = info.ModTime()
+	c.size = info.Size()
+	c.loaded = true
+	_, ok := c.ids[id]
+	return ok
+}
+
+func readDshArchivedIDs(path string) (map[string]struct{}, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var ws struct {
+		Global struct {
+			ArchivedSessionIDs []string `json:"archivedSessionIds"`
+		} `json:"global"`
+	}
+	if err := json.Unmarshal(data, &ws); err != nil {
+		return nil, err
+	}
+	ids := make(map[string]struct{}, len(ws.Global.ArchivedSessionIDs))
+	for _, id := range ws.Global.ArchivedSessionIDs {
+		if id != "" {
+			ids[id] = struct{}{}
+		}
+	}
+	return ids, nil
+}
 
 // dshGenRe matches dsh generation files: session.v3.jsonl or
 // session.v3.jsonl.zstd. A deployment uses one compression form consistently.
@@ -143,8 +224,17 @@ func (s DshSource) ReadMeta(path string) (core.SessionMeta, error) {
 	// Title: dsh's projection cache (last-wins session/title events) is the
 	// cheap path; scanning whole logs for titles is too expensive for listing.
 	// Fall back to the first real user message near the head of the log.
-	if meta.Title = s.cachedTitle(s.SessionID(path)); meta.Title == "" {
-		meta.Title = dshFirstUserMessage(sc)
+	meta.Title = s.cachedTitle(s.SessionID(path))
+	started := meta.Title != ""
+	if meta.Title == "" {
+		meta.Title, started = dshHeadInfo(sc)
+	}
+	// dsh leaves an unstarted blank session behind when the user opens New
+	// Session and leaves without prompting (only policy/mode events, no turn
+	// or message). It is hidden in dsh's own session tree; don't list it as
+	// an untitled residual here either. Subagent header-only fixtures stay.
+	if !started && !meta.IsSubagent {
+		return meta, ErrSkipSession
 	}
 	return meta, nil
 }
@@ -228,10 +318,11 @@ func (s DshSource) cachedTitle(id string) string {
 // first real user message, cheap enough for listing.
 const dshTitleScanLimit = 64 * 1024
 
-// dshFirstUserMessage scans the event stream (already positioned past the
-// header) for the first user-typed message and returns its first text block,
-// truncated. "" when none appears within the scan limit.
-func dshFirstUserMessage(sc *bufio.Scanner) string {
+// dshHeadInfo scans the event stream (already positioned past the header) for
+// the first user-typed message title and whether the session has any
+// conversation activity yet. Blank dsh sessions contain only policy/mode
+// metadata events and yield started=false.
+func dshHeadInfo(sc *bufio.Scanner) (title string, started bool) {
 	scanned := 0
 	for sc.Scan() {
 		line := sc.Bytes()
@@ -239,7 +330,11 @@ func dshFirstUserMessage(sc *bufio.Scanner) string {
 		if scanned > dshTitleScanLimit {
 			break
 		}
-		if !bytes.Contains(line, []byte(`"user/message"`)) {
+		candidate := bytes.Contains(line, []byte(`"user/message"`)) ||
+			bytes.Contains(line, []byte(`"assistant/message"`)) ||
+			bytes.Contains(line, []byte(`"turn/start"`)) ||
+			bytes.Contains(line, []byte(`"agent/inbox/spliced"`))
+		if !candidate {
 			continue
 		}
 		var ev struct {
@@ -257,16 +352,23 @@ func dshFirstUserMessage(sc *bufio.Scanner) string {
 		if err := json.Unmarshal(line, &ev); err != nil {
 			continue
 		}
-		if ev.Type != "user/message" || ev.Data.Source.Kind != "user" {
-			continue
-		}
-		for _, c := range ev.Data.Content {
-			if c.Type == "text" && c.Text != "" {
-				return truncateRunes(c.Text, 80)
+		switch ev.Type {
+		case "assistant/message", "turn/start", "agent/inbox/spliced":
+			started = true
+		case "user/message":
+			started = true
+			if title != "" || ev.Data.Source.Kind != "user" {
+				continue
+			}
+			for _, c := range ev.Data.Content {
+				if c.Type == "text" && c.Text != "" {
+					title = truncateRunes(c.Text, 80)
+					break
+				}
 			}
 		}
 	}
-	return ""
+	return title, started
 }
 
 // truncateRunes shortens s to n runes, mirroring jsonl's title convention.

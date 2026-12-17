@@ -269,14 +269,19 @@ export async function showNewSession(prefillCwd) {
   // The default row names the backend's actual default model when the server
   // knows it (codex config, opencode2's /api/model/default) — never a bare
   // "default" when the real thing is knowable.
-  const defaultRowLabel = (backend, choices) => {
+  const defaultChoiceId = (backend, choices) => {
     const def = modelDefaults[backend];
+    if (def) return def;
+    if (backend === 'codex' && choices.length && choices[0].id !== 'default') {
+      return choices[0].id;
+    }
+    return '';
+  };
+  const defaultRowLabel = (backend, choices) => {
+    const def = defaultChoiceId(backend, choices);
     if (def) {
       const hit = choices.find(m => m.id === def);
       return (hit && (hit.display_name || hit.id)) || def;
-    }
-    if (backend === 'codex' && choices.length && choices[0].id !== 'default') {
-      return choices[0].display_name || choices[0].id;
     }
     return 'Default';
   };
@@ -285,13 +290,16 @@ export async function showNewSession(prefillCwd) {
     const backend = backendDD.getValue();
     const models = modelCatalogs[backend] || [];
     const choices = models.length ? models : [{id: 'default', display_name: 'Default'}];
+    const defaultId = defaultChoiceId(backend, choices);
+    const opts = [
+      { id: 'default', label: defaultRowLabel(backend, choices) },
+      ...choices.filter(m => m.id !== 'default' && m.id !== defaultId)
+        .map(m => ({ id: m.id, label: m.display_name || m.id })),
+    ];
     let saved = '';
     try { saved = localStorage.getItem('usher.newModel.' + backend) || ''; } catch {/* private mode */}
-    modelDD.setOptions([
-      { id: 'default', label: defaultRowLabel(backend, choices) },
-      ...choices.filter(m => m.id !== 'default').map(m => ({ id: m.id, label: m.display_name || m.id })),
-    ]);
-    if (saved && choices.some(o => o.id === saved)) {
+    modelDD.setOptions(opts);
+    if (saved && opts.some(o => o.id === saved)) {
       modelDD.setValue(saved);
     } else {
       modelDD.setValue('default');
@@ -537,12 +545,13 @@ export async function showDetail(id) {
   if (epoch !== detailEpoch) return; // superseded before we wired the streams
 
   // Per-turn model override. Codex re-resumes its thread on a model change;
-  // claude/opencode pass it per invocation. Choice persists per session.
+  // claude/opencode2 pass it per invocation. Choice persists per session.
   let sessionModel = null;
   let followSessionModel = null;
   let sessionEffort = null;
   let effectiveModelId = () => '';
-  if (sess.backend === 'claude' || sess.backend === 'opencode' || sess.backend === 'opencode2' || sess.backend === 'codex' || sess.backend === 'kiro') {
+  let effectiveEffort = () => '';
+  if (sess.backend === 'claude' || sess.backend === 'opencode2' || sess.backend === 'codex' || sess.backend === 'kiro') {
     const mount = document.getElementById('model-mount');
     if (mount) {
       sessionModel = makeDropdown({
@@ -574,15 +583,21 @@ export async function showDetail(id) {
       const updateSummary = () => {
         if (!summaryEl) return;
         const label = sessionModel.getDisplayLabel ? sessionModel.getDisplayLabel() : '';
-        const effort = sessionEffort && effortRow && !effortRow.hidden ? sessionEffort.getValue() : '';
+        const effort = effectiveEffort();
         const text = label + (effort ? ' · ' + effort : '');
         summaryEl.textContent = text || 'model';
       };
       let catalogChoices = [];
       let restingName = (sess.runtime && sess.runtime.model) || '';
       let restingId = (sess.runtime && sess.runtime.model) || '';
+      let restingEffort = (sess.runtime && sess.runtime.effort) || '';
       const baseOf = (m) => { const i = String(m || '').indexOf('#'); return i < 0 ? String(m || '') : String(m).slice(0, i); };
       const variantOf = (m) => { const i = String(m || '').indexOf('#'); return i < 0 ? '' : String(m).slice(i + 1); };
+      const displayNameOf = (mid) => {
+        const base = baseOf(mid);
+        const hit = catalogChoices.find(m => m.id === base);
+        return (hit && (hit.display_name || hit.id)) || '';
+      };
       // The id the next send would run as: explicit override wins, else the
       // session's live/default model.
       effectiveModelId = () => {
@@ -590,6 +605,10 @@ export async function showDetail(id) {
         if (override) return override;
         return restingId;
       };
+      // The effort the next send would use; hidden (empty) when the effective
+      // model exposes no effort levels.
+      effectiveEffort = () => (sessionEffort && effortRow && !effortRow.hidden)
+        ? (sessionEffort.getValue() || '') : '';
       const renderEffort = () => {
         if (!sessionEffort) return;
         const base = baseOf(effectiveModelId());
@@ -602,7 +621,7 @@ export async function showDetail(id) {
         if (effortRow) effortRow.hidden = false;
         let saved = '';
         try { saved = localStorage.getItem('usher.sessionEffort.' + id) || ''; } catch {/* private mode */}
-        const current = variantOf(effectiveModelId()) || saved;
+        const current = variantOf(effectiveModelId()) || saved || restingEffort;
         sessionEffort.setOptions([
           { id: '', label: 'auto' },
           ...levels.map(l => ({ id: l, label: l })),
@@ -610,21 +629,29 @@ export async function showDetail(id) {
         sessionEffort.setValue(levels.includes(current) ? current : '');
       };
       const buildOpts = () => {
+        const restingBase = baseOf(restingId);
         const opts = [
           { id: '', label: restingName || 'Default' },
-          ...catalogChoices.filter(m => m.id !== 'default').map(m => ({ id: m.id, label: m.display_name || m.id })),
+          ...catalogChoices.filter(m => m.id !== 'default' && m.id !== restingBase)
+            .map(m => ({ id: m.id, label: m.display_name || m.id })),
         ];
         let current = '';
         try { current = localStorage.getItem('usher.sessionModel.' + id) || ''; } catch {/* private mode */}
-        if (current && !opts.some(o => o.id === current)) opts.push({ id: current, label: current });
+        if (current && current !== restingBase && !opts.some(o => o.id === current)) {
+          opts.push({ id: current, label: displayNameOf(current) || current });
+        }
         return opts;
       };
-      // Live-follow the session's model at resting state: after a turn the
-      // runtime event names the model that actually ran.
-      followSessionModel = (model) => {
-        if (!model || (sessionModel.getValue() || '') !== '') return;
-        restingName = model;
-        restingId = model;
+      // Live-follow the session's model/effort at resting state: after a turn
+      // the runtime event names what actually ran.
+      followSessionModel = (model, effort) => {
+        if ((sessionModel.getValue() || '') !== '') return;
+        if (effort) restingEffort = effort;
+        if (model) {
+          restingId = model;
+          restingName = displayNameOf(model) || model;
+        }
+        if (!model && !effort) return;
         sessionModel.setOptions(buildOpts());
         sessionModel.setValue('');
         renderEffort();
@@ -633,21 +660,22 @@ export async function showDetail(id) {
       loadModelCatalogs().then(data => {
         catalogChoices = (data.models || {})[sess.backend] || [];
         // The resting (non-override) state shows the model the session is
-        // actually running — falling back to the backend's named default —
-        // instead of a bare "Default" that says nothing.
-        if (!restingName) {
+        // actually running — named by the catalog when known, falling back to
+        // the backend's default — instead of a bare "Default".
+        if (restingId) {
+          restingName = displayNameOf(restingId) || restingName || restingId;
+        } else if (!restingName) {
           const def = (data.defaults || {})[sess.backend] || '';
-          const defHit = def && catalogChoices.find(m => m.id === def);
-          restingName = (defHit && (defHit.display_name || defHit.id)) || def
-            || ((sess.backend === 'codex' && catalogChoices.length && catalogChoices[0].id !== 'default')
-              ? (catalogChoices[0].display_name || catalogChoices[0].id) : '');
-          restingId = def || (sess.backend === 'codex' && catalogChoices.length ? catalogChoices[0].id : '');
+          restingId = def || ((sess.backend === 'codex' && catalogChoices.length && catalogChoices[0].id !== 'default')
+            ? catalogChoices[0].id : '');
+          restingName = displayNameOf(restingId) || restingId || '';
         }
         // The dropdown is an OVERRIDE control: its resting state follows the
         // session's live model (above); only an explicit user pick
         // (persisted) changes what's sent.
         let current = '';
         try { current = localStorage.getItem('usher.sessionModel.' + id) || ''; } catch {/* private mode */}
+        if (current && current === baseOf(restingId)) current = '';
         sessionModel.setOptions(buildOpts());
         sessionModel.setValue(current);
         renderEffort();
@@ -1114,7 +1142,7 @@ export async function showDetail(id) {
       // Effort rides the model id as #variant; "auto" (or no variant support)
       // sends the bare id, resting state sends '' (CLI default).
       let modelParam = sessionModel ? sessionModel.getValue() : '';
-      const effort = sessionEffort && !sessionEffort.el.hidden ? sessionEffort.getValue() : '';
+      const effort = effectiveEffort();
       if (effort) {
         const base = effectiveModelId();
         if (base) modelParam = base.split('#')[0] + '#' + effort;
@@ -1350,7 +1378,7 @@ function openEventStream(id, chatEl, renderAction, confirmRunningAction) {
     },
     'session.runtime': (d) => {
       renderSessionRuntime(d);
-      if (followSessionModel && d && d.model) followSessionModel(d.model);
+      if (followSessionModel && d) followSessionModel(d.model, d.effort);
     },
     'subprocess.exit': (d) => {
       // Failed/unconfirmed exits follow an explicit error event. Keep that

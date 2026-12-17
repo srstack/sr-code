@@ -40,7 +40,10 @@ type response struct {
 }
 
 // TurnResult is delivered when app-server announces a terminal turn state.
-type TurnResult struct{ Status string }
+type TurnResult struct {
+	Status string
+	Error  string
+}
 
 // Delta is ephemeral protocol output used for live preview. The rollout file
 // remains the canonical transcript.
@@ -300,6 +303,9 @@ func (c *Client) dispatch(m rpcMessage) {
 			ThreadID string `json:"threadId"`
 			Turn     struct {
 				Status string `json:"status"`
+				Error  *struct {
+					Message string `json:"message"`
+				} `json:"error"`
 			} `json:"turn"`
 		}
 		_ = json.Unmarshal(m.Params, &p)
@@ -309,7 +315,11 @@ func (c *Client) dispatch(m rpcMessage) {
 		delete(c.active, p.ThreadID)
 		c.mu.Unlock()
 		if stream != nil {
-			stream.finish(TurnResult{Status: p.Turn.Status})
+			result := TurnResult{Status: p.Turn.Status}
+			if p.Turn.Error != nil {
+				result.Error = p.Turn.Error.Message
+			}
+			stream.finish(result)
 		}
 	}
 }
@@ -719,7 +729,12 @@ func (c *Client) StartThread(ctx context.Context, cwd, model string) (string, er
 	if err := c.ensure(ctx); err != nil {
 		return "", err
 	}
-	params := c.threadParams(cwd, model)
+	modelName, effort, _ := strings.Cut(model, "#")
+	params := c.threadParams(cwd, modelName)
+	if effort != "" {
+		cfg := params["config"].(map[string]any)
+		cfg["model_reasoning_effort"] = effort
+	}
 	var out struct {
 		Thread struct {
 			ID string `json:"id"`
@@ -733,7 +748,26 @@ func (c *Client) StartThread(ctx context.Context, cwd, model string) (string, er
 	c.mu.Unlock()
 	return out.Thread.ID, nil
 }
+
+// resumeParams builds thread/resume params. Usher renders history from the
+// rollout JSONL, so excludeTurns avoids hydrating the thread's full turn list
+// over JSON-RPC (recent app-server versions can skip it; older ones ignore the
+// unknown field).
+func (c *Client) resumeParams(id, cwd, model string) map[string]any {
+	params := c.threadParams(cwd, model)
+	params["threadId"] = id
+	params["excludeTurns"] = true
+	return params
+}
+
 func (c *Client) StartTurn(ctx context.Context, id, prompt, cwd string) (<-chan TurnResult, <-chan Delta, error) {
+	return c.StartTurnWithModel(ctx, id, prompt, cwd, "")
+}
+
+// StartTurnWithModel starts a turn and passes a per-turn model override in
+// turn/start, which recent app-server versions apply to this turn and later
+// ones without recreating the worker or resuming the thread.
+func (c *Client) StartTurnWithModel(ctx context.Context, id, prompt, cwd, model string) (<-chan TurnResult, <-chan Delta, error) {
 	if err := c.ensure(ctx); err != nil {
 		return nil, nil, err
 	}
@@ -741,9 +775,7 @@ func (c *Client) StartTurn(ctx context.Context, id, prompt, cwd string) (<-chan 
 	_, ok := c.threads[id]
 	c.mu.Unlock()
 	if !ok {
-		params := c.threadParams(cwd, "")
-		params["threadId"] = id
-		if err := c.call(ctx, "thread/resume", params, nil); err != nil {
+		if err := c.call(ctx, "thread/resume", c.resumeParams(id, cwd, ""), nil); err != nil {
 			return nil, nil, err
 		}
 		c.mu.Lock()
@@ -754,7 +786,20 @@ func (c *Client) StartTurn(ctx context.Context, id, prompt, cwd string) (<-chan 
 	c.mu.Lock()
 	c.turns[id] = stream
 	c.mu.Unlock()
-	if err := c.call(ctx, "turn/start", map[string]any{"threadId": id, "input": []map[string]string{{"type": "text", "text": prompt}}}, nil); err != nil {
+	params := map[string]any{
+		"threadId": id,
+		"input":    []map[string]string{{"type": "text", "text": prompt}},
+	}
+	// usher carries reasoning effort as model#effort; codex app-server takes
+	// them as separate turn/start fields.
+	modelName, effort, _ := strings.Cut(model, "#")
+	if modelName != "" && modelName != "default" {
+		params["model"] = modelName
+	}
+	if effort != "" {
+		params["effort"] = effort
+	}
+	if err := c.call(ctx, "turn/start", params, nil); err != nil {
 		c.mu.Lock()
 		delete(c.turns, id)
 		c.mu.Unlock()
@@ -767,15 +812,14 @@ func (c *Client) ResumeThread(ctx context.Context, id, cwd string) error {
 	return c.ResumeThreadWithModel(ctx, id, cwd, "")
 }
 
-// ResumeThreadWithModel resumes the thread with a per-turn model override;
-// the app-server applies it as thread config for subsequent turns.
+// ResumeThreadWithModel resumes the thread, optionally with a thread model
+// override. Per-turn callers should prefer passing the model to
+// StartTurnWithModel so they don't need to recreate the worker.
 func (c *Client) ResumeThreadWithModel(ctx context.Context, id, cwd, model string) error {
 	if err := c.ensure(ctx); err != nil {
 		return err
 	}
-	params := c.threadParams(cwd, model)
-	params["threadId"] = id
-	if err := c.call(ctx, "thread/resume", params, nil); err != nil {
+	if err := c.call(ctx, "thread/resume", c.resumeParams(id, cwd, model), nil); err != nil {
 		return err
 	}
 	c.mu.Lock()

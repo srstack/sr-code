@@ -47,6 +47,25 @@ func TestThreadParamsCarryPolicySandboxAndNativeMCP(t *testing.T) {
 	}
 }
 
+func TestResumeParamsSkipTurnHydration(t *testing.T) {
+	c := New("codex", nil, nil, nil, nil, nil)
+	p := c.resumeParams("thread-1", "/work/project", "")
+	if p["threadId"] != "thread-1" || p["excludeTurns"] != true {
+		t.Fatalf("resume params = %#v, want threadId + excludeTurns", p)
+	}
+}
+
+func TestTurnCompletedCarriesErrorMessage(t *testing.T) {
+	c := New("unused", nil, nil, nil, nil, nil)
+	stream := &turnStream{done: make(chan TurnResult, 1), deltas: make(chan Delta, 1)}
+	c.turns["thread-1"] = stream
+	c.dispatch(rpcMessage{Method: "turn/completed", Params: json.RawMessage(`{"threadId":"thread-1","turn":{"status":"failed","error":{"message":"context exhausted"}}}`)})
+	result := <-stream.done
+	if result.Status != "failed" || result.Error != "context exhausted" {
+		t.Fatalf("turn result = %+v, want failed with error message", result)
+	}
+}
+
 func TestAgentMessageDeltaRoutesByThread(t *testing.T) {
 	c := New("codex", nil, nil, nil, nil, nil)
 	stream := &turnStream{done: make(chan TurnResult, 1), deltas: make(chan Delta, 2)}

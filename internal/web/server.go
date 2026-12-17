@@ -44,6 +44,7 @@ import (
 	"github.com/nexustar/usher/internal/pathutil"
 	"github.com/nexustar/usher/internal/pluginapi"
 	"github.com/nexustar/usher/internal/push"
+	"github.com/nexustar/usher/internal/quota"
 	"github.com/nexustar/usher/internal/router"
 	"github.com/nexustar/usher/internal/terminal"
 )
@@ -89,6 +90,11 @@ type Server struct {
 	// Embeds are the embedded agent UIs, each served on its own
 	// auth-guarded listener (set by main before Run).
 	Embeds []EmbedMount
+
+	// Quotas are optional account/subscription quota sources keyed by
+	// provider name (codex, kiro, kimi). Set by main before Run; providers
+	// cache their own short-lived snapshots.
+	Quotas map[string]quota.Provider
 
 	// Main-chat delivery. The user message is persisted in the POST handler
 	// (202 means durable); the agent turn then runs on the chat's single
@@ -192,6 +198,39 @@ type EmbedMount struct {
 	ListenPort int
 }
 
+// handleQuotas reports account quota windows for providers authenticated via
+// subscription/login rather than a metered API key. Providers are queried in
+// parallel; failures/unavailable accounts are simply omitted from the map.
+func (s *Server) handleQuotas(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	snapshots := make(map[string]quota.Snapshot, len(s.Quotas))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for name, p := range s.Quotas {
+		if p == nil {
+			continue
+		}
+		wg.Add(1)
+		go func(name string, p quota.Provider) {
+			defer wg.Done()
+			snap, err := p.Quota(ctx)
+			if err != nil {
+				s.logger.Debug("quota unavailable", "provider", name, "err", err)
+				return
+			}
+			if len(snap.Windows) == 0 && snap.Extra == nil && snap.Note == "" {
+				return
+			}
+			mu.Lock()
+			snapshots[name] = snap
+			mu.Unlock()
+		}(name, p)
+	}
+	wg.Wait()
+	writeJSON(w, http.StatusOK, map[string]any{"quotas": snapshots})
+}
+
 // handleBackends is the cheap half of handleModels: just the enabled backend
 // names, so the new-session form can render its backend picker immediately
 // instead of waiting on every model catalog.
@@ -269,6 +308,7 @@ func (s *Server) Run(ctx context.Context) error {
 	webMux.HandleFunc("GET /api/sessions", s.handleListSessions)
 	webMux.HandleFunc("POST /api/sessions", s.handleCreateSession)
 	webMux.HandleFunc("GET /api/models", s.handleModels)
+	webMux.HandleFunc("GET /api/quotas", s.handleQuotas)
 	webMux.HandleFunc("GET /api/backends", s.handleBackends)
 	webMux.HandleFunc("GET /api/embeds", s.handleEmbeds)
 

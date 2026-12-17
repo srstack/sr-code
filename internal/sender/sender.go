@@ -416,8 +416,12 @@ func (s *Sender) appTurnModel(ctx context.Context, id, prompt, cwd, model string
 			return d.Kind, d.Text, true
 		},
 		result: func(ctx context.Context, out chan<- StreamEvent, result appserver.TurnResult) {
-			if result.Status == "failed" {
-				emitError(ctx, out, "codex turn failed")
+			if result.Status == "failed" || result.Error != "" {
+				msg := "codex turn failed"
+				if result.Error != "" {
+					msg += ": " + result.Error
+				}
+				emitError(ctx, out, msg)
 			}
 		},
 	}), nil

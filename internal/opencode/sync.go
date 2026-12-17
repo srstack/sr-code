@@ -8,22 +8,20 @@ import (
 	"hash/fnv"
 	"log/slog"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 )
 
-// Sync mirrors sessions created outside usher (the opencode TUI, other
-// frontends) into the shadow tree so discovery sees them. opencode keeps its
-// canonical state in SQLite with no stable file layout, so the sync shells
-// out to `opencode session list` / `opencode export` and rewrites the shadow
-// jsonl whenever a session's updated timestamp moved past the shadow's mtime.
-// Sessions with a live usher-driven turn are skipped — the runtime owns those
-// files until the turn ends.
+// Sync mirrors sessions created outside usher (the OpenCode 2 TUI, other
+// frontends) into the shadow tree so discovery sees them. The service's HTTP
+// API is the canonical store, so the sync lists sessions and fetches
+// transcripts through it, rewriting the shadow jsonl whenever the native
+// state moves past the shadow's cached snapshot. Sessions with a live
+// usher-driven turn are skipped — the runtime owns those files until the turn
+// ends.
 
 const syncInterval = 15 * time.Second
 
@@ -33,11 +31,7 @@ func SyncLoop(ctx context.Context, rt *Runtime, logger *slog.Logger) {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	if rt.v2 {
-		syncOnceV2(ctx, rt, logger)
-	} else {
-		syncOnce(ctx, rt, logger)
-	}
+	syncOnceV2(ctx, rt, logger)
 	tick := time.NewTicker(syncInterval)
 	defer tick.Stop()
 	for {
@@ -45,11 +39,7 @@ func SyncLoop(ctx context.Context, rt *Runtime, logger *slog.Logger) {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
-			if rt.v2 {
-				syncOnceV2(ctx, rt, logger)
-			} else {
-				syncOnce(ctx, rt, logger)
-			}
+			syncOnceV2(ctx, rt, logger)
 		}
 	}
 }
@@ -64,13 +54,7 @@ func (r *Runtime) DeleteNative(id string) error {
 	defer cancel()
 	r.forgotten.Store(id, time.Now())
 	r.persistTombstones()
-	if r.v2 {
-		return apiDelete(ctx, r.Cmd(), "/api/session/"+id)
-	}
-	// `opencode session delete` asks for interactive confirmation; answer it.
-	cmd := exec.CommandContext(ctx, r.Cmd(), "session", "delete", id)
-	cmd.Stdin = strings.NewReader("y\n")
-	return cmd.Run()
+	return apiDelete(ctx, r.Cmd(), "/api/session/"+id)
 }
 
 // forgotten is the per-runtime tombstone set for usher-deleted sessions.
@@ -127,19 +111,17 @@ type sessionEntry struct {
 	Updated   int64  `json:"updated"`
 	Created   int64  `json:"created"`
 	Directory string `json:"directory"`
-	// Activity is an extra liveness signal alongside Updated: v2's cumulative
-	// session token total, which moves at step boundaries while Updated stays
-	// frozen for whole turns. 0 for v1 (no cheap equivalent) — the check is
-	// skipped then.
+	// Activity is an extra liveness signal alongside Updated: the session's
+	// cumulative token total, which moves at step boundaries while Updated
+	// stays frozen for whole turns.
 	Activity int64 `json:"activity"`
 }
 
 // syncMeta is the parsed footer of a full shadow rewrite. Beyond the native
 // timestamps it records whether the fetch observed a turn in flight, because
-// opencode freezes session.updated (and every message/part timestamp) for the
-// whole duration of a turn — proven on both v1 and v2 — so a timestamp-only
-// freshness check stops syncing minutes into any long turn and the UI freezes
-// at the turn's start.
+// OpenCode freezes session.updated (and every message/part timestamp) for the
+// whole duration of a turn, so a timestamp-only freshness check stops syncing
+// minutes into any long turn and the UI freezes at the turn's start.
 type syncMeta struct {
 	version          int
 	sourceUpdated    int64
@@ -249,9 +231,9 @@ func readSyncMeta(path string) (meta syncMeta, ok bool) {
 // session state.
 //
 // The native `updated` LAGS real activity badly: it freezes for the whole
-// duration of a turn (both v1 and v2) and on v2 trails the final message
-// commit by minutes. Timestamps alone therefore cannot declare a shadow
-// settled; the settle clock is driven by the fetched CONTENT instead:
+// duration of a turn and trails the final message commit by minutes.
+// Timestamps alone therefore cannot declare a shadow settled; the settle
+// clock is driven by the fetched CONTENT instead:
 //   - contentChangedAt: the shadow keeps refetching until its body has been
 //     byte-identical for syncSettleWindow — a turn in progress keeps changing
 //     the content (step finishes, tool completions), however frozen updated
@@ -261,8 +243,8 @@ func readSyncMeta(path string) (meta syncMeta, ok bool) {
 //     calls produce no new content, so this keeps polling until they finish;
 //     bounded by inflightRefetchCeiling after the last content change so a
 //     dead turn (killed mid-tool, status frozen "running") settles.
-//   - sourceActivity (v2's cumulative tokens) and sourceUpdated drift always
-//     force a refetch, catching step boundaries the content check precedes.
+//   - sourceActivity (cumulative tokens) and sourceUpdated drift always force
+//     a refetch, catching step boundaries the content check precedes.
 const syncSettleWindow = 2 * time.Minute
 const inflightRefetchCeiling = 30 * time.Minute
 
@@ -288,56 +270,8 @@ func fetchHashSum(buf []byte) string {
 	return strconv.FormatUint(h.Sum64(), 16)
 }
 
-func syncOnce(ctx context.Context, rt *Runtime, logger *slog.Logger) {
-	// `opencode session list` only covers a slice of projects (observed: a
-	// few directories' worth); the session table is global. Read it directly
-	// so sessions from every project show up, not just recent ones.
-	db, err := rt.v1DB(ctx)
-	if err != nil {
-		logger.Warn("opencode sync: store open failed", "err", err)
-		return
-	}
-	rows, err := queryTextRows(ctx, db,
-		"SELECT id, title, directory, time_created, time_updated FROM session WHERE parent_id IS NULL ORDER BY time_updated DESC LIMIT 500")
-	if err != nil {
-		logger.Warn("opencode sync: session query failed", "err", err)
-		return
-	}
-	for _, row := range rows {
-		if ctx.Err() != nil {
-			return
-		}
-		if len(row) < 5 {
-			continue
-		}
-		s := sessionEntry{ID: row[0], Title: row[1], Directory: row[2]}
-		s.Created, _ = strconv.ParseInt(row[3], 10, 64)
-		s.Updated, _ = strconv.ParseInt(row[4], 10, 64)
-		if s.ID == "" || s.Directory == "" {
-			continue
-		}
-		if rt.forgottenHas(s.ID) {
-			continue // deleted via usher; don't resurrect
-		}
-		if rt.Has(s.ID) {
-			continue // live turn owns the shadow file
-		}
-		path := logPath(rt.Root(), s.Directory, s.ID)
-		if shadowFresh(path, s) {
-			continue
-		}
-		if rt.failures.load(s.ID, s.Updated) {
-			continue
-		}
-		if err := fetchSession(ctx, rt, s, path); err != nil {
-			rt.failures.store(s.ID, s.Updated)
-			logger.Warn("opencode sync: fetch failed", "session", s.ID, "err", err)
-		}
-	}
-}
-
-// syncOnceV2 is syncOnce's v2 counterpart: the session list and transcripts
-// come from `opencode2 api` (HTTP) rather than SQLite over `opencode db`.
+// syncOnceV2 lists sessions and mirrors stale transcripts through the
+// OpenCode 2 service HTTP API.
 func syncOnceV2(ctx context.Context, rt *Runtime, logger *slog.Logger) {
 	sessions, err := v2ListSessions(ctx, rt.Cmd())
 	if err != nil {
@@ -386,62 +320,37 @@ func (r *Runtime) RefreshSession(id string) error {
 	if shadowFresh(path, *s) {
 		return nil
 	}
-	if r.v2 {
-		return v2FetchSession(ctx, r, *s, path)
-	}
-	return fetchSession(ctx, r, *s, path)
+	return v2FetchSession(ctx, r, *s, path)
 }
 
-// sessionEntryFor looks up one native session row (v1: SQL; v2: HTTP).
+// sessionEntryFor looks up one native session through the service API.
 func (r *Runtime) sessionEntryFor(ctx context.Context, id string) (*sessionEntry, error) {
 	if !sessionIDPattern.MatchString(id) {
 		return nil, fmt.Errorf("refusing unexpected session id %q", id)
 	}
-	if r.v2 {
-		// The single-session endpoint wraps its payload in {"data": …} like
-		// the list endpoint (and returns an error object for unknown ids).
-		var resp struct {
-			Data v2Session `json:"data"`
-		}
-		if err := apiGetJSON(ctx, r.cmd, "/api/session/"+id, &resp); err != nil {
-			return nil, err
-		}
-		s := resp.Data
-		if s.ID == "" || s.Location.Directory == "" {
-			return nil, nil
-		}
-		return &sessionEntry{
-			ID: s.ID, Title: s.Title, Directory: s.Location.Directory,
-			Created: s.Time.Created, Updated: s.Time.Updated,
-			Activity: s.activityTotal(),
-		}, nil
+	// The single-session endpoint wraps its payload in {"data": …} like the
+	// list endpoint (and returns an error object for unknown ids).
+	var resp struct {
+		Data v2Session `json:"data"`
 	}
-	db, err := r.v1DB(ctx)
-	if err != nil {
+	if err := apiGetJSON(ctx, r.cmd, "/api/session/"+id, &resp); err != nil {
 		return nil, err
 	}
-	rows, err := queryTextRows(ctx, db,
-		"SELECT id, title, directory, time_created, time_updated FROM session WHERE id = ? LIMIT 1", id)
-	if err != nil {
-		return nil, err
+	s := resp.Data
+	if s.ID == "" || s.Location.Directory == "" {
+		return nil, nil
 	}
-	for _, row := range rows {
-		if len(row) < 5 {
-			continue
-		}
-		s := &sessionEntry{ID: row[0], Title: row[1], Directory: row[2]}
-		s.Created, _ = strconv.ParseInt(row[3], 10, 64)
-		s.Updated, _ = strconv.ParseInt(row[4], 10, 64)
-		return s, nil
-	}
-	return nil, nil
+	return &sessionEntry{
+		ID: s.ID, Title: s.Title, Directory: s.Location.Directory,
+		Created: s.Time.Created, Updated: s.Time.Updated,
+		Activity: s.activityTotal(),
+	}, nil
 }
 
 // failedSync remembers (id, updated) pairs whose export already failed, so a
 // permanently-too-large session isn't re-exported every tick. Entries expire
 // after five minutes: a transient failure (service cold start, locked DB)
-// must not freeze the session's shadow forever. Per-runtime: v1 and v2
-// sessions share the ses_ id space but not stores.
+// must not freeze the session's shadow forever.
 type failedSync struct {
 	mu      sync.Mutex
 	entries map[string]failedEntry
@@ -470,8 +379,8 @@ func (f *failedSync) store(id string, updated int64) {
 	f.entries[id] = failedEntry{updated: updated, at: time.Now()}
 }
 
-// sessionIDPattern guards against malformed ids even though queries are now
-// parameterized — it also rejects ids that were never ses_-shaped early.
+// sessionIDPattern guards against malformed ids — it rejects ids that were
+// never ses_-shaped early.
 var sessionIDPattern = regexp.MustCompile(`^ses_[A-Za-z0-9]+$`)
 
 type exportMessage struct {
@@ -485,18 +394,9 @@ type exportMessage struct {
 			Created int64 `json:"created"`
 		} `json:"time"`
 	} `json:"info"`
-	Parts []exportPart `json:"parts"`
 }
 
-type exportPart struct {
-	Type   string     `json:"type"`
-	Text   string     `json:"text"`
-	Tool   string     `json:"tool"`
-	CallID string     `json:"callID"`
-	State  *toolState `json:"state"`
-}
-
-// tokenUsage mirrors opencode's per-message token accounting (DB + stream).
+// tokenUsage mirrors opencode's per-message token accounting.
 type tokenUsage struct {
 	Input     int64 `json:"input"`
 	Output    int64 `json:"output"`
@@ -505,189 +405,6 @@ type tokenUsage struct {
 		Write int64 `json:"write"`
 		Read  int64 `json:"read"`
 	} `json:"cache"`
-}
-
-type messageData struct {
-	Role       string      `json:"role"`
-	ModelID    string      `json:"modelID"`
-	ProviderID string      `json:"providerID"`
-	Tokens     *tokenUsage `json:"tokens"`
-	Time       struct {
-		Created int64 `json:"created"`
-	} `json:"time"`
-}
-
-// fetchSession mirrors one session's full transcript into its shadow jsonl,
-// reading opencode's SQLite store directly (see db.go). The old `opencode db`
-// shell-out could silently truncate the newest rows under store contention;
-// direct reads are complete by construction, so no paging or completeness
-// machinery is needed here.
-func fetchSession(ctx context.Context, rt *Runtime, s sessionEntry, path string) error {
-	if !sessionIDPattern.MatchString(s.ID) {
-		return fmt.Errorf("refusing unexpected session id %q", s.ID)
-	}
-	db, err := rt.v1DB(ctx)
-	if err != nil {
-		return err
-	}
-	messages, err := queryTextRows(ctx, db,
-		"SELECT id, data FROM message WHERE session_id = ? ORDER BY time_created ASC LIMIT 100000", s.ID)
-	if err != nil {
-		return err
-	}
-	partRows, err := queryTextRows(ctx, db,
-		"SELECT id, message_id, data FROM part WHERE session_id = ? ORDER BY time_created ASC LIMIT 100000", s.ID)
-	if err != nil {
-		return err
-	}
-	partsByMsg := make(map[string][]exportPart, len(messages))
-	for _, row := range partRows {
-		if len(row) < 3 {
-			continue
-		}
-		var p exportPart
-		if json.Unmarshal([]byte(row[2]), &p) != nil {
-			continue
-		}
-		partsByMsg[row[1]] = append(partsByMsg[row[1]], p)
-	}
-
-	var buf []byte
-	write := func(raw json.RawMessage) {
-		if raw == nil {
-			return
-		}
-		buf = append(buf, raw...)
-		buf = append(buf, '\n')
-	}
-	sid := s.ID
-	cwd := s.Directory
-	// The DB title is authoritative (opencode auto-generates it); the shadow's
-	// first user line is often a system-reminder injection, which would
-	// otherwise become the displayed title. Skip opencode's "New session"
-	// placeholder — the first prompt is a better title than that, and the
-	// real title lands on a later sync.
-	if s.Title != "" && s.Title != "New session" {
-		write(mustMarshal(map[string]any{
-			"type":      "ai-title",
-			"aiTitle":   s.Title,
-			"sessionId": sid,
-			"timestamp": eventTime(s.Created),
-		}))
-	}
-	var last exportMessage // last raw message row, for inflight detection
-	for _, row := range messages {
-		if len(row) < 2 {
-			continue
-		}
-		var md messageData
-		if json.Unmarshal([]byte(row[1]), &md) != nil {
-			continue
-		}
-		ts := eventTime(md.Time.Created)
-		msg := exportMessage{}
-		msg.Info.ID = row[0]
-		msg.Info.Role = md.Role
-		msg.Info.ModelID = md.ModelID
-		msg.Info.ProviderID = md.ProviderID
-		msg.Info.Tokens = md.Tokens
-		msg.Info.Time.Created = md.Time.Created
-		msg.Parts = partsByMsg[row[0]]
-		last = msg
-
-		if md.Role == "user" {
-			var texts []string
-			for _, p := range msg.Parts {
-				if p.Type == "text" && p.Text != "" {
-					texts = append(texts, p.Text)
-				}
-			}
-			if len(texts) == 0 {
-				continue
-			}
-			write(userLineWithUUID(s.ID, cwd, joinTexts(texts), ts, row[0]))
-			continue
-		}
-		if md.Role != "assistant" {
-			continue
-		}
-		window := rt.modelWindow(msg)
-		for _, p := range msg.Parts {
-			switch p.Type {
-			case "text":
-				write(assistantLineModel(s.ID, textBlocks(p.Text), ts, msg, window))
-			case "reasoning":
-				write(assistantLineModel(s.ID, thinkingBlocks(p.Text), ts, msg, window))
-			case "tool":
-				if p.State == nil {
-					continue
-				}
-				pp := partPayload{ID: p.CallID, Tool: p.Tool, CallID: p.CallID, State: p.State}
-				write(assistantLineModel(s.ID, toolUseBlocks(pp), ts, msg, window))
-				write(toolResultLine(s.ID, cwd, pp, ts))
-			}
-		}
-		write(turnCompleteLine(s.ID, ts, msg.Info.ID))
-	}
-	prev, _ := readSyncMeta(path)
-	write(syncMetaLine(s, v1TurnInflight(last), prev, fetchHashSum(buf)))
-	if len(buf) == 0 {
-		return nil
-	}
-
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, buf, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
-}
-
-// v1TurnInflight reports whether a session's native transcript ends mid-turn:
-// the last message is an unanswered user prompt, or the last assistant
-// message has an unfinished step (step-start without step-finish) or a
-// running/pending tool. Native timestamps freeze while a turn runs, so this
-// content signal is what keeps the sync refetching until the turn completes.
-func v1TurnInflight(last exportMessage) bool {
-	if last.Info.ID == "" {
-		return false
-	}
-	if last.Info.Role == "user" {
-		return true
-	}
-	if last.Info.Role != "assistant" {
-		return false
-	}
-	var starts, finishes int
-	for _, p := range last.Parts {
-		switch p.Type {
-		case "step-start":
-			starts++
-		case "step-finish":
-			finishes++
-		case "tool":
-			if p.State != nil && (p.State.Status == "running" || p.State.Status == "pending") {
-				return true
-			}
-		}
-	}
-	// A completed assistant message closes every step it opened; zero
-	// finishes means the message row exists but its first step hasn't
-	// committed yet (turn just started).
-	return starts > finishes || finishes == 0
-}
-
-func joinTexts(texts []string) string {
-	if len(texts) == 1 {
-		return texts[0]
-	}
-	out := texts[0]
-	for _, t := range texts[1:] {
-		out += "\n" + t
-	}
-	return out
 }
 
 func userLineWithUUID(sessionID, cwd, content string, ts time.Time, uuid string) json.RawMessage {
@@ -708,7 +425,7 @@ func userLineWithUUID(sessionID, cwd, content string, ts time.Time, uuid string)
 }
 
 // assistantLineModel is assistantLine plus the model tag the assembler reads
-// for per-turn model display. opencode stamps provider/model per message. It
+// for per-turn model display. OpenCode stamps provider/model per message. It
 // also carries token usage in Claude's shape so ReadSessionMeta surfaces
 // context usage for the session list/detail views; window (the model's
 // context limit from the catalog) rides along as a nonstandard usage field
@@ -753,7 +470,7 @@ func assistantLineModel(sessionID string, blocks []map[string]any, ts time.Time,
 }
 
 // modelWindow resolves the context limit for a session model reference
-// through the runtime's catalog cache (v1: models --verbose; v2: /api/model).
+// through the runtime's catalog cache (/api/model).
 func (r *Runtime) modelWindow(m exportMessage) int64 {
 	model := m.Info.ModelID
 	if m.Info.ProviderID != "" && model != "" {

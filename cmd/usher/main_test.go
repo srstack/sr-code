@@ -6,7 +6,7 @@ import (
 )
 
 func TestEmbedSpecsAllEnabled(t *testing.T) {
-	specs, mounts := embedSpecs("dsh", 7781, "/home/user/project", "opencode", 7782, "/home/user/oc-project", "", "kimi", 7783)
+	specs, mounts := embedSpecs("dsh", 7781, "/home/user/project", "opencode2", 7782, "/home/user/oc-project", "kimi", 7783)
 	if len(specs) != 3 || len(mounts) != 3 {
 		t.Fatalf("got %d specs, %d mounts; want 3 each", len(specs), len(mounts))
 	}
@@ -32,7 +32,7 @@ func TestEmbedSpecsAllEnabled(t *testing.T) {
 	}
 
 	oc := specs[1]
-	if oc.Name != "opencode" || oc.Title != "OpenCode" || oc.Cmd != "opencode" {
+	if oc.Name != "opencode" || oc.Title != "OpenCode" || oc.Cmd != "opencode2" {
 		t.Errorf("opencode spec identity wrong: %+v", oc)
 	}
 	if oc.Dir != "/home/user/oc-project" {
@@ -41,6 +41,9 @@ func TestEmbedSpecsAllEnabled(t *testing.T) {
 	if !hasArg(oc.Args, "{port}") {
 		t.Errorf("opencode Args %v missing the {port} placeholder", oc.Args)
 	}
+	if len(oc.Args) == 0 || oc.Args[0] != "serve" {
+		t.Errorf("opencode Args %v, want opencode2 serve", oc.Args)
+	}
 
 	kimi := specs[2]
 	if kimi.Name != "kimi" || kimi.Title != "Kimi Code" || kimi.Cmd != "kimi" {
@@ -48,6 +51,9 @@ func TestEmbedSpecsAllEnabled(t *testing.T) {
 	}
 	if !hasArg(kimi.Args, "{port}") {
 		t.Errorf("kimi Args %v missing the {port} placeholder", kimi.Args)
+	}
+	if !hasArg(kimi.Args, "--json") || !kimi.JSONReady {
+		t.Errorf("kimi spec %+v must use --json ready-line capture", kimi)
 	}
 
 	for i, want := range []int{7781, 7782, 7783} {
@@ -74,7 +80,7 @@ func TestEmbedSpecsDisabled(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			specs, mounts := embedSpecs(
 				tc.args[0].(string), tc.args[1].(int), "",
-				tc.args[2].(string), tc.args[3].(int), "", "",
+				tc.args[2].(string), tc.args[3].(int), "",
 				tc.args[4].(string), tc.args[5].(int),
 			)
 			if len(specs) != tc.want {
@@ -97,7 +103,7 @@ func hasArg(args []string, want string) bool {
 }
 
 func TestEmbedSpecsOpenCodeV2(t *testing.T) {
-	specs, _ := embedSpecs("", 0, "", "opencode", 7782, "/home/user/proj", "/usr/local/bin/opencode2", "", 0)
+	specs, _ := embedSpecs("", 0, "", "/usr/local/bin/opencode2", 7782, "/home/user/proj", "", 0)
 	if len(specs) != 1 {
 		t.Fatalf("got %d specs, want 1", len(specs))
 	}

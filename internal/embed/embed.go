@@ -6,6 +6,7 @@ package embed
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -55,6 +56,9 @@ type Spec struct {
 	// with HTTP Basic auth; usher's auth is the perimeter, so the child never
 	// needs the browser to hold the credential.
 	BasicAuth string
+	// JSONReady parses a single-line JSON ready announcement carrying origin/url
+	// and token fields (kimi web --json) instead of scraping a human banner.
+	JSONReady bool
 }
 
 // Process is a running embedded child.
@@ -203,6 +207,16 @@ func (p *Process) scanStream(name string, urlRe *regexp.Regexp, captureOnce *syn
 		for scanner.Scan() {
 			line := scanner.Text()
 			p.logger.Debug("embed child", "name", name, "line", line)
+			if p.spec.JSONReady {
+				if suffix, ok := parseJSONReady(line); ok {
+					captureOnce.Do(func() {
+						if suffix != "" {
+							p.query.Store(suffix)
+						}
+					})
+					continue
+				}
+			}
 			if urlRe == nil {
 				continue
 			}
@@ -231,6 +245,41 @@ func (p *Process) scanStream(name string, urlRe *regexp.Regexp, captureOnce *syn
 			})
 		}
 	}()
+}
+
+// parseJSONReady recognizes a child's one-line JSON ready announcement and
+// turns its origin/token into the iframe suffix (query or fragment).
+func parseJSONReady(line string) (string, bool) {
+	var d struct {
+		Origin string `json:"origin"`
+		URL    string `json:"url"`
+		Token  string `json:"token"`
+	}
+	if json.Unmarshal([]byte(line), &d) != nil {
+		return "", false
+	}
+	raw := d.Origin
+	if raw == "" {
+		raw = d.URL
+	}
+	if raw == "" {
+		return "", false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", false
+	}
+	suffix := ""
+	if u.RawQuery != "" {
+		suffix = "?" + u.RawQuery
+	}
+	if u.Fragment != "" {
+		suffix += "#" + u.Fragment
+	}
+	if d.Token != "" {
+		suffix = "#token=" + url.QueryEscape(d.Token)
+	}
+	return suffix, true
 }
 
 // pollReady polls the health endpoint until any HTTP response (even

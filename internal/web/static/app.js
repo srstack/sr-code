@@ -9,6 +9,7 @@ import { showDetail, showNewSession, showMainChat } from './detail.js';
 import { pollInteractions } from './interaction.js';
 import { initServiceWorker } from './push.js';
 import { loadEmbeds, showEmbed, leaveEmbed } from './embedview.js';
+import { initQuota } from './quota.js';
 
 window.addEventListener('hashchange', route);
 
@@ -50,6 +51,7 @@ route();
 
 // Warm the shared model catalog cache at boot so no picker ever waits.
 loadModelCatalogs();
+initQuota();
 
 fetch('/api/config')
   .then(r => (r.ok ? r.json() : null))

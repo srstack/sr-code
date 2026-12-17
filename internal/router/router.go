@@ -286,7 +286,7 @@ func (r *Router) ReadTurns(id string, limit int) ([]jsonl.Turn, int, error) {
 	if !ok {
 		return nil, 0, ErrSessionNotFound
 	}
-	// Shadow-transcript backends (opencode) mirror native state on a sync
+	// Shadow-transcript backends (opencode2) mirror native state on a sync
 	// tick; give them a point-of-use freshness pass so opening a session
 	// never shows a stale transcript.
 	if rf, ok := r.senderForBackend(r.backendOf(id)).(interface {
@@ -304,8 +304,6 @@ func (r *Router) ReadTurns(id string, limit int) ([]jsonl.Turn, int, error) {
 func backendForModel(model string) string {
 	m := strings.ToLower(strings.TrimSpace(model))
 	switch {
-	case m == "opencode":
-		return "opencode"
 	case m == "opencode2":
 		return "opencode2"
 	case strings.HasPrefix(m, "gpt"), strings.HasPrefix(m, "o1"),
@@ -431,6 +429,9 @@ func staleClock(s core.Session) time.Time {
 }
 
 func (r *Router) IsArchived(sessionID string) bool {
+	if r.discovery.IsExternallyArchived(sessionID) {
+		return true
+	}
 	sess, ok := r.discovery.Get(sessionID)
 	if !ok {
 		return false
@@ -496,8 +497,8 @@ func (r *Router) DeleteSession(id string) error {
 		return fmt.Errorf("delete session file: %w", err)
 	}
 	// Backends with an usher-owned shadow transcript keep their canonical
-	// state elsewhere (opencode: SQLite); give the runtime a chance to delete
-	// that too, or the shadow sync would resurrect the session.
+	// state elsewhere (opencode2's service store); give the runtime a chance
+	// to delete that too, or the shadow sync would resurrect the session.
 	if kr, ok := r.senderForBackend(backendName).(interface{ DeleteNative(string) error }); ok {
 		if err := kr.DeleteNative(id); err != nil {
 			slog.Warn("native session delete failed", "session", id, "err", err)

@@ -1,10 +1,9 @@
 package opencode
 
-// OpenCode 2 (opencode2) keeps the same session model as v1 but exposes no
-// `db`/`export`/`session`/`models` subcommands — everything goes through the
-// background service's HTTP API. This file is the v2 store adapter: session
-// list, transcript fetch, delete, and model metadata, all normalized onto
-// the same shadow format as v1.
+// OpenCode 2 (opencode2) exposes no `db`/`export`/`session`/`models`
+// subcommands — everything goes through the background service's HTTP API.
+// This file is the store adapter: session list, transcript fetch, delete, and
+// model metadata, normalized onto the shadow transcript format.
 //
 // The adapter talks HTTP directly rather than shelling `opencode2 api`: the
 // beta CLI intermittently truncates large responses to a 4KiB boundary (and
@@ -195,7 +194,7 @@ type v2Page struct {
 }
 
 // v2ListSessions returns root sessions (subagent children excluded) across
-// all projects, newest first, capped at 500 — mirroring the v1 SQL listing.
+// all projects, newest first, capped at 500.
 //
 // The API's cursor.next is always set — even past the end, where it returns
 // the same page again — so pagination stops when a page adds no new ids.
@@ -298,9 +297,9 @@ func v2ModelRef(providerID, modelID, variant string) string {
 	return ref
 }
 
-// v2SessionModel is the v2 store lookup for Runtime.sessionModel: the
-// session's own model ref from GET /api/session/{id} (payload wrapped in
-// {"data": …} like every single-object endpoint).
+// v2SessionModel resolves the session's own model ref from
+// GET /api/session/{id} (payload wrapped in {"data": …} like every
+// single-object endpoint).
 func v2SessionModel(ctx context.Context, cmd, id string) string {
 	var resp struct {
 		Data struct {
@@ -400,8 +399,8 @@ func v2ToolOutput(st *v2ToolState) string {
 	return strings.Join(parts, "\n")
 }
 
-// v2FetchSession mirrors one v2 session's transcript into its shadow jsonl,
-// the v1 fetchSession counterpart fed by the HTTP API instead of SQL.
+// v2FetchSession mirrors one native session's transcript into its shadow
+// jsonl, fed by the HTTP API.
 func v2FetchSession(ctx context.Context, rt *Runtime, s sessionEntry, path string) error {
 	if !sessionIDPattern.MatchString(s.ID) {
 		return fmt.Errorf("refusing unexpected session id %q", s.ID)
@@ -491,9 +490,9 @@ func v2FetchSession(ctx context.Context, rt *Runtime, s sessionEntry, path strin
 	return os.Rename(tmp, path)
 }
 
-// v2TurnInflight is the v2 counterpart of v1TurnInflight: the last message
-// is an unanswered user prompt, an assistant message with no content yet, or
-// one with a tool still streaming/running/pending. (v2's API exposes no step
+// v2TurnInflight reports a session ending mid-turn: the last message is an
+// unanswered user prompt, an assistant message with no content yet, or one
+// with a tool still streaming/running/pending. (The API exposes no step
 // markers; long pure-text streaming phases are additionally caught by the
 // Activity token drift check in shadowFresh.)
 func v2TurnInflight(messages []v2Message) bool {

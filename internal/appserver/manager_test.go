@@ -29,6 +29,7 @@ while IFS= read -r line; do
       printf 'resume\n' >> "$FAKE_LOG"
       printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
     *'"method":"turn/start"'*)
+      printf 'turn %s\n' "$line" >> "$FAKE_LOG"
       thread=$(printf '%s' "$line" | sed -n 's/.*"threadId":"\([^"]*\)".*/\1/p')
       printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
       printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"%s","turn":{"status":"completed"}}}\n' "$thread" ;;
@@ -66,11 +67,47 @@ func TestManagerLRUEvictsIdleWorkerAndColdResumes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Count(string(b), "start ") != 2 || strings.Count(string(b), "resume") != 1 {
+	if strings.Count(string(b), "start ") != 2 || strings.Count(string(b), "resume\n") != 1 {
 		t.Fatalf("worker lifecycle log = %q", b)
 	}
 	if m.Has(id) {
 		t.Fatalf("LRU did not evict %s", id)
+	}
+}
+
+func TestManagerModelChangeReusesWorkerAndSendsTurnModel(t *testing.T) {
+	script, logPath := fakeAppServer(t)
+	m := NewManager(script, nil, nil, nil, []string{"FAKE_LOG=" + logPath}, 2, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	id, err := m.StartThread(ctx, "/tmp", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn, _, err := m.StartTurnWithModel(ctx, id, "one", "/tmp", "model-a#low")
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-turn
+	turn, _, err = m.StartTurnWithModel(ctx, id, "two", "/tmp", "model-b#high")
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-turn
+	m.Shutdown()
+	b, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := string(b)
+	if strings.Count(log, "start ") != 1 || strings.Count(log, "resume\n") != 0 {
+		t.Fatalf("model change recreated worker:\n%s", log)
+	}
+	if !strings.Contains(log, `"model":"model-b"`) || !strings.Contains(log, `"effort":"high"`) {
+		t.Fatalf("turn/start missing per-turn model/effort:\n%s", log)
+	}
+	if strings.Contains(log, `model-b#high`) {
+		t.Fatalf("turn/start sent combined model#effort:\n%s", log)
 	}
 }
 
@@ -85,7 +122,7 @@ func TestManagerConcurrentResumeStartsOneWorker(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, err := m.getOrResume(ctx, "same-thread", "/tmp", "")
+			_, err := m.getOrResume(ctx, "same-thread", "/tmp")
 			errs <- err
 		}()
 	}
@@ -110,11 +147,11 @@ func TestManagerWorkerFailureIsIsolated(t *testing.T) {
 	m := NewManager(script, nil, nil, nil, []string{"FAKE_LOG=" + logPath}, 2, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	first, err := m.getOrResume(ctx, "first", "/tmp", "")
+	first, err := m.getOrResume(ctx, "first", "/tmp")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.getOrResume(ctx, "second", "/tmp", ""); err != nil {
+	if _, err := m.getOrResume(ctx, "second", "/tmp"); err != nil {
 		t.Fatal(err)
 	}
 	first.client.mu.Lock()

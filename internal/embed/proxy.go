@@ -70,8 +70,8 @@ var path=P+q.pathname+q.search+q.hash;
 return ws?(q.protocol+"//"+q.host+path):path}catch(e){return u}}
 var of=window.fetch;if(of)window.fetch=function(i,o){return of.call(this,f(i),o)};
 var xo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){arguments[1]=f(u);return xo.apply(this,arguments)};
-var W=window.WebSocket;if(W){var NW=function(u,p){return p===undefined?new W(f(u)):new W(f(u),p)};NW.prototype=W.prototype;window.WebSocket=NW}
-var E=window.EventSource;if(E){var NE=function(u,c){return c===undefined?new E(f(u)):new E(f(u),c)};NE.prototype=E.prototype;window.EventSource=NE}
+var W=window.WebSocket;if(W){var NW=function(u,p){return p===undefined?new W(f(u)):new W(f(u),p)};NW.prototype=W.prototype;Object.setPrototypeOf(NW,W);window.WebSocket=NW}
+var E=window.EventSource;if(E){var NE=function(u,c){return c===undefined?new E(f(u)):new E(f(u),c)};NE.prototype=E.prototype;Object.setPrototypeOf(NE,E);window.EventSource=NE}
 var ph=history.pushState,rh=history.replaceState;
 history.pushState=function(s,t,u){if(u)u=f(String(u));return ph.apply(this,arguments)};
 history.replaceState=function(s,t,u){if(u)u=f(String(u));return rh.apply(this,arguments)};
@@ -80,27 +80,36 @@ history.replaceState=function(s,t,u){if(u)u=f(String(u));return rh.apply(this,ar
 
 // proxy builds the reverse proxy; a non-empty prefix enables body rebasing.
 func (p *Process) proxy(rebase string) *httputil.ReverseProxy {
-	target, _ := url.Parse(p.ChildURL())
-	proxy := httputil.NewSingleHostReverseProxy(target)
-	// Children fence browser requests by Host/Origin (dsh's trustedHosts
-	// deputy defense). usher's auth middleware is the perimeter, and the
-	// child only ever sees loopback traffic — so present the upstream
-	// authority, exactly as a same-origin deployment would.
-	director := proxy.Director
-	proxy.Director = func(req *http.Request) {
-		director(req)
-		req.Host = target.Host
-		if req.Header.Get("Origin") != "" {
-			req.Header.Set("Origin", target.Scheme+"://"+target.Host)
-		}
-		if p.spec.BasicAuth != "" {
-			req.SetBasicAuth(splitBasicAuth(p.spec.BasicAuth))
-		}
-		if rebase != "" {
-			// Force an identity upstream response: rebasing has to read the
-			// body, and compressed bytes cannot be rewritten as text.
-			req.Header.Del("Accept-Encoding")
-		}
+	proxy := &httputil.ReverseProxy{
+		// The child URL is resolved per request, not captured once: the
+		// supervisor restarts a crashed child on a fresh port, and a target
+		// baked in at construction would keep forwarding to the dead port
+		// while the process reports itself ready.
+		Director: func(req *http.Request) {
+			target, err := url.Parse(p.ChildURL())
+			if err != nil {
+				return
+			}
+			req.URL.Scheme = target.Scheme
+			req.URL.Host = target.Host
+			// Children fence browser requests by Host/Origin (dsh's
+			// trustedHosts deputy defense). usher's auth middleware is the
+			// perimeter, and the child only ever sees loopback traffic — so
+			// present the upstream authority, exactly as a same-origin
+			// deployment would.
+			req.Host = target.Host
+			if req.Header.Get("Origin") != "" {
+				req.Header.Set("Origin", target.Scheme+"://"+target.Host)
+			}
+			if p.spec.BasicAuth != "" {
+				req.SetBasicAuth(splitBasicAuth(p.spec.BasicAuth))
+			}
+			if rebase != "" {
+				// Force an identity upstream response: rebasing has to read
+				// the body, and compressed bytes cannot be rewritten as text.
+				req.Header.Del("Accept-Encoding")
+			}
+		},
 	}
 	proxy.ModifyResponse = func(r *http.Response) error {
 		r.Header.Del("X-Frame-Options")

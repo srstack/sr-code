@@ -2,6 +2,7 @@ package dsh
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/klauspost/compress/zstd"
+	"github.com/nexustar/usher/internal/acp"
 	"github.com/nexustar/usher/internal/backend"
 	"github.com/nexustar/usher/internal/core"
 )
@@ -445,5 +447,80 @@ func TestAssemblerStub(t *testing.T) {
 	}
 	if tr.IsTurnComplete(nil) || tr.IsTurnAborted(nil) {
 		t.Error("IsTurnComplete/IsTurnAborted = true, want false")
+	}
+}
+
+func TestUpdateTranslatorLiveToolAndUsage(t *testing.T) {
+	tr := newUpdateTranslator()
+	events := tr.translate(acp.Update{
+		SessionUpdate: "tool_call",
+		ToolCallID:    "call-1",
+		Title:         "bash",
+		Status:        "in_progress",
+		RawInput:      json.RawMessage(`{"command":"ls -la"}`),
+	})
+	if len(events) != 1 || events[0].Type != backend.EventPart {
+		t.Fatalf("tool_call events = %+v, want one part event", events)
+	}
+	part := decodePartEvent(t, events[0])
+	if part.Type != "tool" || part.ToolName != "bash" || part.ToolTarget != "ls -la" || part.Content != "" {
+		t.Fatalf("started tool part = %+v", part)
+	}
+	events = tr.translate(acp.Update{
+		SessionUpdate: "tool_call_update",
+		ToolCallID:    "call-1",
+		Status:        "completed",
+		RawContent:    json.RawMessage(`[{"type":"content","content":{"type":"text","text":"total 0"}}]`),
+	})
+	if len(events) != 1 || events[0].Type != backend.EventPart {
+		t.Fatalf("tool_call_update events = %+v, want one part event", events)
+	}
+	part = decodePartEvent(t, events[0])
+	if part.ToolName != "bash" || part.ToolTarget != "ls -la" || part.Content != "total 0" {
+		t.Fatalf("finished tool part = %+v", part)
+	}
+	events = tr.translate(acp.Update{SessionUpdate: "usage_update", Used: 1234, Size: 200000})
+	if len(events) != 1 || events[0].Type != backend.EventRuntime {
+		t.Fatalf("usage_update events = %+v, want runtime event", events)
+	}
+	var rt core.SessionRuntime
+	if err := json.Unmarshal(events[0].Raw, &rt); err != nil {
+		t.Fatal(err)
+	}
+	if rt.ContextTokens != 1234 || rt.ContextWindow != 200000 {
+		t.Fatalf("runtime = %+v", rt)
+	}
+}
+
+func decodePartEvent(t *testing.T, ev backend.Event) core.TurnPart {
+	t.Helper()
+	var p struct {
+		Part core.TurnPart `json:"part"`
+	}
+	if err := json.Unmarshal(ev.Raw, &p); err != nil {
+		t.Fatal(err)
+	}
+	return p.Part
+}
+
+func TestRuntimeReserveEvictsLRUIdleWorker(t *testing.T) {
+	r := NewRuntimeWithMaxLive("unused", nil, 1, nil)
+	old := &worker{id: "old", lastUsed: time.Now().Add(-time.Hour)}
+	live := &worker{id: "new", lastUsed: time.Now()}
+	r.workers["old"] = old
+	r.workers["new"] = live
+	victim, err := r.reserve()
+	if err != nil || victim != old {
+		t.Fatalf("reserve = (%+v, %v), want old worker victim", victim, err)
+	}
+	if _, ok := r.workers["old"]; ok {
+		t.Error("victim remained in worker map")
+	}
+	r.mu.Lock()
+	r.starting = 0
+	r.workers["new"].busy = true
+	r.mu.Unlock()
+	if _, err := r.reserve(); err == nil || !strings.Contains(err.Error(), "all busy") {
+		t.Fatalf("reserve with busy worker error = %v, want all busy", err)
 	}
 }

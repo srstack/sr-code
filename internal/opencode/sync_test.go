@@ -203,43 +203,6 @@ func TestSyncMetaLineInflightClock(t *testing.T) {
 	}
 }
 
-func v1Msg(role string, parts ...exportPart) exportMessage {
-	var m exportMessage
-	m.Info.ID = "msg_1"
-	m.Info.Role = role
-	m.Parts = parts
-	return m
-}
-
-func TestV1TurnInflight(t *testing.T) {
-	runningTool := exportPart{Type: "tool", State: &toolState{Status: "running"}}
-	doneTool := exportPart{Type: "tool", State: &toolState{Status: "completed"}}
-	stepStart := exportPart{Type: "step-start"}
-	stepFinish := exportPart{Type: "step-finish"}
-
-	cases := []struct {
-		name string
-		last exportMessage
-		want bool
-	}{
-		{"no messages", exportMessage{}, false},
-		{"unanswered user prompt", v1Msg("user"), true},
-		{"assistant mid first step", v1Msg("assistant", stepStart), true},
-		{"assistant message row without parts yet", v1Msg("assistant"), true},
-		{"running tool", v1Msg("assistant", stepStart, runningTool), true},
-		{"pending tool", v1Msg("assistant", stepStart, exportPart{Type: "tool", State: &toolState{Status: "pending"}}), true},
-		{"completed turn", v1Msg("assistant", stepStart, doneTool, stepFinish), false},
-		{"completed multi-step turn", v1Msg("assistant", stepStart, stepFinish, stepStart, doneTool, stepFinish), false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := v1TurnInflight(tc.last); got != tc.want {
-				t.Errorf("v1TurnInflight = %v, want %v", got, tc.want)
-			}
-		})
-	}
-}
-
 func TestV2TurnInflight(t *testing.T) {
 	cases := []struct {
 		name string

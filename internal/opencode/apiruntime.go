@@ -1,15 +1,15 @@
 package opencode
 
-// APIRuntime drives OpenCode 2 through the background service's HTTP API
-// instead of `opencode2 run`. The headless run CLI auto-dismisses question
-// forms and permission requests (no client attached to answer them); driving
-// sessions as an API client keeps them pending so usher's interaction UI can
-// answer (form reply / permission reply endpoints).
+// APIRuntime drives OpenCode 2 through the background service's HTTP API.
+// The headless run CLI auto-dismisses question forms and permission requests
+// (no client attached to answer them); driving sessions as an API client keeps
+// them pending so usher's interaction UI can answer (form reply / permission
+// reply endpoints).
 //
 // Live display streams from the service's global SSE feed (/api/event),
-// translated into the same Claude-shaped shadow lines as the run-based v1
-// path; at turn end v2FetchSession rewrites the shadow authoritatively, which
-// also heals any events lost to an SSE reconnect.
+// translated into the same Claude-shaped shadow lines as the sync path; at
+// turn end v2FetchSession rewrites the shadow authoritatively, which also
+// heals any events lost to an SSE reconnect.
 
 import (
 	"bufio"
@@ -36,10 +36,9 @@ type APIRuntime struct {
 	root   string
 	logger *slog.Logger
 	hooks  *hook.Manager
-	// legacy is the run-based v2 Runtime, retained for its store helpers
-	// (v2FetchSession's modelWindow) and the background SyncLoop. APIRuntime
-	// never spawns `run` children itself.
-	legacy *Runtime
+	// store owns the shared shadow/sync state: tombstones, sync metadata, and
+	// the model-window cache used by v2FetchSession.
+	store *Runtime
 
 	mu       sync.Mutex
 	inflight map[string]*apiTurn
@@ -52,18 +51,22 @@ type APIRuntime struct {
 	cwAt  time.Time
 }
 
-func NewAPIRuntime(cmd, root string, legacy *Runtime, hooks *hook.Manager, logger *slog.Logger) *APIRuntime {
+func NewAPIRuntime(cmd, root string, store *Runtime, hooks *hook.Manager, logger *slog.Logger) *APIRuntime {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &APIRuntime{
+	r := &APIRuntime{
 		cmd:      cmd,
 		root:     root,
 		logger:   logger,
 		hooks:    hooks,
-		legacy:   legacy,
+		store:    store,
 		inflight: map[string]*apiTurn{},
 	}
+	if store != nil {
+		store.live = r.Has
+	}
+	return r
 }
 
 // --- service requests (POST/PUT bodies; GET/DELETE live in api.go) ---------
@@ -521,7 +524,10 @@ func (t *apiTurn) finish(ctx context.Context) {
 	fctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	entry := sessionEntry{ID: t.id, Directory: t.cwd}
-	if err := v2FetchSession(fctx, t.rt.legacy, entry, t.path); err != nil {
+	if full, err := t.rt.store.sessionEntryFor(fctx, t.id); err == nil && full != nil {
+		entry = *full
+	}
+	if err := v2FetchSession(fctx, t.rt.store, entry, t.path); err != nil {
 		t.rt.logger.Warn("opencode2 shadow refresh failed", "session", t.id, "err", err)
 	}
 	model := v2SessionModel(fctx, t.rt.cmd, t.id)
@@ -831,10 +837,10 @@ func (r *APIRuntime) Shutdown() {
 
 // DeleteNative removes the session from opencode2's own store, invoked when
 // the user deletes the shadow session in usher — otherwise the next sync tick
-// would export it right back. Delegates to the legacy runtime, which owns the
+// would export it right back. Delegates to the store, which owns the
 // tombstone set the sync loop checks.
 func (r *APIRuntime) DeleteNative(id string) error {
-	return r.legacy.DeleteNative(id)
+	return r.store.DeleteNative(id)
 }
 
 // v2ModelPayload builds a Model.Ref from a "provider/model[#variant]" ref.

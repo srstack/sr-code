@@ -54,7 +54,6 @@
   --claude: #d97757;
   --codex: #6f76d6;
   --pi: #111111;
-  --opencode: #18725f;
   --opencode2: #0e5a8a;
   --kiro: #7c3aed;
 
@@ -1586,6 +1585,55 @@ td.cwd { font-size: 0.75rem; }
 .settings-row .model-mount { flex: 1; display: flex; justify-content: flex-end; }
 .settings-row .model-mount .dropdown-pop { bottom: calc(100% + 4px); top: auto; }
 
+.quota-wrap { position: relative; display: inline-flex; flex: none; }
+.quota-btn {
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  border-radius: var(--radius-pill);
+  padding: 0.12rem 0.55rem;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  line-height: 1.4;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all var(--duration-fast) var(--ease-out);
+}
+.quota-btn:hover, .quota-btn[aria-expanded="true"] { color: var(--text); border-color: var(--border-strong); background: var(--bg-hover); }
+.quota-btn[hidden] { display: none; }
+.quota-pop {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 40;
+  width: min(22rem, calc(100vw - 1rem));
+  max-height: min(70vh, 32rem);
+  overflow: auto;
+  padding: 0.6rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-base);
+  box-shadow: 0 8px 30px rgba(0,0,0,0.12);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+}
+.quota-pop[hidden] { display: none; }
+.quota-card + .quota-card { margin-top: 0.65rem; padding-top: 0.65rem; border-top: 1px solid var(--border-hr); }
+.quota-head { display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.35rem; }
+.quota-name { font-weight: 600; }
+.quota-plan { color: var(--text-faint); font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.03em; }
+.quota-window + .quota-window { margin-top: 0.45rem; }
+.quota-window-head { display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem; color: var(--text-muted); }
+.quota-bar { height: 5px; margin: 0.22rem 0 0.18rem; border-radius: var(--radius-pill); background: var(--bg-subtle); overflow: hidden; }
+.quota-bar-fill { height: 100%; border-radius: inherit; background: var(--accent); transition: width var(--duration-normal) var(--ease-out); }
+.quota-bar-fill.warn { background: var(--warning); }
+.quota-bar-fill.danger { background: var(--danger); }
+.quota-window-sub { display: flex; justify-content: space-between; gap: 0.75rem; color: var(--text-faint); font-size: 0.7rem; }
+.quota-window-sub span:last-child { text-align: right; }
+.quota-extra { display: flex; justify-content: space-between; gap: 0.75rem; margin-top: 0.4rem; color: var(--text-muted); }
+.quota-note { margin-top: 0.4rem; color: var(--text-faint); font-size: 0.7rem; }
+
 .render-pill {
   display: inline-flex;
   background: var(--bg-subtle);
@@ -1727,7 +1775,6 @@ pre.raw-markdown {
 .backend-mark--claude { color: var(--claude); }
 .backend-mark--codex { color: var(--codex); }
 .backend-mark--pi { color: var(--pi); }
-.backend-mark--opencode { color: var(--opencode); }
 .backend-mark--opencode2 { color: var(--opencode2); }
 .backend-mark--kiro { color: var(--kiro); }
 .backend-mark--kiro-legacy { color: var(--kiro); }
@@ -2324,7 +2371,6 @@ pre.raw-markdown {
   padding-right: 1.8rem;
   cursor: pointer;
 }
-.new-field[data-backend="opencode"] .new-select { color: var(--opencode); }
 .new-field[data-backend="opencode2"] .new-select { color: var(--opencode2); }
 .new-field[data-backend="codex"] .new-select { color: var(--codex); }
 .new-field[data-backend="pi"] .new-select { color: var(--pi); }
@@ -2351,7 +2397,6 @@ pre.raw-markdown {
 }
 .composer-model-pickers[data-backend="codex"] .composer-picker { color: var(--codex); }
 .composer-model-pickers[data-backend="pi"] .composer-picker { color: var(--pi); }
-.composer-model-pickers[data-backend="opencode"] .composer-picker { color: var(--opencode); }
 .composer-model-pickers[data-backend="opencode2"] .composer-picker { color: var(--opencode2); }
 .composer-backend { min-width: 4.5rem; }
 .picker-divider { width: 1px; height: 1em; background: var(--border); }

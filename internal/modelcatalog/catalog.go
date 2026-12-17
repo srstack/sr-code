@@ -8,12 +8,13 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"os/exec"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/nexustar/usher/internal/appserver"
 	"github.com/nexustar/usher/internal/backend"
 	"github.com/nexustar/usher/internal/opencode"
 )
@@ -121,39 +122,142 @@ func (c Claude) ValidateModel(ctx context.Context, model string) error {
 type Codex struct {
 	Path       string // models_cache.json (account catalog, may not exist)
 	ConfigPath string // config.toml (configured default model + provider)
+	Cmd        string // codex binary for the official app-server model/list probe
 
-	mu       sync.Mutex
-	cached   []backend.Model
-	cachedAt time.Time
+	mu             sync.Mutex
+	cached         []backend.Model
+	cachedAt       time.Time
+	cachedKey      string
+	defaultModel   string
+	defaultEfforts map[string]string
 }
 
-// codexConfiguredModel scans config.toml for the top-level `model = "…"`
-// line (before the first [section]) without pulling in a TOML parser.
-func codexConfiguredModel(path string) string {
+// codexFileKey fingerprints the files the Codex catalog depends on, so a
+// models_cache.json refresh or config.toml edit invalidates the cached list
+// without waiting for the 24h TTL or a server restart.
+func codexFileKey(path string) string {
 	if path == "" {
 		return ""
 	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return "missing"
+	}
+	return fmt.Sprintf("%d:%d", info.ModTime().UnixNano(), info.Size())
+}
+
+func (c *Codex) cacheKey() string {
+	cfg := codexModelConfig(c.ConfigPath)
+	catalogJSON := codexCatalogJSONPath(c.ConfigPath, cfg.ModelCatalogJSON)
+	return codexFileKey(c.Path) + "|" + codexFileKey(c.ConfigPath) + "|" + codexFileKey(catalogJSON)
+}
+
+type codexModelConfigData struct {
+	Model            string
+	ReasoningEffort  string
+	ModelCatalogJSON string
+}
+
+// stripTOMLComment drops a trailing # comment outside quoted values.
+func stripTOMLComment(s string) string {
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			quote = c
+		} else if c == '#' {
+			return s[:i]
+		}
+	}
+	return s
+}
+
+func tomlScalar(s string) string {
+	v := strings.TrimSpace(stripTOMLComment(s))
+	if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
+		v = v[1 : len(v)-1]
+	}
+	return v
+}
+
+// codexModelConfig scans config.toml for default model, reasoning effort, and
+// model_catalog_json, honoring the active [profile] selection. It is a small
+// scan rather than a TOML dependency, matching the project's stdlib-first rule.
+func codexModelConfig(path string) codexModelConfigData {
+	if path == "" {
+		return codexModelConfigData{}
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return ""
+		return codexModelConfigData{}
 	}
+	top := map[string]string{}
+	profiles := map[string]map[string]string{}
+	section := ""
 	for _, line := range strings.Split(string(raw), "\n") {
 		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "[") {
-			break // past the top-level table
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
 		}
-		if !strings.HasPrefix(line, "model") {
+		if strings.HasPrefix(line, "[") {
+			section = strings.TrimSpace(strings.Trim(line, "[]"))
 			continue
 		}
 		kv := strings.SplitN(line, "=", 2)
-		if len(kv) != 2 || strings.TrimSpace(kv[0]) != "model" {
+		if len(kv) != 2 {
 			continue
 		}
-		v := strings.TrimSpace(kv[1])
-		v = strings.Trim(v, `"'`)
-		return v
+		key := strings.TrimSpace(kv[0])
+		val := tomlScalar(kv[1])
+		if section == "" {
+			top[key] = val
+		} else if name, ok := strings.CutPrefix(section, "profiles."); ok {
+			if profiles[name] == nil {
+				profiles[name] = map[string]string{}
+			}
+			profiles[name][key] = val
+		}
 	}
-	return ""
+	out := codexModelConfigData{
+		Model:            top["model"],
+		ReasoningEffort:  top["model_reasoning_effort"],
+		ModelCatalogJSON: top["model_catalog_json"],
+	}
+	if p := profiles[top["profile"]]; p != nil {
+		if v := p["model"]; v != "" {
+			out.Model = v
+		}
+		if v := p["model_reasoning_effort"]; v != "" {
+			out.ReasoningEffort = v
+		}
+		if v := p["model_catalog_json"]; v != "" {
+			out.ModelCatalogJSON = v
+		}
+	}
+	return out
+}
+
+func codexConfiguredModel(path string) string { return codexModelConfig(path).Model }
+
+func codexCatalogJSONPath(configPath, p string) string {
+	if p == "" {
+		return ""
+	}
+	if strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			p = filepath.Join(home, p[2:])
+		}
+	}
+	if !filepath.IsAbs(p) && configPath != "" {
+		p = filepath.Join(filepath.Dir(configPath), p)
+	}
+	return p
 }
 
 func codexFallbackModels() []backend.Model {
@@ -165,11 +269,14 @@ func codexFallbackModels() []backend.Model {
 
 type codexDocument struct {
 	Models []struct {
-		Slug                  string `json:"slug"`
-		DisplayName           string `json:"display_name"`
-		Visibility            string `json:"visibility"`
-		Priority              int    `json:"priority"`
-		DefaultReasoningLevel string `json:"default_reasoning_level"`
+		Slug                     string `json:"slug"`
+		DisplayName              string `json:"display_name"`
+		Visibility               string `json:"visibility"`
+		Priority                 int    `json:"priority"`
+		DefaultReasoningLevel    string `json:"default_reasoning_level"`
+		SupportedReasoningLevels []struct {
+			Effort string `json:"effort"`
+		} `json:"supported_reasoning_levels"`
 	} `json:"models"`
 }
 
@@ -262,66 +369,176 @@ func codexRemoteModels(ctx context.Context, baseURL, token string) []backend.Mod
 	return out
 }
 
+// probeAppServer asks the installed Codex app-server for its official
+// model/list catalog. Preserves the server's order, isDefault marker,
+// supported reasoning efforts, and per-model default effort.
+func (c *Codex) probeAppServer(ctx context.Context) ([]backend.Model, string, map[string]string, bool) {
+	if c.Cmd == "" {
+		return nil, "", nil, false
+	}
+	pctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	var env []string
+	if c.ConfigPath != "" {
+		env = []string{"CODEX_HOME=" + filepath.Dir(c.ConfigPath)}
+	}
+	client := appserver.New(c.Cmd, nil, nil, nil, env, nil)
+	defer client.Shutdown()
+	raw, err := client.ListModels(pctx)
+	if err != nil || len(raw) == 0 {
+		return nil, "", nil, false
+	}
+	var out []backend.Model
+	efforts := map[string]string{}
+	defModel := ""
+	seen := map[string]bool{}
+	for _, m := range raw {
+		if m.Hidden {
+			continue
+		}
+		id := m.Model
+		if id == "" {
+			id = m.ID
+		}
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		display := m.DisplayName
+		if display == "" {
+			display = id
+		}
+		model := backend.Model{ID: id, DisplayName: display}
+		for _, e := range m.SupportedReasoningEfforts {
+			if e.ReasoningEffort != "" {
+				model.ThinkingLevels = append(model.ThinkingLevels, e.ReasoningEffort)
+			}
+		}
+		if m.DefaultReasoningEffort != "" {
+			efforts[id] = m.DefaultReasoningEffort
+		}
+		if m.IsDefault {
+			defModel = id
+		}
+		out = append(out, model)
+	}
+	if len(out) == 0 {
+		return nil, "", nil, false
+	}
+	return out, defModel, efforts, true
+}
+
 func (c *Codex) Models(ctx context.Context) ([]backend.Model, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.cached != nil && time.Since(c.cachedAt) < catalogTTL {
+	key := c.cacheKey()
+	if c.cached != nil && c.cachedKey == key && time.Since(c.cachedAt) < catalogTTL {
 		return c.cached, nil
 	}
+	cfg := codexModelConfig(c.ConfigPath)
 	var out []backend.Model
-	seen := map[string]bool{}
-	// The configured default model first — with custom providers it is often
-	// the only id the account can actually run. It is a plain catalog entry;
-	// the UI uses the first entry to annotate its Default row.
-	if cfg := codexConfiguredModel(c.ConfigPath); cfg != "" {
-		out = append(out, backend.Model{ID: cfg, DisplayName: cfg})
-		seen[cfg] = true
+	efforts := map[string]string{}
+	defModel := ""
+
+	// Official source: Codex app-server model/list (what the CLI/UI picker
+	// consumes), including profile/account availability and model_catalog_json.
+	if probed, def, effs, ok := c.probeAppServer(ctx); ok {
+		out, defModel, efforts = probed, def, effs
 	}
-	// The provider's live catalog (OpenAI-compatible /models).
-	baseURL, token := codexProviderConfig(c.ConfigPath)
-	for _, m := range codexRemoteModels(ctx, baseURL, token) {
-		if seen[m.ID] {
-			continue
+	// Fallback for when the CLI probe is unavailable: a custom provider's
+	// /models then the on-disk models_cache.json.
+	if len(out) == 0 {
+		seen := map[string]bool{}
+		baseURL, token := codexProviderConfig(c.ConfigPath)
+		for _, m := range codexRemoteModels(ctx, baseURL, token) {
+			if m.ID == "" || seen[m.ID] {
+				continue
+			}
+			out = append(out, m)
+			seen[m.ID] = true
 		}
-		out = append(out, m)
-		seen[m.ID] = true
+		if len(out) == 0 {
+			doc, err := c.read()
+			if err == nil && len(doc.Models) > 0 {
+				for _, m := range doc.Models {
+					if m.Slug != "" && m.DefaultReasoningLevel != "" {
+						efforts[m.Slug] = m.DefaultReasoningLevel
+					}
+				}
+				picks := doc.Models[:0:0]
+				for _, m := range doc.Models {
+					if m.Visibility == "list" && m.Slug != "" {
+						picks = append(picks, m)
+					}
+				}
+				sort.SliceStable(picks, func(i, j int) bool { return picks[i].Priority < picks[j].Priority })
+				for _, m := range picks {
+					label := m.DisplayName
+					if label == "" {
+						label = m.Slug
+					}
+					model := backend.Model{ID: m.Slug, DisplayName: label}
+					for _, lvl := range m.SupportedReasoningLevels {
+						if lvl.Effort != "" {
+							model.ThinkingLevels = append(model.ThinkingLevels, lvl.Effort)
+						}
+					}
+					out = append(out, model)
+					seen[m.Slug] = true
+				}
+				if len(picks) > 0 {
+					defModel = picks[0].Slug
+				}
+			}
+		}
 	}
-	// The account cache (official Codex CLI flow) when no custom provider
-	// answered.
-	if len(out) <= 1 {
-		doc, err := c.read()
-		if err == nil && len(doc.Models) > 0 {
-			picks := doc.Models[:0:0]
-			for _, m := range doc.Models {
-				if m.Visibility == "list" && m.Slug != "" {
-					picks = append(picks, m)
-				}
+	// A configured model that the catalog doesn't enumerate (custom provider)
+	// still needs to be selectable and is the CLI's effective default.
+	if cfg.Model != "" {
+		found := false
+		for _, m := range out {
+			if m.ID == cfg.Model {
+				found = true
+				break
 			}
-			sort.SliceStable(picks, func(i, j int) bool { return picks[i].Priority < picks[j].Priority })
-			for _, m := range picks {
-				if seen[m.Slug] {
-					continue
-				}
-				label := m.DisplayName
-				if label == "" {
-					label = m.Slug
-				}
-				out = append(out, backend.Model{ID: m.Slug, DisplayName: label})
-				seen[m.Slug] = true
-			}
+		}
+		if !found {
+			out = append([]backend.Model{{ID: cfg.Model, DisplayName: cfg.Model}}, out...)
 		}
 	}
 	if len(out) == 0 {
-		return codexFallbackModels(), nil
+		out = codexFallbackModels()
+	}
+	if defModel == "" && len(out) > 0 {
+		defModel = out[0].ID
 	}
 	c.cached = out
 	c.cachedAt = time.Now()
+	c.cachedKey = key
+	c.defaultModel = defModel
+	c.defaultEfforts = efforts
 	return out, nil
 }
 
-// DefaultModel is the CLI-configured default (the catalog's leading entry).
-func (c *Codex) DefaultModel(context.Context) (string, error) {
-	return codexConfiguredModel(c.ConfigPath), nil
+// DefaultModel reports the configured default (config.toml model, honoring
+// the active profile), else the app-server's isDefault recommendation, else
+// the first catalog entry.
+func (c *Codex) DefaultModel(ctx context.Context) (string, error) {
+	if cfg := codexModelConfig(c.ConfigPath); cfg.Model != "" {
+		return cfg.Model, nil
+	}
+	if _, err := c.Models(ctx); err != nil {
+		return "", err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.defaultModel != "" {
+		return c.defaultModel, nil
+	}
+	if len(c.cached) > 0 {
+		return c.cached[0].ID, nil
+	}
+	return "", nil
 }
 
 // ValidateModel is permissive on purpose: with custom model_providers the
@@ -330,31 +547,40 @@ func (c *Codex) DefaultModel(context.Context) (string, error) {
 // refusal here.
 func (c Codex) ValidateModel(context.Context, string) error { return nil }
 
-func (c Codex) DefaultEffort(_ context.Context, model string) (string, error) {
-	if model == "" {
+// DefaultEffort reports config.toml's model_reasoning_effort override when
+// set, else the model's defaultReasoningEffort from app-server model/list (or
+// the on-disk cache fallback).
+func (c *Codex) DefaultEffort(ctx context.Context, model string) (string, error) {
+	cfg := codexModelConfig(c.ConfigPath)
+	if cfg.ReasoningEffort != "" {
+		return cfg.ReasoningEffort, nil
+	}
+	base, _, _ := strings.Cut(model, "#")
+	if base == "" {
 		return "", nil
 	}
-	doc, err := c.read()
-	if err != nil {
-		return "", err
+	_, _ = c.Models(ctx)
+	c.mu.Lock()
+	effort := c.defaultEfforts[base]
+	c.mu.Unlock()
+	if effort != "" {
+		return effort, nil
 	}
-	for _, m := range doc.Models {
-		if m.Slug == model {
-			return m.DefaultReasoningLevel, nil
+	if doc, err := c.read(); err == nil {
+		for _, m := range doc.Models {
+			if m.Slug == base {
+				return m.DefaultReasoningLevel, nil
+			}
 		}
 	}
 	return "", nil
 }
 
-// OpenCode lists the models `opencode models` reports (provider/model ids,
-// exactly what `opencode run --model` accepts). The list is cached for five
-// minutes — it changes only when providers/keys change.
-//
-// V2 selects the OpenCode 2 flavor: no `models` subcommand exists, so the
-// catalog comes from `opencode2 api /api/model` instead.
+// OpenCode lists the models OpenCode 2's GET /api/model reports
+// (provider/model ids, exactly what the service accepts). The list is cached
+// for the process lifetime — it changes only when providers/keys change.
 type OpenCode struct {
 	Cmd string
-	V2  bool
 
 	mu       sync.Mutex
 	cached   []backend.Model
@@ -369,37 +595,20 @@ func (c *OpenCode) Models(ctx context.Context) ([]backend.Model, error) {
 	}
 	cmd := c.Cmd
 	if cmd == "" {
-		cmd = "opencode"
+		cmd = "opencode2"
 	}
-	if c.V2 {
-		if models, err := c.modelsV2(ctx, cmd); err == nil {
-			c.cached = models
-			c.cachedAt = time.Now()
-		}
-		return c.cached, nil
+	if models, err := c.modelsV2(ctx, cmd); err == nil {
+		c.cached = models
+		c.cachedAt = time.Now()
 	}
-	out, err := exec.CommandContext(ctx, cmd, "models").Output()
-	if err != nil {
-		return c.cached, nil // fall back to whatever we had (nil = Default only)
-	}
-	var models []backend.Model
-	for _, line := range strings.Split(string(out), "\n") {
-		id := strings.TrimSpace(line)
-		if id == "" {
-			continue
-		}
-		models = append(models, backend.Model{ID: id, DisplayName: id})
-	}
-	c.cached = models
-	c.cachedAt = time.Now()
-	return models, nil
+	return c.cached, nil
 }
 
 // modelsV2 reads the catalog from GET /api/model: provider/model ids plus the
 // human name, restricted to enabled models whose provider is configured
-// (GET /api/provider) — i.e. only providers the user actually connected, the
-// same scope `opencode models` reports for v1. When the provider list is
-// unavailable the raw catalog is used rather than showing nothing.
+// (GET /api/provider) — i.e. only providers the user actually connected. When
+// the provider list is unavailable the raw catalog is used rather than showing
+// nothing.
 func (c *OpenCode) modelsV2(ctx context.Context, cmd string) ([]backend.Model, error) {
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
@@ -491,13 +700,9 @@ func (c *OpenCode) ValidateModel(ctx context.Context, model string) error {
 
 func (OpenCode) DefaultEffort(context.Context, string) (string, error) { return "", nil }
 
-// DefaultModel reports the CLI's own default model (v2: /api/model/default),
+// DefaultModel reports the service's own default model (/api/model/default),
 // so the pickers can name the default instead of showing a bare "Default".
-// "" for v1, which has no such query.
 func (c *OpenCode) DefaultModel(ctx context.Context) (string, error) {
-	if !c.V2 {
-		return "", nil
-	}
 	cmd := c.Cmd
 	if cmd == "" {
 		cmd = "opencode2"

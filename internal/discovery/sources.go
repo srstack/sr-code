@@ -1,6 +1,7 @@
 package discovery
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,10 @@ import (
 	"github.com/nexustar/usher/internal/kiro"
 	piagent "github.com/nexustar/usher/internal/pi"
 )
+
+// ErrSkipSession lets a Source omit a recognized on-disk artifact (for example
+// an unstarted blank dsh session) without treating it as a read failure.
+var ErrSkipSession = errors.New("skip session")
 
 // Source describes where one backend's session logs live on disk and how to
 // read them, so Discovery can scan Claude Code and Codex side by side without
@@ -36,6 +41,15 @@ type Source interface {
 // whole transcript. Discovery prefers it on the streaming hot path.
 type TailMetaReader interface {
 	ReadMetaTail(path string) (core.SessionMeta, error)
+}
+
+// ExternalArchiver is an optional Source capability for backends that keep
+// their own archive metadata outside usher's sessionmeta store (dsh stores
+// archived session ids in <DSH_HOME>/storages/workspace.json). Discovery unions
+// this with the local archive decisions so an archive in the native UI hides
+// the session in usher too.
+type ExternalArchiver interface {
+	IsExternallyArchived(sessionID string) bool
 }
 
 // ClaudeSource scans Claude Code's projects tree:
@@ -235,27 +249,18 @@ func (s KiroLegacySource) ReadMeta(path string) (core.SessionMeta, error) {
 	return kiro.ReadLegacySessionMeta(path)
 }
 
-// OpenCodeSource scans usher's shadow transcripts for opencode sessions:
-// <root>/<sanitized-cwd>/<id>.jsonl. opencode stores its native state in
-// SQLite, so usher writes this small Claude-shaped jsonl for sessions it
-// drives instead of binding discovery to opencode's internal database schema.
-// backend distinguishes OpenCode 1 ("opencode") from OpenCode 2 ("opencode2");
-// the file layout is identical.
-type OpenCodeSource struct {
-	root    string
-	backend string
-}
-
-func NewOpenCodeSource(root string) OpenCodeSource {
-	return OpenCodeSource{root: root, backend: "opencode"}
-}
+// OpenCodeSource scans usher's shadow transcripts for OpenCode 2 sessions:
+// <root>/<sanitized-cwd>/<id>.jsonl. OpenCode 2 keeps its native state behind
+// its service API, so usher writes this small Claude-shaped jsonl for sessions
+// it drives and syncs.
+type OpenCodeSource struct{ root string }
 
 // NewOpenCode2Source scans the OpenCode 2 shadow tree.
 func NewOpenCode2Source(root string) OpenCodeSource {
-	return OpenCodeSource{root: root, backend: "opencode2"}
+	return OpenCodeSource{root: root}
 }
 
-func (s OpenCodeSource) Backend() string { return s.backend }
+func (s OpenCodeSource) Backend() string { return "opencode2" }
 func (s OpenCodeSource) Root() string    { return s.root }
 
 func (s OpenCodeSource) IsSessionFile(path string) bool {

@@ -32,6 +32,7 @@ import (
 	piagent "github.com/nexustar/usher/internal/pi"
 	"github.com/nexustar/usher/internal/pluginapi"
 	"github.com/nexustar/usher/internal/push"
+	"github.com/nexustar/usher/internal/quota"
 	"github.com/nexustar/usher/internal/router"
 	"github.com/nexustar/usher/internal/sender"
 	"github.com/nexustar/usher/internal/sessionmeta"
@@ -132,10 +133,7 @@ func serve(args []string) error {
 	piSessionsDir := fs.String("pi-sessions-dir", defaultPiSessionsDir(),
 		"pi coding-agent sessions directory; the pi backend auto-enables when it exists")
 	piArgs := fs.String("pi-args", "", "extra flags for spawned pi RPC workers (space-separated)")
-	openCodeCmd := fs.String("opencode", "opencode", "path to the opencode binary (OpenCode backend)")
-	openCodeSessionsDir := fs.String("opencode-sessions-dir", "",
-		"usher-owned OpenCode shadow transcript directory; empty uses <data-dir>/opencode-sessions")
-	openCode2Cmd := fs.String("opencode2", "opencode2", "path to the opencode2 binary (OpenCode 2 backend)")
+	openCode2Cmd := fs.String("opencode2", "opencode2", "path to the opencode2 binary (OpenCode 2 backend and embedded web UI)")
 	openCode2SessionsDir := fs.String("opencode2-sessions-dir", "",
 		"usher-owned OpenCode 2 shadow transcript directory; empty uses <data-dir>/opencode2-sessions")
 	dshCmd := fs.String("dsh", "dsh", "path to the dsh binary (embedded DeepSeek Harness UI); empty disables")
@@ -145,12 +143,9 @@ func serve(args []string) error {
 	dshSessionsDir := fs.String("dsh-sessions-dir", defaultDshSessionsDir(),
 		"dsh sessions directory ($DSH_HOME/sessions); dsh sessions are listed in the sidebar when it exists")
 	openCodeWebPort := fs.Int("opencode-web-port", 7782,
-		"usher-side port for the embedded OpenCode web UI (child reuses the -opencode binary); 0 disables")
-	openCodeWebCmd := fs.String("opencode-web", "",
-		"binary for the embedded OpenCode web UI; empty reuses -opencode. Point it at opencode2 to embed the v2 UI "+
-			"(opencode2 serve: v2 API + web, HTTP Basic auth, injected by usher)")
+		"usher-side port for the embedded OpenCode web UI (opencode2 serve); 0 disables")
 	openCodeDir := fs.String("opencode-dir", "",
-		"working directory for the embedded opencode child; opencode's web UI shows sessions of the cwd project, so set this to your main project (empty inherits usher's cwd)")
+		"working directory for the embedded opencode2 child; its web UI shows sessions of the cwd project, so set this to your main project (empty inherits usher's cwd)")
 	kiroCmd := fs.String("kiro", "kiro-cli", "path to the kiro-cli binary (Kiro v3 backend)")
 	kiroSessionsDir := fs.String("kiro-sessions-dir", defaultKiroSessionsDir(),
 		"Kiro v3 sessions directory (~/.kiro/sessions); the kiro backend auto-enables when it exists")
@@ -231,9 +226,9 @@ func serve(args []string) error {
 	// defaultBackend (new-session/fallback) prefers Claude.
 	sources := []discovery.Source{}
 	backends := map[string]backend.Backend{}
+	quotas := map[string]quota.Provider{}
 	h := hook.New(filepath.Join(*dataDir, "auto-approve.json"))
 	defaultBackend := ""
-	var ocSync *opencode.Runtime
 	var oc2Sync *opencode.Runtime
 
 	if dir := *projectsDir; dir != "" && isDir(dir) {
@@ -254,7 +249,10 @@ func serve(args []string) error {
 		}
 		modelsPath := filepath.Join(filepath.Dir(dir), "models_cache.json")
 		codexCfgPath := filepath.Join(filepath.Dir(dir), "config.toml")
-		backends["codex"] = backend.Backend{Runtime: sender.NewCodex(*codexCmd, dir, *tmuxSocket+"-codex", hookSockPath(*dataDir), strings.Fields(*codexArgs), *maxLiveSessions, !*disableUsherTools, h, logger), Transcript: transcript.Codex{}, Forker: transcript.CodexForker{}, Models: &modelcatalog.Codex{Path: modelsPath, ConfigPath: codexCfgPath}}
+		backends["codex"] = backend.Backend{Runtime: sender.NewCodex(*codexCmd, dir, *tmuxSocket+"-codex", hookSockPath(*dataDir), strings.Fields(*codexArgs), *maxLiveSessions, !*disableUsherTools, h, logger), Transcript: transcript.Codex{}, Forker: transcript.CodexForker{}, Models: &modelcatalog.Codex{Path: modelsPath, ConfigPath: codexCfgPath, Cmd: *codexCmd}}
+		if *codexCmd != "" && commandExists(*codexCmd) {
+			quotas["codex"] = quota.NewCodex(*codexCmd, codexCfgPath)
+		}
 		// codex's per-account model catalog sits next to the sessions dir.
 		if defaultBackend == "" {
 			defaultBackend = "codex"
@@ -279,26 +277,6 @@ func serve(args []string) error {
 		}
 		logger.Info("pi backend enabled", "sessions_dir", dir)
 	}
-	if *openCodeSessionsDir == "" {
-		*openCodeSessionsDir = filepath.Join(*dataDir, "opencode-sessions")
-	}
-	if *openCodeCmd != "" && commandExists(*openCodeCmd) {
-		if err := os.MkdirAll(*openCodeSessionsDir, 0o755); err != nil {
-			return fmt.Errorf("create opencode sessions dir: %w", err)
-		}
-		sources = append(sources, discovery.NewOpenCodeSource(*openCodeSessionsDir))
-		ocRuntime := opencode.NewRuntime(*openCodeCmd, *openCodeSessionsDir, logger)
-		backends["opencode"] = backend.Backend{
-			Runtime:    ocRuntime,
-			Transcript: transcript.Claude{},
-			Models:     &modelcatalog.OpenCode{Cmd: *openCodeCmd},
-		}
-		ocSync = ocRuntime
-		if defaultBackend == "" {
-			defaultBackend = "opencode"
-		}
-		logger.Info("opencode backend enabled", "sessions_dir", *openCodeSessionsDir)
-	}
 	if *openCode2SessionsDir == "" {
 		*openCode2SessionsDir = filepath.Join(*dataDir, "opencode2-sessions")
 	}
@@ -316,7 +294,7 @@ func serve(args []string) error {
 		backends["opencode2"] = backend.Backend{
 			Runtime:    opencode.NewAPIRuntime(*openCode2Cmd, *openCode2SessionsDir, oc2Runtime, h, logger),
 			Transcript: transcript.Claude{},
-			Models:     &modelcatalog.OpenCode{Cmd: *openCode2Cmd, V2: true},
+			Models:     &modelcatalog.OpenCode{Cmd: *openCode2Cmd},
 		}
 		oc2Sync = oc2Runtime
 		if defaultBackend == "" {
@@ -333,6 +311,7 @@ func serve(args []string) error {
 			Transcript: kiro.Transcript{},
 			Models:     kiroRuntime.Models(),
 		}
+		quotas["kiro"] = quota.NewKiro(*kiroCmd)
 		if defaultBackend == "" {
 			defaultBackend = "kiro"
 		}
@@ -354,9 +333,9 @@ func serve(args []string) error {
 	}
 
 	if len(backends) == 0 {
-		return fmt.Errorf("no backend found: Claude %q, Codex %q, pi %q, and OpenCode %q are unavailable.\n"+
+		return fmt.Errorf("no backend found: Claude %q, Codex %q, pi %q, and OpenCode 2 %q are unavailable.\n"+
 			"  run a supported agent once first, or pass its sessions-directory flag.",
-			*projectsDir, *codexSessionsDir, *piSessionsDir, *openCodeCmd)
+			*projectsDir, *codexSessionsDir, *piSessionsDir, *openCode2Cmd)
 	}
 
 	// dsh sessions are driven over ACP (dsh --profile acp) when the dsh binary
@@ -368,9 +347,10 @@ func serve(args []string) error {
 		sources = append(sources, discovery.NewDshSource(dir))
 		b := backend.Backend{Transcript: dsh.Transcript{}}
 		if *dshCmd != "" && commandExists(*dshCmd) {
-			b.Runtime = dsh.NewRuntime(*dshCmd, h, logger)
+			b.Runtime = dsh.NewRuntimeWithMaxLive(*dshCmd, h, *maxLiveSessions, logger)
 		}
 		backends["dsh"] = b
+		quotas["dsh"] = quota.NewDeepSeek(*dshDir)
 		logger.Info("dsh sessions enabled", "sessions_dir", dir, "interactive", b.Runtime != nil)
 	}
 
@@ -448,12 +428,15 @@ func serve(args []string) error {
 		return err
 	}
 
-	// Embedded agent UIs (dsh/opencode/kimi): optional children spawned on
+	// Embedded agent UIs (dsh/opencode2/kimi): optional children spawned on
 	// free loopback ports, each surfaced on its own auth-guarded listener.
 	// Their lifetimes are bound to ctx (CommandContext kills them on
 	// shutdown); a missing binary or failed start just skips that embed.
+	if *kimiCmd != "" && commandExists(*kimiCmd) {
+		quotas["kimi"] = quota.NewKimi(*kimiCmd)
+	}
 	var embedMounts []web.EmbedMount
-	specs, mounts := embedSpecs(*dshCmd, *dshPort, *dshDir, *openCodeCmd, *openCodeWebPort, *openCodeDir, *openCodeWebCmd, *kimiCmd, *kimiPort)
+	specs, mounts := embedSpecs(*dshCmd, *dshPort, *dshDir, *openCode2Cmd, *openCodeWebPort, *openCodeDir, *kimiCmd, *kimiPort)
 	for i, spec := range specs {
 		proc, err := embed.Start(ctx, spec, logger)
 		if err != nil {
@@ -465,10 +448,6 @@ func serve(args []string) error {
 		logger.Info("embed started", "name", spec.Name, "listen_port", mounts[i].ListenPort)
 	}
 
-	if ocSync != nil {
-		ocSync.LoadTombstones()
-		go opencode.SyncLoop(ctx, ocSync, logger)
-	}
 	if oc2Sync != nil {
 		oc2Sync.LoadTombstones()
 		go opencode.SyncLoop(ctx, oc2Sync, logger)
@@ -505,6 +484,7 @@ func serve(args []string) error {
 	themePath := filepath.Join(*dataDir, "theme.css")
 	srv := web.NewServer(*addr, hookSockPath(*dataDir), attachmentsDir, authStore, r, mainStore, agent, pushMgr, *editorURL, *uiDir, themePath, logger)
 	srv.Embeds = embedMounts
+	srv.Quotas = quotas
 
 	// Foreign-turn watcher: turns usher didn't start (background workflow
 	// continuations, pane-typed prompts) get relayed to the chats that
@@ -583,7 +563,7 @@ var _ pluginapi.RouterAPI = (*router.Router)(nil)
 // usher-side listen ports. A UI is included only when its binary name is
 // non-empty AND its port is non-zero. Mounts are returned aligned with
 // specs; Process is filled in by serve() once each child starts.
-func embedSpecs(dshCmd string, dshPort int, dshDir string, ocCmd string, ocPort int, ocDir string, ocWebCmd string, kimiCmd string, kimiPort int) ([]embed.Spec, []web.EmbedMount) {
+func embedSpecs(dshCmd string, dshPort int, dshDir string, oc2Cmd string, ocPort int, ocDir string, kimiCmd string, kimiPort int) ([]embed.Spec, []web.EmbedMount) {
 	var specs []embed.Spec
 	var mounts []web.EmbedMount
 	add := func(cmd string, port int, spec embed.Spec) {
@@ -605,32 +585,26 @@ func embedSpecs(dshCmd string, dshPort int, dshDir string, ocCmd string, ocPort 
 		Dir:     dshDir,
 		RootAPI: true,
 	})
-	// OpenCode web: v1 and v2 differ. v1 (`opencode web`) binds loopback and is
-	// unauthenticated; v2 (`opencode2 serve`) serves the new UI behind HTTP
-	// Basic auth, so usher generates a password (exported to the child, also
-	// injected into proxied requests) and pins --hostname/--port.
-	ocWebBin := ocWebCmd
-	if ocWebBin == "" {
-		ocWebBin = ocCmd
-	}
-	ocSpec := embed.Spec{Name: "opencode", Title: "OpenCode", HealthPath: "/", Dir: ocDir}
-	if strings.Contains(filepath.Base(ocWebBin), "opencode2") {
-		pw := randomHex(24)
-		ocSpec.Args = []string{"serve", "--hostname", "127.0.0.1", "--port", "{port}"}
-		ocSpec.Env = []string{"OPENCODE_SERVER_PASSWORD=" + pw}
-		ocSpec.BasicAuth = "opencode:" + pw
-	} else {
-		ocSpec.Args = []string{"web", "--port", "{port}", "--hostname", "127.0.0.1"}
-	}
-	add(ocWebBin, ocPort, ocSpec)
-	// Flags per Moonshot kimi-cli (`kimi web --no-open --port N`, loopback by
-	// default). kimi 2.x prints "Local: http://127.0.0.1:N/#token=…" — the
-	// token travels in the URL fragment, which embed.Start captures and the
-	// iframe inherits. Verified against kimi 2.0.0.
+	// OpenCode 2 (`opencode2 serve`) serves the web UI behind HTTP Basic auth,
+	// so usher generates a password (exported to the child, also injected into
+	// proxied requests) and pins --hostname/--port.
+	ocPw := randomHex(24)
+	add(oc2Cmd, ocPort, embed.Spec{
+		Name: "opencode", Title: "OpenCode",
+		Args:       []string{"serve", "--hostname", "127.0.0.1", "--port", "{port}"},
+		Env:        []string{"OPENCODE_SERVER_PASSWORD=" + ocPw},
+		BasicAuth:  "opencode:" + ocPw,
+		HealthPath: "/",
+		Dir:        ocDir,
+	})
+	// Flags per Moonshot kimi-code 2.x (`kimi web --json --port N`, loopback
+	// by default). --json implies --no-open and emits one ready JSON line with
+	// origin/token, which embed.Start turns into the iframe's #token= suffix
+	// (older 2.x human banners are still covered by the fragment capture).
 	add(kimiCmd, kimiPort, embed.Spec{
 		Name: "kimi", Title: "Kimi Code",
-		Args:       []string{"web", "--no-open", "--port", "{port}"},
-		HealthPath: "/", URLPattern: `(http://\S+)`,
+		Args:       []string{"web", "--json", "--port", "{port}"},
+		HealthPath: "/", JSONReady: true,
 	})
 	return specs, mounts
 }

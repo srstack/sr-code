@@ -25,6 +25,7 @@ func ReadSessionMeta(path string) (core.SessionMeta, error) {
 	meta.StartedAt = s.CreatedAt
 	meta.LastInputAt = s.LastModifiedAt
 	meta.Runtime.Model = s.ModelID
+	meta.Runtime.Effort = s.Meta.Kiro.EffortLevel
 	if st, err := os.Stat(path); err == nil {
 		meta.LastEventAt = st.ModTime()
 	}

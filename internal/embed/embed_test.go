@@ -30,9 +30,12 @@ func TestMain(m *testing.M) {
 				port = os.Args[i+1]
 			}
 		}
-		if os.Getenv("EMBED_TEST_URL_STYLE") == "fragment" {
+		switch os.Getenv("EMBED_TEST_URL_STYLE") {
+		case "fragment":
 			fmt.Println("Local:    http://127.0.0.1:" + port + "/#token=sekret")
-		} else {
+		case "json":
+			fmt.Println(`{"origin":"http://127.0.0.1:` + port + `","token":"sekret"}`)
+		default:
 			fmt.Println("listening on http://127.0.0.1:" + port + "/?token=sekret") // stdout capture target
 		}
 		http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
@@ -116,6 +119,28 @@ func TestProcessCapturesFragmentToken(t *testing.T) {
 		Args:       []string{"--port", "{port}"},
 		Env:        []string{"EMBED_TEST_CHILD=1", "EMBED_TEST_URL_STYLE=fragment"},
 		HealthPath: "/", URLPattern: `(http://\S+)`,
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for p.StartQuery() == "" && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if got := p.StartQuery(); got != "#token=sekret" {
+		t.Fatalf("StartQuery = %q, want %q", got, "#token=sekret")
+	}
+}
+
+func TestProcessCapturesJSONReadyToken(t *testing.T) {
+	self, _ := os.Executable()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	p, err := Start(ctx, Spec{
+		Name: "test", Title: "Test", Cmd: self,
+		Args:       []string{"--port", "{port}"},
+		Env:        []string{"EMBED_TEST_CHILD=1", "EMBED_TEST_URL_STYLE=json"},
+		HealthPath: "/", JSONReady: true,
 	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)

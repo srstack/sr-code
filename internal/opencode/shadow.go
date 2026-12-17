@@ -15,7 +15,7 @@ import (
 // assembler, and fork machinery all parse it unmodified.
 
 // toolState and toolMeta are the opencode tool-call payload shapes, shared by
-// the live stream (partPayload) and the export converter (exportPart).
+// the live stream and the sync converter (partPayload).
 type toolState struct {
 	Status   string          `json:"status"`
 	Input    json.RawMessage `json:"input"`
@@ -150,28 +150,6 @@ func fenceDiff(body string) string {
 	}
 	ticks := strings.Repeat("`", max(3, longest+1))
 	return ticks + "diff\n" + body + "\n" + ticks
-}
-
-// withModel stamps message.model on an assistant line so the transcript and
-// live UI show which model produced the turn. No-op for user/system lines or
-// an empty model.
-func withModel(raw json.RawMessage, model string) json.RawMessage {
-	if model == "" || model == "default" {
-		return raw
-	}
-	var doc map[string]any
-	if json.Unmarshal(raw, &doc) != nil {
-		return raw
-	}
-	if doc["type"] != "assistant" {
-		return raw
-	}
-	msg, ok := doc["message"].(map[string]any)
-	if !ok {
-		return raw
-	}
-	msg["model"] = model
-	return mustMarshal(doc)
 }
 
 func assistantLine(sessionID string, blocks []map[string]any, ts time.Time) json.RawMessage {

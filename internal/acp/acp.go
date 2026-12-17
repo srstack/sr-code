@@ -274,7 +274,17 @@ func (c *Conn) Initialize(ctx context.Context) error {
 
 // SessionNew creates a session and returns its id.
 func (c *Conn) SessionNew(ctx context.Context, cwd string) (string, error) {
-	raw, err := c.Call(ctx, "session/new", map[string]any{"cwd": cwd, "mcpServers": []any{}})
+	return c.SessionNewWithMeta(ctx, cwd, nil)
+}
+
+// SessionNewWithMeta creates a session with an optional _meta payload (e.g.
+// kiro's _meta.kiro model/effort initial selection).
+func (c *Conn) SessionNewWithMeta(ctx context.Context, cwd string, meta map[string]any) (string, error) {
+	params := map[string]any{"cwd": cwd, "mcpServers": []any{}}
+	if len(meta) > 0 {
+		params["_meta"] = meta
+	}
+	raw, err := c.Call(ctx, "session/new", params)
 	if err != nil {
 		return "", err
 	}
@@ -302,6 +312,32 @@ func (c *Conn) SessionLoad(ctx context.Context, id, cwd string) error {
 // SessionResume attaches to an existing session (dsh's session/resume).
 func (c *Conn) SessionResume(ctx context.Context, id, cwd string) error {
 	_, err := c.Call(ctx, "session/resume", map[string]any{"sessionId": id, "cwd": cwd})
+	return err
+}
+
+// SessionClose quiesces and releases one ACP session, flushing its persistence.
+func (c *Conn) SessionClose(ctx context.Context, id string) error {
+	_, err := c.Call(ctx, "session/close", map[string]any{"sessionId": id})
+	return err
+}
+
+// SessionSetConfigOption sets an ACP session configuration option (e.g.
+// kiro v3's "model" or "effortLevel").
+func (c *Conn) SessionSetConfigOption(ctx context.Context, id, configID, value string) error {
+	_, err := c.Call(ctx, "session/set_config_option", map[string]any{
+		"sessionId": id,
+		"configId":  configID,
+		"value":     value,
+	})
+	return err
+}
+
+// SessionSetModel sets the legacy v2 ACP session model.
+func (c *Conn) SessionSetModel(ctx context.Context, id, model string) error {
+	_, err := c.Call(ctx, "session/set_model", map[string]any{
+		"sessionId": id,
+		"model":     model,
+	})
 	return err
 }
 

@@ -25,7 +25,7 @@ func TestShadowFetchDeterministic(t *testing.T) {
 	msg.Info.ID = "msg_1"
 	msg.Info.Role = "assistant"
 
-	// build mirrors the lines fetchSession writes for one user prompt plus
+	// build mirrors the lines v2FetchSession writes for one user prompt plus
 	// one assistant message with a completed tool call, ending in the
 	// sync-meta footer.
 	build := func(prev syncMeta) []byte {

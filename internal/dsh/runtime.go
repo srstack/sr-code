@@ -17,18 +17,22 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nexustar/usher/internal/core"
+
 	"github.com/nexustar/usher/internal/acp"
 	"github.com/nexustar/usher/internal/backend"
 	"github.com/nexustar/usher/internal/hook"
 )
 
 type Runtime struct {
-	cmd    string
-	logger *slog.Logger
-	hooks  *hook.Manager
+	cmd     string
+	logger  *slog.Logger
+	hooks   *hook.Manager
+	maxLive int
 
-	mu      sync.Mutex
-	workers map[string]*worker
+	mu       sync.Mutex
+	workers  map[string]*worker
+	starting int
 }
 
 type worker struct {
@@ -40,10 +44,67 @@ type worker struct {
 }
 
 func NewRuntime(cmd string, hooks *hook.Manager, logger *slog.Logger) *Runtime {
+	return NewRuntimeWithMaxLive(cmd, hooks, 8, logger)
+}
+
+// NewRuntimeWithMaxLive builds a runtime bounded to maxLive idle-or-busy ACP
+// child processes; the least-recently-used idle worker is evicted on demand.
+func NewRuntimeWithMaxLive(cmd string, hooks *hook.Manager, maxLive int, logger *slog.Logger) *Runtime {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Runtime{cmd: cmd, logger: logger, hooks: hooks, workers: map[string]*worker{}}
+	if maxLive <= 0 {
+		maxLive = 8
+	}
+	return &Runtime{cmd: cmd, logger: logger, hooks: hooks, maxLive: maxLive, workers: map[string]*worker{}}
+}
+
+func (r *Runtime) releaseStart() {
+	r.mu.Lock()
+	r.starting--
+	r.mu.Unlock()
+}
+
+// reserve makes room for a new ACP worker, evicting the least-recently-used
+// idle one when at capacity. The returned victim has already been removed
+// from the map and must be closed by the caller.
+func (r *Runtime) reserve() (*worker, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.workers)+r.starting < r.maxLive {
+		r.starting++
+		return nil, nil
+	}
+	var victimID string
+	var victim *worker
+	for id, w := range r.workers {
+		if w.busy {
+			continue
+		}
+		if victim == nil || w.lastUsed.Before(victim.lastUsed) {
+			victimID, victim = id, w
+		}
+	}
+	if victim == nil {
+		return nil, fmt.Errorf("maximum live dsh sessions (%d) are all busy", r.maxLive)
+	}
+	delete(r.workers, victimID)
+	r.starting++
+	return victim, nil
+}
+
+// closeWorker closes one ACP session cleanly (flush + descendant teardown) and
+// then terminates its child process.
+func (r *Runtime) closeWorker(w *worker) {
+	if w == nil || w.conn == nil {
+		return
+	}
+	if w.id != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = w.conn.SessionClose(ctx, w.id)
+		cancel()
+	}
+	_ = w.conn.Close()
 }
 
 func (r *Runtime) spawn(ctx context.Context, id, cwd string) (*worker, error) {
@@ -63,31 +124,49 @@ func (r *Runtime) spawn(ctx context.Context, id, cwd string) (*worker, error) {
 }
 
 func (r *Runtime) workerFor(ctx context.Context, id, cwd string) (*worker, error) {
-	r.mu.Lock()
-	w := r.workers[id]
-	r.mu.Unlock()
-	if w != nil {
-		select {
-		case <-w.conn.Done():
-			r.mu.Lock()
-			delete(r.workers, id)
-			r.mu.Unlock()
-		default:
-			return w, nil
+	for {
+		r.mu.Lock()
+		w := r.workers[id]
+		if w != nil {
+			select {
+			case <-w.conn.Done():
+				delete(r.workers, id)
+			default:
+				w.lastUsed = time.Now()
+				r.mu.Unlock()
+				return w, nil
+			}
 		}
+		r.mu.Unlock()
+
+		victim, err := r.reserve()
+		if err != nil {
+			return nil, err
+		}
+		if victim != nil {
+			r.closeWorker(victim)
+		}
+		w, err = r.spawn(ctx, id, cwd)
+		if err != nil {
+			r.releaseStart()
+			return nil, err
+		}
+		if err := w.conn.SessionResume(ctx, id, cwd); err != nil {
+			r.releaseStart()
+			w.conn.Close()
+			return nil, fmt.Errorf("dsh resume %s: %w", id, err)
+		}
+		r.mu.Lock()
+		r.starting--
+		if existing := r.workers[id]; existing != nil {
+			r.mu.Unlock()
+			r.closeWorker(w)
+			return existing, nil
+		}
+		r.workers[id] = w
+		r.mu.Unlock()
+		return w, nil
 	}
-	w, err := r.spawn(ctx, id, cwd)
-	if err != nil {
-		return nil, err
-	}
-	if err := w.conn.SessionResume(ctx, id, cwd); err != nil {
-		w.conn.Close()
-		return nil, fmt.Errorf("dsh resume %s: %w", id, err)
-	}
-	r.mu.Lock()
-	r.workers[id] = w
-	r.mu.Unlock()
-	return w, nil
 }
 
 // Start creates a new dsh session and runs the first turn.
@@ -99,12 +178,21 @@ func (r *Runtime) Start(ctx context.Context, req backend.StartRequest) (string, 
 			return "", nil, err
 		}
 	}
+	victim, err := r.reserve()
+	if err != nil {
+		return "", nil, err
+	}
+	if victim != nil {
+		r.closeWorker(victim)
+	}
 	w, err := r.spawn(ctx, "", req.Cwd)
 	if err != nil {
+		r.releaseStart()
 		return "", nil, err
 	}
 	id, err := w.conn.SessionNew(ctx, req.Cwd)
 	if err != nil || id == "" {
+		r.releaseStart()
 		w.conn.Close()
 		if err == nil {
 			err = errors.New("dsh did not return a session id")
@@ -113,6 +201,7 @@ func (r *Runtime) Start(ctx context.Context, req backend.StartRequest) (string, 
 	}
 	w.id = id
 	r.mu.Lock()
+	r.starting--
 	r.workers[id] = w
 	r.mu.Unlock()
 	return id, r.runTurn(ctx, w, req.Prompt, true), nil
@@ -127,13 +216,15 @@ func (r *Runtime) Send(ctx context.Context, id, prompt, cwd string) (<-chan back
 }
 
 // runTurn executes one prompt and streams display events until it ends. dsh
-// writes its own event log; only deltas and tool placeholders are emitted
-// live, and the disk transcript is the truth at turn end.
+// writes its own event log; deltas, tool cards, and usage are emitted live,
+// and the disk transcript is the truth at turn end.
 func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh bool) <-chan backend.Event {
 	out := make(chan backend.Event, 64)
 	r.mu.Lock()
 	w.busy = true
+	w.lastUsed = time.Now()
 	r.mu.Unlock()
+	tr := newUpdateTranslator()
 
 	updates := make(chan acp.Update, 256)
 	w.conn.SetUpdateHandler(func(u acp.Update) {
@@ -184,8 +275,8 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 		for {
 			select {
 			case u := <-updates:
-				if ev := translateUpdate(u); ev != nil {
-					if !emit(*ev) {
+				for _, ev := range tr.translate(u) {
+					if !emit(ev) {
 						return
 					}
 				}
@@ -207,18 +298,72 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 	return out
 }
 
-// translateUpdate maps one ACP session/update to a display event. dsh's disk
-// log owns history; live only needs streaming text.
-func translateUpdate(u acp.Update) *backend.Event {
+// updateTranslator tracks in-flight tool calls within one turn so ACP's
+// generic tool lifecycle can be rendered live as the same tool parts the
+// disk transcript produces.
+type updateTranslator struct {
+	tools map[string]core.TurnPart
+}
+
+func newUpdateTranslator() *updateTranslator {
+	return &updateTranslator{tools: map[string]core.TurnPart{}}
+}
+
+func (t *updateTranslator) translate(u acp.Update) []backend.Event {
 	switch u.SessionUpdate {
 	case "agent_message_chunk", "agent_thought_chunk":
 		if u.Text() == "" {
 			return nil
 		}
 		raw, _ := json.Marshal(backend.PartDeltaPayload{Delta: u.Text()})
-		return &backend.Event{Type: backend.EventPartDelta, Raw: raw}
+		return []backend.Event{{Type: backend.EventPartDelta, Raw: raw}}
+	case "tool_call":
+		name := u.Title
+		if name == "" {
+			name = "tool"
+		}
+		part := core.TurnPart{
+			Type:       "tool",
+			ToolName:   name,
+			ToolTarget: toolTarget(name, string(u.RawInput)),
+			ToolUseID:  u.ToolCallID,
+			Time:       time.Now().UTC(),
+		}
+		if u.ToolCallID != "" {
+			t.tools[u.ToolCallID] = part
+		}
+		return []backend.Event{partEvent(part)}
+	case "tool_call_update":
+		part, ok := t.tools[u.ToolCallID]
+		if !ok {
+			part = core.TurnPart{Type: "tool", ToolName: u.Title, ToolUseID: u.ToolCallID, Time: time.Now().UTC()}
+			if part.ToolName == "" {
+				part.ToolName = "tool"
+			}
+		}
+		part.Content = u.ToolOutputText()
+		if part.Content == "" {
+			if u.Status == "failed" {
+				part.Content = "failed"
+			} else {
+				part.Content = "(no output)"
+			}
+		}
+		delete(t.tools, u.ToolCallID)
+		return []backend.Event{partEvent(part)}
+	case "usage_update":
+		if u.Used <= 0 && u.Size <= 0 {
+			return nil
+		}
+		raw, _ := json.Marshal(core.SessionRuntime{ContextTokens: u.Used, ContextWindow: u.Size})
+		return []backend.Event{{Type: backend.EventRuntime, Raw: raw}}
 	}
 	return nil
+}
+
+func partEvent(p core.TurnPart) backend.Event {
+	raw, _ := json.Marshal(map[string]any{"role": "assistant", "ts": p.Time, "part": p})
+	return backend.Event{Type: backend.EventPart, Raw: raw}
 }
 
 // handleServerRequest relays session/request_permission to usher's
@@ -313,9 +458,7 @@ func (r *Runtime) Kill(sessionID string) error {
 	w := r.workers[sessionID]
 	delete(r.workers, sessionID)
 	r.mu.Unlock()
-	if w != nil {
-		w.conn.Close()
-	}
+	r.closeWorker(w)
 	return nil
 }
 
@@ -327,7 +470,13 @@ func (r *Runtime) Shutdown() {
 	}
 	r.workers = map[string]*worker{}
 	r.mu.Unlock()
+	var wg sync.WaitGroup
 	for _, w := range workers {
-		w.conn.Close()
+		wg.Add(1)
+		go func(w *worker) {
+			defer wg.Done()
+			r.closeWorker(w)
+		}(w)
 	}
+	wg.Wait()
 }
