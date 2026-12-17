@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nexustar/usher/internal/agent/usheragent"
+	"github.com/nexustar/usher/internal/agy"
 	"github.com/nexustar/usher/internal/auth"
 	"github.com/nexustar/usher/internal/backend"
 	"github.com/nexustar/usher/internal/broker"
@@ -149,6 +150,9 @@ func serve(args []string) error {
 	kiroCmd := fs.String("kiro", "kiro-cli", "path to the kiro-cli binary (Kiro v3 backend)")
 	kiroSessionsDir := fs.String("kiro-sessions-dir", defaultKiroSessionsDir(),
 		"Kiro v3 sessions directory (~/.kiro/sessions); the kiro backend auto-enables when it exists")
+	agyCmd := fs.String("agy", "agy", "path to the agy binary (Antigravity CLI backend)")
+	agySessionsDir := fs.String("agy-sessions-dir", "",
+		"usher-owned Antigravity shadow transcript directory; empty uses <data-dir>/agy-sessions")
 	kimiCmd := fs.String("kimi", "",
 		"path to the Moonshot kimi-cli binary (embedded Kimi Code web UI); empty disables. "+
 			"Set it in the service (e.g. --kimi ~/.local/bin/kimi); kimi 2.x binds loopback and prints its token URL")
@@ -230,6 +234,7 @@ func serve(args []string) error {
 	h := hook.New(filepath.Join(*dataDir, "auto-approve.json"))
 	defaultBackend := ""
 	var oc2Sync *opencode.Runtime
+	var agySync *agy.Runtime
 
 	if dir := *projectsDir; dir != "" && isDir(dir) {
 		sources = append(sources, discovery.NewClaudeSource(dir))
@@ -332,10 +337,32 @@ func serve(args []string) error {
 		}
 	}
 
+	if *agySessionsDir == "" {
+		*agySessionsDir = filepath.Join(*dataDir, "agy-sessions")
+	}
+	if *agyCmd != "" && commandExists(*agyCmd) {
+		if err := os.MkdirAll(*agySessionsDir, 0o755); err != nil {
+			return fmt.Errorf("create agy sessions dir: %w", err)
+		}
+		sources = append(sources, discovery.NewAgySource(*agySessionsDir))
+		agyRuntime := agy.NewRuntime(*agyCmd, *agySessionsDir, *maxLiveSessions, h, logger)
+		agySync = agyRuntime
+		backends["agy"] = backend.Backend{
+			Runtime:    agyRuntime,
+			Transcript: transcript.Claude{},
+			Models:     agyRuntime.Models(),
+		}
+		quotas["agy"] = quota.NewAgy(*agyCmd)
+		if defaultBackend == "" {
+			defaultBackend = "agy"
+		}
+		logger.Info("agy backend enabled", "sessions_dir", *agySessionsDir)
+	}
+
 	if len(backends) == 0 {
-		return fmt.Errorf("no backend found: Claude %q, Codex %q, pi %q, and OpenCode 2 %q are unavailable.\n"+
+		return fmt.Errorf("no backend found: Claude %q, Codex %q, pi %q, OpenCode 2 %q, Kiro %q, and agy %q are unavailable.\n"+
 			"  run a supported agent once first, or pass its sessions-directory flag.",
-			*projectsDir, *codexSessionsDir, *piSessionsDir, *openCode2Cmd)
+			*projectsDir, *codexSessionsDir, *piSessionsDir, *openCode2Cmd, *kiroCmd, *agyCmd)
 	}
 
 	// dsh sessions are driven over ACP (dsh --profile acp) when the dsh binary
@@ -451,6 +478,10 @@ func serve(args []string) error {
 	if oc2Sync != nil {
 		oc2Sync.LoadTombstones()
 		go opencode.SyncLoop(ctx, oc2Sync, logger)
+	}
+	if agySync != nil {
+		agySync.LoadTombstones()
+		go agy.SyncLoop(ctx, agySync, logger)
 	}
 
 	if pushMgr != nil {

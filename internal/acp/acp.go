@@ -1,8 +1,8 @@
 // Package acp is a minimal Agent Client Protocol client over newline-delimited
-// JSON-RPC stdio — enough to drive kiro (`kiro-cli acp`) and dsh
-// (`dsh --profile acp`): initialize, session new/load/resume, prompt with
-// streamed session/update notifications, cancellation, and permission
-// requests relayed to a handler.
+// JSON-RPC stdio — enough to drive kiro (`kiro-cli acp`), dsh
+// (`dsh --profile acp`), and agy (`agy acp`): initialize, session
+// new/load/resume, prompt with streamed session/update notifications,
+// cancellation, and permission requests relayed to a handler.
 package acp
 
 import (
@@ -25,14 +25,14 @@ type Conn struct {
 	pending map[int64]chan rpcResult
 	nextID  int64
 
-	onUpdate   func(Update)
-	onRequest  func(id int64, m ServerRequest) // server→client requests (permissions)
-	writeErrMu sync.Mutex
-	writeErr   error
-	done       chan struct{}
-	closeOnce  sync.Once
-	updateMu   sync.RWMutex
-	errTail    *tailBuffer
+	onUpdate  func(Update)
+	onRequest func(id json.RawMessage, m ServerRequest) // server→client requests (permissions)
+	writeMu   sync.Mutex
+	writeErr  error
+	done      chan struct{}
+	closeOnce sync.Once
+	updateMu  sync.RWMutex
+	errTail   *tailBuffer
 }
 
 // tailBuffer keeps the last bytes of a stream for error messages.
@@ -81,7 +81,10 @@ type rpcError struct {
 func (e *rpcError) Error() string { return e.Message }
 
 // ServerRequest is a server→client request (e.g. session/request_permission).
+// ID is the raw JSON-RPC id; servers may use numbers or strings, and Respond
+// must echo it unchanged.
 type ServerRequest struct {
+	ID     json.RawMessage
 	Method string
 	Params json.RawMessage
 }
@@ -91,6 +94,7 @@ type PermissionParams struct {
 	SessionID string `json:"sessionId"`
 	ToolCall  struct {
 		ToolCallID string          `json:"toolCallId"`
+		Name       string          `json:"name"`
 		Title      string          `json:"title"`
 		Kind       string          `json:"kind"`
 		RawInput   json.RawMessage `json:"rawInput"`
@@ -105,7 +109,7 @@ type PermissionParams struct {
 // Start launches cmd and reads its stdout as the ACP stream. onUpdate receives
 // session/update notifications; onRequest receives server→client requests and
 // must answer via Respond.
-func Start(ctx context.Context, name string, args []string, dir string, onUpdate func(Update), onRequest func(id int64, m ServerRequest)) (*Conn, error) {
+func Start(ctx context.Context, name string, args []string, dir string, onUpdate func(Update), onRequest func(id json.RawMessage, m ServerRequest)) (*Conn, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	if dir != "" {
 		cmd.Dir = dir
@@ -145,39 +149,44 @@ func Start(ctx context.Context, name string, args []string, dir string, onUpdate
 	return c, nil
 }
 
-func (c *Conn) readLoop(onUpdate func(Update), onRequest func(id int64, m ServerRequest)) {
+func (c *Conn) readLoop(onUpdate func(Update), onRequest func(id json.RawMessage, m ServerRequest)) {
 	for c.out.Scan() {
 		line := c.out.Bytes()
 		if len(line) == 0 {
 			continue
 		}
 		var head struct {
-			ID     *int64          `json:"id"`
+			ID     json.RawMessage `json:"id"`
 			Method string          `json:"method"`
 			Params json.RawMessage `json:"params"`
 		}
 		if json.Unmarshal(line, &head) != nil {
 			continue
 		}
+		hasID := len(head.ID) > 0 && string(head.ID) != "null"
 		switch {
-		case head.ID != nil && head.Method == "":
-			// response
+		case hasID && head.Method == "":
+			// response to one of our numeric-id calls
+			var numID int64
+			if json.Unmarshal(head.ID, &numID) != nil {
+				continue
+			}
 			var m struct {
 				Result json.RawMessage `json:"result"`
 				Error  *rpcError       `json:"error"`
 			}
 			_ = json.Unmarshal(line, &m)
 			c.mu.Lock()
-			ch := c.pending[*head.ID]
-			delete(c.pending, *head.ID)
+			ch := c.pending[numID]
+			delete(c.pending, numID)
 			c.mu.Unlock()
 			if ch != nil {
 				ch <- rpcResult{Result: m.Result, Error: m.Error}
 			}
-		case head.ID != nil && head.Method != "":
+		case hasID && head.Method != "":
 			// server→client request
 			if onRequest != nil {
-				go onRequest(*head.ID, ServerRequest{Method: head.Method, Params: head.Params})
+				go onRequest(head.ID, ServerRequest{ID: head.ID, Method: head.Method, Params: head.Params})
 			}
 		case head.Method == "session/update":
 			var m struct {
@@ -213,16 +222,7 @@ func (c *Conn) Call(ctx context.Context, method string, params any) (json.RawMes
 	if err != nil {
 		return nil, err
 	}
-	c.writeErrMu.Lock()
-	werr := c.writeErr
-	c.writeErrMu.Unlock()
-	if werr != nil {
-		return nil, werr
-	}
-	if _, err := c.in.Write(append(body, '\n')); err != nil {
-		c.writeErrMu.Lock()
-		c.writeErr = err
-		c.writeErrMu.Unlock()
+	if err := c.writeLine(body); err != nil {
 		return nil, err
 	}
 	select {
@@ -238,24 +238,37 @@ func (c *Conn) Call(ctx context.Context, method string, params any) (json.RawMes
 	}
 }
 
-// Respond answers a server→client request.
-func (c *Conn) Respond(id int64, result any) error {
+// writeLine serializes all writes to the child's stdin (requests, responses,
+// and notifications) so concurrent callers never interleave JSON lines.
+func (c *Conn) writeLine(body []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.writeErr != nil {
+		return c.writeErr
+	}
+	if _, err := c.in.Write(append(body, '\n')); err != nil {
+		c.writeErr = err
+		return err
+	}
+	return nil
+}
+
+// Respond answers a server→client request, echoing its raw JSON-RPC id.
+func (c *Conn) Respond(id json.RawMessage, result any) error {
 	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "result": result})
 	if err != nil {
 		return err
 	}
-	_, err = c.in.Write(append(body, '\n'))
-	return err
+	return c.writeLine(body)
 }
 
 // RespondError answers a server→client request with an error.
-func (c *Conn) RespondError(id int64, code int, message string) error {
+func (c *Conn) RespondError(id json.RawMessage, code int, message string) error {
 	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": code, "message": message}})
 	if err != nil {
 		return err
 	}
-	_, err = c.in.Write(append(body, '\n'))
-	return err
+	return c.writeLine(body)
 }
 
 // Close terminates the child.
@@ -305,8 +318,14 @@ func (c *Conn) SessionNewWithMeta(ctx context.Context, cwd string, meta map[stri
 
 // SessionLoad attaches to an existing session (ACP session/load).
 func (c *Conn) SessionLoad(ctx context.Context, id, cwd string) error {
-	_, err := c.Call(ctx, "session/load", map[string]any{"sessionId": id, "cwd": cwd, "mcpServers": []any{}})
+	_, err := c.SessionLoadResult(ctx, id, cwd)
 	return err
+}
+
+// SessionLoadResult is SessionLoad plus the raw result payload (config
+// options, model/effort selection, etc.).
+func (c *Conn) SessionLoadResult(ctx context.Context, id, cwd string) (json.RawMessage, error) {
+	return c.Call(ctx, "session/load", map[string]any{"sessionId": id, "cwd": cwd, "mcpServers": []any{}})
 }
 
 // SessionResume attaches to an existing session (dsh's session/resume).
@@ -365,6 +384,5 @@ func (c *Conn) Cancel(ctx context.Context, sessionID string) error {
 	if err != nil {
 		return err
 	}
-	_, err = c.in.Write(append(body, '\n'))
-	return err
+	return c.writeLine(body)
 }

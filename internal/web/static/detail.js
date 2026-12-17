@@ -551,7 +551,7 @@ export async function showDetail(id) {
   let sessionEffort = null;
   let effectiveModelId = () => '';
   let effectiveEffort = () => '';
-  if (sess.backend === 'claude' || sess.backend === 'opencode2' || sess.backend === 'codex' || sess.backend === 'kiro') {
+  if (sess.backend === 'claude' || sess.backend === 'opencode2' || sess.backend === 'codex' || sess.backend === 'kiro' || sess.backend === 'agy') {
     const mount = document.getElementById('model-mount');
     if (mount) {
       sessionModel = makeDropdown({

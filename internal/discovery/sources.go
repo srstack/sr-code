@@ -300,3 +300,41 @@ func (s OpenCodeSource) ReadMeta(path string) (core.SessionMeta, error) {
 func (s OpenCodeSource) ReadMetaTail(path string) (core.SessionMeta, error) {
 	return jsonl.ReadSessionMetaTail(path)
 }
+
+// AgySource scans usher's shadow transcripts for Antigravity CLI sessions.
+// agy keeps its native state in per-conversation SQLite files; usher mirrors
+// it into the same <root>/<sanitized-cwd>/<id>.jsonl shadow layout as OpenCode 2.
+type AgySource struct{ root string }
+
+func NewAgySource(root string) AgySource { return AgySource{root: root} }
+
+func (s AgySource) Backend() string { return "agy" }
+func (s AgySource) Root() string    { return s.root }
+
+func (s AgySource) IsSessionFile(path string) bool {
+	if !strings.HasSuffix(path, ".jsonl") {
+		return false
+	}
+	rel, err := filepath.Rel(s.root, path)
+	if err != nil {
+		return false
+	}
+	parts := strings.Split(rel, string(os.PathSeparator))
+	return len(parts) == 2
+}
+
+func (s AgySource) SessionID(path string) string {
+	name := filepath.Base(path)
+	if !strings.HasSuffix(name, ".jsonl") {
+		return ""
+	}
+	return strings.TrimSuffix(name, ".jsonl")
+}
+
+func (s AgySource) ReadMeta(path string) (core.SessionMeta, error) {
+	return jsonl.ReadSessionMeta(path)
+}
+
+func (s AgySource) ReadMetaTail(path string) (core.SessionMeta, error) {
+	return jsonl.ReadSessionMetaTail(path)
+}

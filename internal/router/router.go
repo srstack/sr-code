@@ -306,6 +306,8 @@ func backendForModel(model string) string {
 	switch {
 	case m == "opencode2":
 		return "opencode2"
+	case strings.HasPrefix(m, "gemini-"):
+		return "agy"
 	case strings.HasPrefix(m, "gpt"), strings.HasPrefix(m, "o1"),
 		strings.HasPrefix(m, "o3"), strings.HasPrefix(m, "o4"),
 		strings.Contains(m, "codex"):

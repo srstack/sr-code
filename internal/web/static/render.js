@@ -461,6 +461,9 @@ export const BACKEND_MARKS = {
   // kiro: ghost — rounded body with a wavy hem and two eyes.
   kiro: '<path d="M12 3.5c-4.1 0-7 3-7 7.2v9l2.4-1.7 2.3 1.7 2.3-1.7 2.3 1.7 2.3-1.7 2.4 1.7v-9c0-4.2-2.9-7.2-7-7.2Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>'
     + '<circle cx="9.4" cy="10.6" r="1.3" fill="currentColor"/><circle cx="14.6" cy="10.6" r="1.3" fill="currentColor"/>',
+  // agy: Antigravity — a four-point star / orbit spark.
+  agy: '<path d="M12 2.8c.7 4.9 3.1 7.3 8 8-4.9.7-7.3 3.1-8 8-.7-4.9-3.1-7.3-8-8 4.9-.7 7.3-3.1 8-8Z" fill="currentColor"/>'
+    + '<circle cx="18.8" cy="5.2" r="1.6" fill="currentColor"/>',
 };
 // Legacy kiro sessions render with the kiro mark.
 BACKEND_MARKS['kiro-legacy'] = BACKEND_MARKS.kiro;

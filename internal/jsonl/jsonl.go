@@ -178,8 +178,9 @@ func ReadSessionMeta(path string) (SessionMeta, error) {
 
 func updateClaudeRuntime(runtime *core.SessionRuntime, raw json.RawMessage) {
 	var msg struct {
-		Model string `json:"model"`
-		Usage struct {
+		Model  string `json:"model"`
+		Effort string `json:"effort"`
+		Usage  struct {
 			Input         int64 `json:"input_tokens"`
 			CacheCreation int64 `json:"cache_creation_input_tokens"`
 			CacheRead     int64 `json:"cache_read_input_tokens"`
@@ -194,7 +195,16 @@ func updateClaudeRuntime(runtime *core.SessionRuntime, raw json.RawMessage) {
 		return
 	}
 	if msg.Model != "" {
-		runtime.Model = msg.Model
+		model, variant, hasVariant := strings.Cut(msg.Model, "#")
+		if hasVariant && variant != "" {
+			runtime.Model = model
+			runtime.Effort = variant
+		} else {
+			runtime.Model = msg.Model
+		}
+	}
+	if msg.Effort != "" {
+		runtime.Effort = msg.Effort
 	}
 	cached := msg.Usage.CacheCreation + msg.Usage.CacheRead
 	context := msg.Usage.Input + cached + msg.Usage.Output

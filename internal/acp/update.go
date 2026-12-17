@@ -14,10 +14,15 @@ type Update struct {
 
 	// tool_call / tool_call_update
 	ToolCallID string          `json:"toolCallId"`
+	Name       string          `json:"name"`
 	Title      string          `json:"title"`
 	Kind       string          `json:"kind"`
 	Status     string          `json:"status"` // pending | in_progress | completed | failed
 	RawInput   json.RawMessage `json:"rawInput"`
+	RawOutput  json.RawMessage `json:"rawOutput"`
+
+	// message chunks: assistant message id (agy uses "step-N").
+	MessageID string `json:"messageId"`
 
 	// usage_update carries context occupancy (used / size tokens).
 	Used int64 `json:"used"`

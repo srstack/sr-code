@@ -1,6 +1,6 @@
 // Header quota indicator: account/subscription quota windows for agents that
 // authenticate via a login/subscription rather than a metered API key
-// (Codex ChatGPT, Kiro, Kimi Code). Reads GET /api/quotas; providers that are
+// (Codex ChatGPT, Antigravity, Kiro, Kimi Code). Reads GET /api/quotas; providers that are
 // unavailable or API-key-only are omitted by the server.
 import { esc } from './state.js';
 
@@ -73,7 +73,7 @@ function snapshotHTML(name, s) {
 function render(data) {
   if (!btn || !pop) return;
   const quotas = (data && data.quotas) || {};
-  const order = ['codex', 'kiro', 'dsh', 'kimi'];
+  const order = ['codex', 'agy', 'kiro', 'dsh', 'kimi'];
   const names = Object.keys(quotas).sort((a, b) => {
     const ia = order.indexOf(a), ib = order.indexOf(b);
     return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || a.localeCompare(b);

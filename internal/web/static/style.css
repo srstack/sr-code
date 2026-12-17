@@ -56,6 +56,7 @@
   --pi: #111111;
   --opencode2: #0e5a8a;
   --kiro: #7c3aed;
+  --agy: #4285f4;
 
   /* Code */
   --inline-code-bg: #f1f2f4;
@@ -1778,6 +1779,7 @@ pre.raw-markdown {
 .backend-mark--opencode2 { color: var(--opencode2); }
 .backend-mark--kiro { color: var(--kiro); }
 .backend-mark--kiro-legacy { color: var(--kiro); }
+.backend-mark--agy { color: var(--agy); }
 .archived-row .backend-mark { opacity: 0.4; }
 
 /* ===== Send controls ===== */
@@ -2372,6 +2374,7 @@ pre.raw-markdown {
   cursor: pointer;
 }
 .new-field[data-backend="opencode2"] .new-select { color: var(--opencode2); }
+.new-field[data-backend="agy"] .new-select { color: var(--agy); }
 .new-field[data-backend="codex"] .new-select { color: var(--codex); }
 .new-field[data-backend="pi"] .new-select { color: var(--pi); }
 
@@ -2398,6 +2401,7 @@ pre.raw-markdown {
 .composer-model-pickers[data-backend="codex"] .composer-picker { color: var(--codex); }
 .composer-model-pickers[data-backend="pi"] .composer-picker { color: var(--pi); }
 .composer-model-pickers[data-backend="opencode2"] .composer-picker { color: var(--opencode2); }
+.composer-model-pickers[data-backend="agy"] .composer-picker { color: var(--agy); }
 .composer-backend { min-width: 4.5rem; }
 .picker-divider { width: 1px; height: 1em; background: var(--border); }
 .composer-picker:hover { background: rgba(110,118,129,0.1); }

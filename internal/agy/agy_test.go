@@ -1,0 +1,62 @@
+package agy
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nexustar/usher/internal/acp"
+	"github.com/nexustar/usher/internal/jsonl"
+)
+
+func TestParseModelCatalog(t *testing.T) {
+	models, def, effort, ok := parseModelCatalog(
+		"Fetching available models...\n" +
+			"gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n" +
+			"gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)\n" +
+			"gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)\n" +
+			"gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n")
+	if !ok || len(models) != 1 || models[0].ID != "gemini-4-hydrogen" || models[0].DisplayName != "Gemini 4 Hydrogen" {
+		t.Fatalf("models = %+v ok=%v", models, ok)
+	}
+	if got := models[0].ThinkingLevels; len(got) != 4 || got[0] != "low" || got[1] != "medium" || got[2] != "high" || got[3] != "xhigh" {
+		t.Fatalf("levels = %v", got)
+	}
+	if def != "gemini-4-hydrogen" || effort != "high" {
+		t.Fatalf("default = %q effort=%q", def, effort)
+	}
+}
+
+func TestBuildShadowFromReplay(t *testing.T) {
+	ts := time.Unix(1797514900, 0).UTC()
+	updates := []acp.Update{
+		{SessionID: "conv-1", SessionUpdate: "user_message_chunk", RawContent: []byte(`{"type":"text","text":"run echo"}`)},
+		{SessionID: "conv-1", SessionUpdate: "tool_call", ToolCallID: "call_1", Name: "run_command", Title: "echo hi",
+			Status: "completed", RawInput: []byte(`{"CommandLine":"echo hi"}`),
+			RawContent: []byte(`[{"type":"content","content":{"type":"text","text":"hi\n"}}]`)},
+		{SessionID: "conv-1", SessionUpdate: "agent_message_chunk", RawContent: []byte(`{"type":"text","text":"done"}`)},
+	}
+	data := buildShadowFromReplay("conv-1", "/work", "run echo", "gemini-4-hydrogen#high", ts, updates)
+	text := string(data)
+	for _, want := range []string{`"tool_use"`, `"tool_result"`, `"command":"echo hi"`, `"content":"hi\n"`, `"text":"done"`, `"model":"gemini-4-hydrogen#high"`} {
+		if !strings.Contains(text, want) {
+			t.Errorf("shadow missing %q:\n%s", want, text)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "conv-1.jsonl")
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	turns, total, err := jsonl.ReadTurns(path, 0)
+	if err != nil || total != 2 || len(turns) != 2 {
+		t.Fatalf("turns=%+v total=%d err=%v", turns, total, err)
+	}
+	if turns[0].Role != "user" || turns[1].Role != "assistant" || len(turns[1].Parts) != 2 {
+		t.Fatalf("turns = %+v", turns)
+	}
+	if turns[1].Parts[0].Type != "tool" || turns[1].Parts[0].ToolTarget != "echo hi" || turns[1].Parts[1].Type != "text" || turns[1].Parts[1].Content != "done" {
+		t.Fatalf("parts = %+v", turns[1].Parts)
+	}
+}

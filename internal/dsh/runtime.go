@@ -109,7 +109,7 @@ func (r *Runtime) closeWorker(w *worker) {
 
 func (r *Runtime) spawn(ctx context.Context, id, cwd string) (*worker, error) {
 	w := &worker{id: id, cwd: cwd, lastUsed: time.Now()}
-	conn, err := acp.Start(ctx, r.cmd, []string{"--profile", "acp"}, cwd, nil, func(reqID int64, m acp.ServerRequest) {
+	conn, err := acp.Start(ctx, r.cmd, []string{"--profile", "acp"}, cwd, nil, func(reqID json.RawMessage, m acp.ServerRequest) {
 		r.handleServerRequest(w, reqID, m)
 	})
 	if err != nil {
@@ -368,7 +368,7 @@ func partEvent(p core.TurnPart) backend.Event {
 
 // handleServerRequest relays session/request_permission to usher's
 // interaction UI and answers with the chosen option.
-func (r *Runtime) handleServerRequest(w *worker, reqID int64, m acp.ServerRequest) {
+func (r *Runtime) handleServerRequest(w *worker, reqID json.RawMessage, m acp.ServerRequest) {
 	if m.Method != "session/request_permission" {
 		_ = w.conn.RespondError(reqID, -32601, "unsupported request: "+m.Method)
 		return
