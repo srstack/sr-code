@@ -14,6 +14,7 @@ package web
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -432,7 +433,7 @@ func (s *Server) Run(ctx context.Context) error {
 			return fmt.Errorf("embed %s listen %s: %w", m.Process.Spec().Name, addr, err)
 		}
 		embedSrvs = append(embedSrvs, &http.Server{
-			Handler:           gzipMiddleware(s.embedAuthMiddleware(mux)),
+			Handler:           gzipMiddleware(s.embedAuthMiddleware(m.Process.Spec().BasicAuth, mux)),
 			ReadHeaderTimeout: 5 * time.Second,
 		})
 		embedListeners = append(embedListeners, ln)
@@ -519,8 +520,11 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		c, err := r.Cookie(auth.CookieName)
-		if err == nil && s.auth.VerifyCookie(c.Value) {
+		if c, err := r.Cookie(auth.CookieName); err == nil && s.auth.VerifyCookie(c.Value) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if s.embedPathBasicAuthOK(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -562,7 +566,7 @@ func isAuthExempt(p string) bool {
 // /login instead: a relative /login redirect is wrong on an embed listener
 // (its root IS the child), so the target is absolute — the host the client
 // used with the main listener's port.
-func (s *Server) embedAuthMiddleware(next http.Handler) http.Handler {
+func (s *Server) embedAuthMiddleware(basicAuth string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.auth == nil || !s.auth.IsConfigured() {
 			next.ServeHTTP(w, r)
@@ -572,8 +576,42 @@ func (s *Server) embedAuthMiddleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		if embedBasicAuthOK(r, basicAuth) {
+			next.ServeHTTP(w, r)
+			return
+		}
 		http.Redirect(w, r, s.mainLoginURL(r), http.StatusSeeOther)
 	})
+}
+
+// embedBasicAuthOK matches the random per-process Basic credential that an
+// embedded child UI may send directly (opencode 2.6+ uses an Authorization
+// header and zero cookies for its API fetches). It is only accepted on that
+// embed's own routes.
+func embedBasicAuthOK(r *http.Request, want string) bool {
+	if want == "" {
+		return false
+	}
+	user, pass, ok := r.BasicAuth()
+	if !ok {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(user+":"+pass), []byte(want)) == 1
+}
+
+func (s *Server) embedPathBasicAuthOK(r *http.Request) bool {
+	for _, m := range s.Embeds {
+		if m.Process == nil {
+			continue
+		}
+		spec := m.Process.Spec()
+		prefix := "/embed/" + spec.Name
+		if (r.URL.Path == prefix || strings.HasPrefix(r.URL.Path, prefix+"/")) &&
+			embedBasicAuthOK(r, spec.BasicAuth) {
+			return true
+		}
+	}
+	return false
 }
 
 // mainLoginURL builds the absolute URL of the main listener's login form:

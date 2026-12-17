@@ -591,11 +591,12 @@ func embedSpecs(dshCmd string, dshPort int, dshDir string, oc2Cmd string, ocPort
 	ocPw := randomHex(24)
 	add(oc2Cmd, ocPort, embed.Spec{
 		Name: "opencode", Title: "OpenCode",
-		Args:       []string{"serve", "--hostname", "127.0.0.1", "--port", "{port}"},
-		Env:        []string{"OPENCODE_SERVER_PASSWORD=" + ocPw},
-		BasicAuth:  "opencode:" + ocPw,
-		HealthPath: "/",
-		Dir:        ocDir,
+		Args:         []string{"serve", "--hostname", "127.0.0.1", "--port", "{port}"},
+		Env:          []string{"OPENCODE_SERVER_PASSWORD=" + ocPw},
+		BasicAuth:    "opencode:" + ocPw,
+		InitialQuery: "?password=" + ocPw,
+		HealthPath:   "/",
+		Dir:          ocDir,
 	})
 	// Flags per Moonshot kimi-code 2.x (`kimi web --json --port N`, loopback
 	// by default). --json implies --no-open and emits one ready JSON line with

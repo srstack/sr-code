@@ -59,6 +59,9 @@ type Spec struct {
 	// JSONReady parses a single-line JSON ready announcement carrying origin/url
 	// and token fields (kimi web --json) instead of scraping a human banner.
 	JSONReady bool
+	// InitialQuery seeds the iframe URL suffix before any child output capture
+	// (e.g. opencode 2.6+'s ?password= for its header-based Basic auth).
+	InitialQuery string
 }
 
 // Process is a running embedded child.
@@ -89,7 +92,7 @@ func Start(ctx context.Context, spec Spec, logger *slog.Logger) (*Process, error
 		urlRe = re
 	}
 	p := &Process{spec: spec, logger: logger}
-	p.query.Store("")
+	p.query.Store(spec.InitialQuery)
 	go p.supervise(ctx, urlRe)
 	return p, nil
 }
@@ -145,7 +148,7 @@ func (p *Process) spawn(ctx context.Context, urlRe *regexp.Regexp) error {
 		cmd.Dir = p.spec.Dir
 	}
 	p.childURL.Store("http://127.0.0.1:" + strconv.Itoa(port))
-	p.query.Store("")
+	p.query.Store(p.spec.InitialQuery)
 
 	// Feed each stream through an io.Pipe: cmd.Wait waits for the
 	// stdlib-internal copies into these writers to finish, and a writer only

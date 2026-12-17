@@ -246,7 +246,16 @@ func (s KiroLegacySource) SessionID(path string) string {
 }
 
 func (s KiroLegacySource) ReadMeta(path string) (core.SessionMeta, error) {
-	return kiro.ReadLegacySessionMeta(path)
+	meta, err := kiro.ReadLegacySessionMeta(path)
+	if err != nil {
+		return meta, err
+	}
+	// Hide the ephemeral blank session created by the quota probe while it
+	// runs (the probe deletes it on completion; this prevents a sidebar flash).
+	if strings.HasPrefix(filepath.Base(meta.Cwd), "usher-kiro-quota-") {
+		return core.SessionMeta{}, ErrSkipSession
+	}
+	return meta, nil
 }
 
 // OpenCodeSource scans usher's shadow transcripts for OpenCode 2 sessions:
