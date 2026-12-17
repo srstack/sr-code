@@ -16,6 +16,7 @@ import {
 } from './render.js';
 import { readingPosition, restoreReadingPosition, updateTurnActivity, setupOutline } from './conversation.js';
 import { openTerminalScreen, wireTerminalControls, measureCols } from './terminal.js';
+import { setupSendQueue } from './sendqueue.js';
 import { setupFilesPanel, fileQuote } from './filesview.js';
 import { render as renderTrajectory } from './trajectory.js';
 import { loadSidebar } from './sidebar.js';
@@ -526,6 +527,8 @@ function composerMarkup(sess, readOnly) {
     return `<div class="read-only-note">${esc(notes[sess.backend] || `Read-only: ${sess.backend} sessions are rendered from disk.`)}</div>`;
   }
   return `
+        <section id="send-queue" class="send-queue" aria-label="Queued messages" hidden></section>
+        <div id="send-notice" class="send-notice" role="alert" hidden></div>
         <div class="composer">
           <div id="attach-chips" class="attach-chips" hidden></div>
           <textarea id="prompt" rows="1" aria-label="Message" placeholder="Message this session…"></textarea>
@@ -562,6 +565,9 @@ function composerMarkup(sess, readOnly) {
                 <div id="session-usage-detail" class="session-usage-detail" hidden></div>
               </div>
               <button id="send" class="send-circle" type="button" title="send"></button>
+              <button id="stop-turn" class="send-circle stop" type="button" title="Stop this turn" hidden>
+                <svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor" aria-hidden="true"><rect x="3" y="3" width="10" height="10" rx="2"/></svg>
+              </button>
             </div>
           </div>
         </div>`;
@@ -1233,7 +1239,7 @@ export async function showDetail(id) {
         const token = '[file: ' + path + '] ';
         promptEl.value += prefix + token;
         promptEl.focus();
-        growPrompt(promptEl);
+        promptEl.dispatchEvent(new Event('input', {bubbles:true}));
         // ChatGPT-style attachment chip inside the composer; × withdraws the
         // reference from the draft instead of scrolling the transcript.
         if (attachChips) {
@@ -1249,6 +1255,7 @@ export async function showDetail(id) {
           remove.textContent = '×';
           remove.addEventListener('click', () => {
             promptEl.value = promptEl.value.replace(token, '').replace(token.trim(), '');
+            promptEl.dispatchEvent(new Event('input', {bubbles:true}));
             chip.remove();
             if (!attachChips.children.length) attachChips.hidden = true;
           });
@@ -1266,126 +1273,19 @@ export async function showDetail(id) {
     });
   }
 
-  // Keep one circular action button: ↑ send, or ■ stop while a turn runs and
-  // the input is empty. Text in the input during a turn keeps ↑ — agents
-  // accept mid-turn steering (the router queues it).
-  const SEND_ICON = '<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg>';
-  const STOP_ICON = '<svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor" aria-hidden="true"><rect x="3" y="3" width="10" height="10" rx="2"/></svg>';
-  let actionPending = null; // null | send | cancel
-  let sendAccepted = false;
-  let sendLifecycleObserved = false;
-  const activity = document.getElementById('session-activity');
-  const renderAction = () => {
-    if (activity) activity.dataset.running = String(detailStreaming);
-    if (!promptEl || !sendBtn) return; // read-only: no composer to paint
-    const hasText = promptEl.value.trim() !== '';
-    const stop = (detailStreaming || actionPending) && !hasText;
-    const label = stop ? 'Stop the current turn' : 'Send';
-    if (sendBtn.title !== label) {
-      sendBtn.classList.toggle('stop', stop);
-      sendBtn.innerHTML = stop ? STOP_ICON : SEND_ICON;
-      sendBtn.title = label;
-      sendBtn.setAttribute('aria-label', label);
-    }
-    sendBtn.disabled = actionPending !== null || (!hasText && !stop);
-  };
-
-  const confirmRunningAction = () => {
-    sendLifecycleObserved = true;
-    if (sendAccepted) actionPending = null;
-    renderAction();
-  };
-  openEventStream(id, chatEl, renderAction, confirmRunningAction);
-
-  const submit = async () => {
-    const text = promptEl.value;
-    if (!text.trim() || actionPending) return;
-    pushSendHistory('s:' + id, text);
-    resetHistoryNav();
-    actionPending = 'send';
-    sendAccepted = false;
-    sendLifecycleObserved = false;
-    renderAction();
-    promptEl.value = '';
-    clearDraft();
-    growPrompt(promptEl); // shrink back; programmatic clear fires no input event
-    // Optimistic: show the user message immediately. The live bubble is
-    // created by openEventStream on subprocess.started. Marked .optimistic so
-    // the turn.user event (or a truth-up fetch) replaces it with the
-    // canonical turn — same text, server timestamp.
-    const el = document.getElementById('chat-scroll');
-    if (el) el.querySelectorAll(':scope > .chat-loading').forEach(n => n.remove());
-    const userNode = appendChatMessage({ role: 'user', content: text });
-    if (userNode) userNode.classList.add('optimistic');
-    try {
-      // Effort rides the model id as #variant; "auto" (or no variant support)
-      // sends the bare id, resting state sends '' (CLI default).
-      let modelParam = sessionModel ? sessionModel.getValue() : '';
-      const effort = effectiveEffort();
-      if (effort) {
-        const base = effectiveModelId();
-        if (base) modelParam = base.split('#')[0] + '#' + effort;
-      }
-      const res = await fetch('/api/sessions/' + encodeURIComponent(id) + '/send', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, model: modelParam }),
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        appendChatMessage({ role: 'error', content: 'send failed: ' + (err.error || ('HTTP ' + res.status)), ts: new Date().toISOString() });
-        actionPending = null;
-        renderAction();
-        return;
-      }
-      sendAccepted = true;
-      // Wait for the running lifecycle event; it may precede this response.
-      if (sendLifecycleObserved) {
-        actionPending = null;
-        renderAction();
-      }
-    } catch (e) {
-      appendChatMessage({ role: 'error', content: String(e), ts: new Date().toISOString() });
-      actionPending = null;
-      renderAction(); // an SSE start may already have made this cancel
-    }
-  };
-
-  const cancel = async () => {
-    if (!detailStreaming || actionPending) return;
-    actionPending = 'cancel';
-    renderAction();
-    try {
-      const res = await fetch('/api/sessions/' + encodeURIComponent(id) + '/send', { method: 'DELETE' });
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-    } catch (e) {
-      appendChatMessage({ role: 'error', content: 'cancel failed: ' + String(e), ts: new Date().toISOString() });
-    } finally {
-      actionPending = null;
-      renderAction();
-    }
-  };
-
-  // Composer wiring is skipped for a read-only session: its transcript is
-  // rendered from disk and interaction happens in the agent's embedded UI.
+  const queue = setupSendQueue(id, chatEl, () => {
+    const effort = effectiveEffort();
+    const base = effectiveModelId();
+    return effort && base ? base.split('#')[0] + '#' + effort : sessionModel?.getValue() || '';
+  });
+  openEventStream(id, chatEl, queue);
   if (promptEl && sendBtn) {
-    sendBtn.addEventListener('click', () => {
-      // Stop only when the input is empty; with text, mid-turn steering wins.
-      if (detailStreaming && !promptEl.value.trim()) cancel();
-      else submit();
-    });
-    promptEl.addEventListener('input', renderAction);
-    renderAction();
     promptEl.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-        e.preventDefault();
-        submit();
-        return;
-      }
       if (e.key === 'ArrowUp' && !e.isComposing) {
         if (promptEl.selectionStart === 0 || promptEl.value.length === 0) {
           e.preventDefault();
           historyNavigate('s:' + id, promptEl, -1);
+          queue.render();
         }
         return;
       }
@@ -1393,6 +1293,7 @@ export async function showDetail(id) {
         if (promptEl.selectionStart === promptEl.value.length) {
           e.preventDefault();
           historyNavigate('s:' + id, promptEl, 1);
+          queue.render();
         }
         return;
       }
@@ -1423,7 +1324,7 @@ function openSubagentEventStream(id) {
 // adopts our optimistic echo as the canonical user turn; subprocess.exit
 // promotes the live bubble in place (full fetch only when the turn is
 // dirty — see finalizeTurn). Turn errors surface via the 'error' event.
-function openEventStream(id, chatEl, renderAction, confirmRunningAction) {
+function openEventStream(id, chatEl, queue) {
   const es = new EventSource('/api/sessions/' + encodeURIComponent(id) + '/events');
   setCurrentES(es);
 
@@ -1449,13 +1350,12 @@ function openEventStream(id, chatEl, renderAction, confirmRunningAction) {
   const onIdle = () => {
     detailStreaming = false;
     stopThinkTimer();
-    renderAction();
+    queue.render(false);
     setLoadEarlierDisabled(false);
   };
   const onRunning = () => {
     detailStreaming = true;
-    // Confirm a successful send through the turn lifecycle.
-    confirmRunningAction();
+    queue.render(true);
     setLoadEarlierDisabled(true);
   };
   // beginTurn stands up the live bubble + running-state UI for
@@ -1466,9 +1366,22 @@ function openEventStream(id, chatEl, renderAction, confirmRunningAction) {
   // session flipping to running and subprocess.started being published).
   const beginTurn = () => {
     if (liveTurn) return; // already tracking a turn
+    // ACP runtimes may stream only assistant output. A promoted prompt
+    // has no local echo, so reconcile its user turn from the transcript.
+    if (!chatEl.querySelector(':scope > .chat-message.user.optimistic')) liveTurnDirty = true;
     ensureLiveTurn();
     onRunning();
   };
+
+  function reconcileIdle() {
+    if (liveTurn?.previewRAF) cancelAnimationFrame(liveTurn.previewRAF);
+    liveTurn = null;
+    liveTurnDirty = false;
+    lastTranscriptSig = '';
+    onIdle();
+    loadTranscript(id);
+    refreshSubtitle(id);
+  }
 
   const handlers = {
     // Sent by the server on connect when the session is already mid-turn (the
@@ -1479,7 +1392,8 @@ function openEventStream(id, chatEl, renderAction, confirmRunningAction) {
     // a full fetch. The mount-time loadTranscript already shows the turn's
     // earlier parts as a committed partial turn; only the live bubble starts
     // from now.
-    'turn.active': () => {
+    'turn.active': d => {
+      queue.update(d, true);
       beginTurn();
       liveTurnDirty = true;
     },
@@ -1488,13 +1402,13 @@ function openEventStream(id, chatEl, renderAction, confirmRunningAction) {
     // the turn ended before we reconnected — finalize now, else send stays
     // disabled and the preview streams on forever. No-op on a normal idle connect
     // (detailStreaming already false).
-    'turn.idle': () => {
-      if (!detailStreaming) return;
-      liveTurn = null;
-      liveTurnDirty = false; // the full fetch below reconciles everything
-      onIdle();
-      loadTranscript(id);
-      refreshSubtitle(id); // recover metadata when subprocess.exit was missed
+    'turn.idle': d => {
+      queue.update(d, true);
+      if (detailStreaming) reconcileIdle();
+    },
+    'send.state': d => {
+      queue.update(d);
+      if (!d.active && detailStreaming) reconcileIdle();
     },
     'subprocess.started': () => beginTurn(),
     // One server-grouped TurnPart (assistant text or a rendered tool result)
@@ -1558,7 +1472,8 @@ function openEventStream(id, chatEl, renderAction, confirmRunningAction) {
       // Failed/unconfirmed exits follow an explicit error event. Keep that
       // error bubble visible instead of reconciling it away as a successful turn.
       if (d && d.reason && d.reason !== 'local_command') {
-        onIdle();
+        if (liveTurn) reconcileIdle();
+        else onIdle();
         return;
       }
       // Promote the live bubble in place (its parts are already the
@@ -1604,7 +1519,7 @@ function openEventStream(id, chatEl, renderAction, confirmRunningAction) {
       // which has no .data. Server-sent events always carry data:, so a
       // missing payload means a native error — ignore it (es.onerror handles
       // reconnect) instead of rendering a spurious "{}" error bubble.
-      if (ev.data == null) return;
+      if (ev.data == null || !chatEl.isConnected) return;
       let data;
       try { data = JSON.parse(ev.data); } catch { data = { raw: ev.data }; }
       try { fn(data); } catch (e) { console.error('handler error', name, e); }
@@ -1982,6 +1897,7 @@ function finalizeTurn(id, d) {
   if (liveTurn && liveTurn.preview) liveTurnDirty = true;
   if (liveTurnDirty) {
     liveTurnDirty = false;
+    lastTranscriptSig = '';
     liveTurn = null; // loadTranscript removes the optimistic node
     loadTranscript(id);
     return;
@@ -2106,7 +2022,13 @@ async function loadTranscript(id) {
     if (!res.ok) return;
     const turns = (await res.json()) || [];
     // A late re-fetch must not render into a view the user already left.
-    if (id !== currentDetailId || epoch !== detailEpoch || limit !== transcriptLimit || detailStreaming) return;
+    if (id !== currentDetailId || epoch !== detailEpoch || limit !== transcriptLimit) return;
+    if (detailStreaming) {
+      // A queued turn may already own the live bubble. Reconcile both turns
+      // together at its end instead of losing this interrupted refresh.
+      liveTurnDirty = true;
+      return;
+    }
     const total = parseInt(res.headers.get('X-Transcript-Total') || '', 10);
     transcriptTotal = Number.isFinite(total) ? total : turns.length;
     // Transcripts are append-only, so a change shows up as a longer list or a
@@ -2114,7 +2036,7 @@ async function loadTranscript(id) {
     // scroll yank when there's nothing new).
     const last = turns[turns.length - 1];
     const sig = turns.length + ':' + (last ? JSON.stringify(last) : '');
-    if (sig === lastTranscriptSig) { updateLoadEarlier(id); return; }
+    if (sig === lastTranscriptSig && !liveTurnDirty) { updateLoadEarlier(id); return; }
     const el = document.getElementById('chat-scroll');
     // Can't render now (view mid-transition): leave lastTranscriptSig untouched
     // so the next call retries this state instead of skipping it forever.

@@ -202,6 +202,19 @@ export function clearDraft() {
   if (currentDraftKey) promptDrafts.delete(currentDraftKey);
 }
 
+// A request may finish after routing to a different conversation. Restore
+// rejected sends and edited queue items only to their original draft.
+export function appendDraft(key, text) {
+  const input = key === currentDraftKey && document.getElementById('prompt');
+  const before = input ? input.value : promptDrafts.get(key);
+  const value = before ? before + '\n\n' + text : text;
+  promptDrafts.set(key, value);
+  if (input) {
+    input.value = value;
+    input.dispatchEvent(new Event('input', {bubbles:true}));
+  }
+}
+
 // --- send history (ArrowUp/ArrowDown in prompt) ---
 
 const historyStore = new Map();

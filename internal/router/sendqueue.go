@@ -1,0 +1,348 @@
+package router
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/nexustar/usher/internal/backend"
+	"github.com/nexustar/usher/internal/broker"
+	"github.com/nexustar/usher/internal/core"
+)
+
+var (
+	ErrInterrupt    = errors.New("interrupt failed")
+	ErrQueueFull    = errors.New("session queue is full")
+	ErrTurnChanged  = errors.New("this turn is no longer active")
+	ErrStopping     = errors.New("this turn is stopping")
+	ErrQueueChanged = errors.New("the queue has changed")
+)
+
+// Publish an invalidation only. Pending prompts belong to the session viewer,
+// not to global subscribers (push, plugins, etc.).
+const EventSendState = "send.state"
+
+type QueueItem struct {
+	ID    string `json:"id"`
+	Text  string `json:"text"`
+	Model string `json:"model,omitempty"`
+}
+
+type SendState struct {
+	Revision uint64      `json:"revision"`
+	Active   string      `json:"active"`
+	Stopping bool        `json:"stopping"`
+	Paused   bool        `json:"paused"`
+	Queue    []QueueItem `json:"queue"`
+}
+
+func (r *Router) SendState(id string) SendState {
+	r.sendMu.Lock()
+	defer r.sendMu.Unlock()
+	q := r.sendQueue[id]
+	s := SendState{Revision: r.sendRevision, Queue: make([]QueueItem, len(q))}
+	tok := r.activeSend[id]
+	if tok != nil {
+		s.Active, s.Stopping = tok.id, tok.stopping
+	}
+	s.Paused = len(q) > 0 && (tok == nil || tok.hold)
+	for i, p := range q {
+		s.Queue[i] = p.QueueItem
+	}
+	return s
+}
+
+func (r *Router) sendChangedLocked(id string) {
+	r.sendRevision++
+	if r.broker != nil {
+		r.broker.Publish(broker.Event{SessionID: id, Type: EventSendState})
+	}
+}
+
+// Reserve the next owner before releasing sendMu. No other send can slip
+// between a terminal event and its successor, even during an interrupt RPC.
+func (r *Router) reserveLocked(id string, sess core.Session, p pendingSend) func() {
+	ctx, cancel := context.WithCancel(context.Background())
+	tok := &sendToken{id: p.ID, backend: sess.Backend, cancel: cancel}
+	if r.runTurn == nil {
+		tok.starting = make(chan struct{})
+	}
+	r.activeSend[id] = tok
+	return func() {
+		if p.pre != nil {
+			p.pre()
+		}
+		r.startTurn(ctx, id, p.Text, sess.Cwd, p.Model, tok)
+	}
+}
+
+func (r *Router) promoteLocked(id string) (func(), error) {
+	q := r.sendQueue[id]
+	sess, ok := r.discovery.Get(id)
+	if !ok {
+		sess, ok = r.creating[id]
+	}
+	if !ok {
+		delete(r.sendQueue, id)
+		return func() {
+			for _, p := range q {
+				if p.abort != nil {
+					p.abort(ErrSessionNotFound)
+				}
+			}
+		}, ErrSessionNotFound
+	}
+	p := q[0]
+	q[0] = pendingSend{}
+	if len(q) == 1 {
+		delete(r.sendQueue, id)
+	} else {
+		r.sendQueue[id] = q[1:]
+	}
+	start := r.reserveLocked(id, sess, p)
+	r.activeSend[id].restoreOnFailure = p.web
+	return start, nil
+}
+
+func (r *Router) ResumeQueue(id, head string) error {
+	r.sendMu.Lock()
+	q := r.sendQueue[id]
+	if len(q) == 0 || q[0].ID != head || r.activeSend[id] != nil {
+		r.sendMu.Unlock()
+		return ErrQueueChanged
+	}
+	start, err := r.promoteLocked(id)
+	r.sendChangedLocked(id)
+	r.sendMu.Unlock()
+	start()
+	return err
+}
+
+func (r *Router) RemoveQueued(id, item string) error {
+	r.sendMu.Lock()
+	q := r.sendQueue[id]
+	for i, p := range q {
+		if p.ID != item {
+			continue
+		}
+		copy(q[i:], q[i+1:])
+		q[len(q)-1] = pendingSend{}
+		if len(q) == 1 {
+			delete(r.sendQueue, id)
+		} else {
+			r.sendQueue[id] = q[:len(q)-1]
+		}
+		r.sendChangedLocked(id)
+		r.sendMu.Unlock()
+		if p.abort != nil {
+			p.abort(errors.New("removed from queue"))
+		}
+		return nil
+	}
+	r.sendMu.Unlock()
+	return ErrQueueChanged
+}
+
+// Submit admits a web prompt immediately or appends a follow-up to the
+// FIFO. A late follow-up cannot restart a turn the user just stopped.
+func (r *Router) Submit(id, text, model, after string) (bool, error) {
+	return r.submit(id, after, pendingSend{QueueItem: QueueItem{Text: text, Model: model}, web: true})
+}
+
+func (r *Router) submit(id, after string, p pendingSend) (bool, error) {
+	sess, ok := r.discovery.Get(id)
+	if !ok {
+		r.sendMu.Lock()
+		sess, ok = r.creating[id]
+		r.sendMu.Unlock()
+	}
+	if !ok {
+		return false, ErrSessionNotFound
+	}
+	if r.subagentReadOnly(sess) {
+		return false, errors.New("subagent transcripts are read-only")
+	}
+	if b, ok := r.backends[sess.Backend]; ok && b.Runtime == nil {
+		return false, readOnlyError(sess.Backend)
+	}
+	p.ID = rand.Text()
+	r.sendMu.Lock()
+	tok := r.activeSend[id]
+	if after != "" && (tok == nil || tok.id != after) {
+		r.sendMu.Unlock()
+		return false, ErrTurnChanged
+	}
+	if tok != nil && tok.stopping {
+		r.sendMu.Unlock()
+		return false, ErrStopping
+	}
+	capacity := maxQueuedSends
+	if tok != nil && tok.restoreOnFailure {
+		capacity--
+	}
+	if len(r.sendQueue[id]) >= capacity {
+		r.sendMu.Unlock()
+		return false, ErrQueueFull
+	}
+	var start func()
+	if tok != nil || len(r.sendQueue[id]) > 0 {
+		r.sendQueue[id] = append(r.sendQueue[id], p)
+	} else {
+		start = r.reserveLocked(id, sess, p)
+	}
+	r.sendChangedLocked(id)
+	r.sendMu.Unlock()
+	r.discovery.MarkInput(id, time.Now().UTC())
+	if start != nil {
+		start()
+	}
+	return start == nil, nil
+}
+
+func (r *Router) releaseSend(id string, tok *sendToken) {
+	r.sendMu.Lock()
+	tok.finished = true
+	if tok.starting != nil {
+		close(tok.starting)
+		tok.starting = nil
+	}
+	if gate := tok.interrupt; gate != nil {
+		r.sendMu.Unlock()
+		<-gate
+		r.sendMu.Lock()
+	}
+	defer tok.cancel()
+	if r.activeSend[id] != tok {
+		r.sendMu.Unlock()
+		return
+	}
+	// Some runtimes close the stream on cancellation without a final event.
+	// Close relay collectors before a new one can subscribe.
+	if !tok.terminal && r.runTurn == nil {
+		reason := "stream_closed"
+		if tok.stopping {
+			reason = "cancelled"
+		}
+		raw, _ := json.Marshal(map[string]string{"reason": reason})
+		r.broker.Publish(broker.Event{SessionID: id, Type: backend.EventProcessExit, Raw: raw})
+	}
+	delete(r.activeSend, id)
+	if tok.stopped != nil {
+		close(tok.stopped)
+	}
+	r.bumpForeignBaseLocked(id)
+	var start func()
+	if !tok.hold && len(r.sendQueue[id]) > 0 {
+		start, _ = r.promoteLocked(id)
+	}
+	delete(r.creating, id)
+	r.sendChangedLocked(id)
+	r.sendMu.Unlock()
+	if start != nil {
+		start()
+	}
+}
+
+// StopTurn targets the observed turn. Keep the user's follow-ups paused.
+// The legacy CancelSend contract still discards pending sends on success.
+func (r *Router) StopTurn(id, expected string) error {
+	if expected == "" {
+		return ErrTurnChanged
+	}
+	return r.interruptSend(id, expected, true)
+}
+
+func (r *Router) CancelSend(id string) error {
+	return r.interruptSend(id, "", false)
+}
+
+func (r *Router) interruptSend(id, expected string, keep bool) error {
+	r.sendMu.Lock()
+	tok := r.activeSend[id]
+	if tok == nil || expected != "" && tok.id != expected {
+		r.sendMu.Unlock()
+		return ErrTurnChanged
+	}
+	if tok.stopping {
+		r.sendMu.Unlock()
+		return ErrStopping
+	}
+	if tok.finished {
+		r.sendMu.Unlock()
+		return ErrTurnChanged
+	}
+	tok.stopping, tok.hold = true, true
+	tok.interrupt = make(chan struct{})
+	ready := tok.starting
+	r.sendChangedLocked(id)
+	r.sendMu.Unlock()
+
+	// The worker may still be resuming. Interrupting before Send returns can
+	// target an empty worker and leave the just-started turn running.
+	var err error
+	if ready != nil {
+		select {
+		case <-ready:
+		case <-time.After(15 * time.Second):
+			err = errors.New("the agent is still starting")
+		}
+	}
+	r.sendMu.Lock()
+	finished := tok.finished
+	r.sendMu.Unlock()
+	if !finished && err == nil {
+		rt := r.senderForBackend(tok.backend)
+		if tok.backend == "" {
+			rt = r.senderFor(id)
+		}
+		if rt != nil {
+			err = rt.Interrupt(id)
+		}
+	}
+
+	var dropped []pendingSend
+	var stopped chan struct{}
+	r.sendMu.Lock()
+	if err != nil {
+		tok.stopping = false
+	} else if !keep {
+		dropped = r.sendQueue[id]
+		delete(r.sendQueue, id)
+		tok.cancel()
+	} else {
+		// An interrupt acknowledgement is not a completed turn. Keep reading
+		// until the runtime closes its stream, including any last log entries.
+		stopped = make(chan struct{})
+		tok.stopped = stopped
+	}
+	close(tok.interrupt)
+	tok.interrupt = nil
+	r.sendChangedLocked(id)
+	r.sendMu.Unlock()
+	for _, p := range dropped {
+		if p.abort != nil {
+			p.abort(errors.New("cancelled"))
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrInterrupt, err)
+	}
+	if stopped != nil {
+		select {
+		case <-stopped:
+		case <-time.After(15 * time.Second):
+			r.sendMu.Lock()
+			defer r.sendMu.Unlock()
+			if r.activeSend[id] == tok {
+				tok.stopping = false
+				tok.stopped = nil
+				r.sendChangedLocked(id)
+				return fmt.Errorf("%w: agent has not confirmed the stop yet, try again", ErrInterrupt)
+			}
+		}
+	}
+	return nil
+}

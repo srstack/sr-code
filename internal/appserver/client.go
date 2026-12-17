@@ -83,7 +83,7 @@ type Client struct {
 	in       io.WriteCloser
 	pending  map[string]chan response
 	turns    map[string]*turnStream
-	active   map[string]struct{}
+	active   map[string]string // thread id -> turn id required by turn/interrupt
 	threads  map[string]string // thread id -> cwd
 	next     atomic.Uint64
 	init     *initState
@@ -97,7 +97,7 @@ func New(bin string, hooks *hook.Manager, sandbox, config map[string]any, env []
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Client{bin: bin, hooks: hooks, sandbox: cloneMap(sandbox), config: cloneMap(config), env: append([]string(nil), env...), logger: logger, pending: map[string]chan response{}, turns: map[string]*turnStream{}, active: map[string]struct{}{}, threads: map[string]string{}}
+	return &Client{bin: bin, hooks: hooks, sandbox: cloneMap(sandbox), config: cloneMap(config), env: append([]string(nil), env...), logger: logger, pending: map[string]chan response{}, turns: map[string]*turnStream{}, active: map[string]string{}, threads: map[string]string{}}
 }
 
 func scrubEnv() []string {
@@ -268,11 +268,16 @@ func (c *Client) dispatch(m rpcMessage) {
 	if m.Method == "turn/started" {
 		var p struct {
 			ThreadID string `json:"threadId"`
+			Turn     struct {
+				ID string `json:"id"`
+			} `json:"turn"`
 		}
 		_ = json.Unmarshal(m.Params, &p)
 		if p.ThreadID != "" {
 			c.mu.Lock()
-			c.active[p.ThreadID] = struct{}{}
+			if p.Turn.ID != "" || c.active[p.ThreadID] == "" {
+				c.active[p.ThreadID] = p.Turn.ID
+			}
 			c.mu.Unlock()
 		}
 		return
@@ -302,6 +307,7 @@ func (c *Client) dispatch(m rpcMessage) {
 		var p struct {
 			ThreadID string `json:"threadId"`
 			Turn     struct {
+				ID     string `json:"id"`
 				Status string `json:"status"`
 				Error  *struct {
 					Message string `json:"message"`
@@ -310,6 +316,10 @@ func (c *Client) dispatch(m rpcMessage) {
 		}
 		_ = json.Unmarshal(m.Params, &p)
 		c.mu.Lock()
+		if current := c.active[p.ThreadID]; current != "" && p.Turn.ID != "" && current != p.Turn.ID {
+			c.mu.Unlock()
+			return
+		}
 		stream := c.turns[p.ThreadID]
 		delete(c.turns, p.ThreadID)
 		delete(c.active, p.ThreadID)
@@ -657,7 +667,7 @@ func (c *Client) failProcess(cmd *exec.Cmd, err error) {
 	turns := c.turns
 	c.pending = map[string]chan response{}
 	c.turns = map[string]*turnStream{}
-	c.active = map[string]struct{}{}
+	c.active = map[string]string{}
 	c.threads = map[string]string{}
 	c.mu.Unlock()
 	for _, ch := range pending {
@@ -799,12 +809,23 @@ func (c *Client) StartTurnWithModel(ctx context.Context, id, prompt, cwd, model 
 	if effort != "" {
 		params["effort"] = effort
 	}
-	if err := c.call(ctx, "turn/start", params, nil); err != nil {
+	var started struct {
+		Turn struct {
+			ID string `json:"id"`
+		} `json:"turn"`
+	}
+	if err := c.call(ctx, "turn/start", params, &started); err != nil {
 		c.mu.Lock()
 		delete(c.turns, id)
 		c.mu.Unlock()
 		return nil, nil, err
 	}
+	// The completion notification can beat the RPC waiter for a short turn.
+	c.mu.Lock()
+	if c.turns[id] == stream && started.Turn.ID != "" {
+		c.active[id] = started.Turn.ID
+	}
+	c.mu.Unlock()
 	return stream.done, stream.deltas, nil
 }
 
@@ -831,14 +852,18 @@ func (c *Client) Interrupt(ctx context.Context, id string) error {
 	c.mu.Lock()
 	running := c.cmd != nil
 	_, turning := c.turns[id]
-	if _, active := c.active[id]; active {
+	turnID, active := c.active[id]
+	if active {
 		turning = true
 	}
 	c.mu.Unlock()
 	if !running || !turning {
 		return nil
 	}
-	return c.call(ctx, "turn/interrupt", map[string]any{"threadId": id}, nil)
+	if turnID == "" {
+		return errors.New("Codex has not reported the current turn ID yet")
+	}
+	return c.call(ctx, "turn/interrupt", map[string]any{"threadId": id, "turnId": turnID}, nil)
 }
 func (c *Client) Has(id string) bool {
 	c.mu.Lock()

@@ -211,10 +211,11 @@ func (m *Manager) StartTurnWithModel(ctx context.Context, id, prompt, cwd, model
 func (m *Manager) Interrupt(ctx context.Context, id string) error {
 	m.mu.Lock()
 	w := m.workers[id]
-	m.mu.Unlock()
 	if w == nil || w.ready != nil {
+		m.mu.Unlock()
 		return nil
 	}
+	m.mu.Unlock()
 	return w.client.Interrupt(ctx, id)
 }
 

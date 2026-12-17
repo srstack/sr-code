@@ -7,6 +7,7 @@ package router
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -48,10 +49,11 @@ type Router struct {
 	meta           *sessionmeta.Store
 	terminal       *terminal.Manager
 
-	sendMu     sync.Mutex
-	activeSend map[string]*sendToken    // sessionID -> in-flight turn's cancel handle
-	sendQueue  map[string][]pendingSend // sessionID -> sends waiting for the turn to end
-	creating   map[string]core.Session  // sessions usher is spawning, not yet on disk
+	sendMu       sync.Mutex
+	sendRevision uint64
+	activeSend   map[string]*sendToken    // sessionID -> in-flight turn's cancel handle
+	sendQueue    map[string][]pendingSend // sessionID -> sends waiting for the turn to end
+	creating     map[string]core.Session  // sessions usher is spawning, not yet on disk
 
 	// Foreign-turn watcher state (see foreignwatch.go): per-session log-size
 	// baseline (guarded by sendMu) and the completion handler.
@@ -78,7 +80,12 @@ func (r *Router) startTurn(ctx context.Context, sessionID, prompt, cwd, model st
 // finishing goroutine only deletes its own entry — never the entry of a
 // later send that replaced it.
 type sendToken struct {
-	cancel context.CancelFunc
+	id, backend                  string
+	cancel                       context.CancelFunc
+	starting, interrupt, stopped chan struct{}
+	stopping, hold, finished     bool
+	restoreOnFailure             bool // unstarted queued web prompt
+	terminal                     bool // written by the stream reader before releaseSend
 }
 
 // pendingSend is one send waiting in a session's FIFO queue behind an
@@ -87,8 +94,8 @@ type sendToken struct {
 // can subscribe with correct turn attribution. abort (optional) runs instead
 // if the queued send is dropped (session deleted, turn cancelled).
 type pendingSend struct {
-	text  string
-	model string
+	QueueItem
+	web   bool
 	pre   func()
 	abort func(err error)
 }
@@ -576,12 +583,6 @@ func (r *Router) PauseSession(id string) error {
 // PauseSession/DeleteSession.
 func (r *Router) stopLive(id string) {
 	r.flushSendQueue(id, errors.New("session stopped"))
-	r.sendMu.Lock()
-	tok := r.activeSend[id]
-	r.sendMu.Unlock()
-	if tok != nil {
-		tok.cancel()
-	}
 	if s := r.senderFor(id); s != nil {
 		if err := s.Kill(id); err != nil {
 			slog.Warn("kill session window", "session", id, "err", err)
@@ -594,8 +595,8 @@ func (r *Router) stopLive(id string) {
 // SendToSession delivers text to the session as the next turn. If the session
 // is idle the turn starts immediately (fire-and-forget; stream events go to
 // broker subscribers); if a turn is in flight the send waits in the session's
-// FIFO queue and is injected when that turn ends. Returns an error only if
-// the session is unknown or the queue is full.
+// FIFO queue and is injected when that turn ends. Returns an error when
+// the session cannot accept another message.
 func (r *Router) SendToSession(id, text string) error {
 	return r.enqueueSend(id, text, "", nil, nil)
 }
@@ -613,95 +614,86 @@ func (r *Router) SendToSessionWithModel(id, text, model string) error {
 // tail the PREVIOUS turn's remainder instead. Typing directly into an
 // attached tmux pane still bypasses this (the manual-attach corner).
 func (r *Router) enqueueSend(id, text, model string, pre func(), abort func(error)) error {
-	sess, ok := r.discovery.Get(id)
-	if !ok {
-		return errors.New("session not found")
-	}
-	if r.subagentReadOnly(sess) {
-		return errors.New("subagent transcripts are read-only")
-	}
-	if r.ReadOnly(id) {
-		return readOnlyError(r.backendOf(id))
-	}
-	// Reorder the sidebar the instant the user sends, without waiting for the
-	// prompt to land in the jsonl (see discovery.MarkInput).
-	r.discovery.MarkInput(id, time.Now().UTC())
-
-	r.sendMu.Lock()
-	if _, busy := r.activeSend[id]; busy || len(r.sendQueue[id]) > 0 {
-		if len(r.sendQueue[id]) >= maxQueuedSends {
-			r.sendMu.Unlock()
-			return errors.New("send queue full for session")
-		}
-		r.sendQueue[id] = append(r.sendQueue[id], pendingSend{text: text, model: model, pre: pre, abort: abort})
-		r.sendMu.Unlock()
-		return nil
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	tok := &sendToken{cancel: cancel}
-	r.activeSend[id] = tok
-	r.sendMu.Unlock()
-
-	if pre != nil {
-		pre()
-	}
-	r.startTurn(ctx, sess.ID, text, sess.Cwd, model, tok)
-	return nil
+	_, err := r.submit(id, "", pendingSend{QueueItem: QueueItem{Text: text, Model: model}, pre: pre, abort: abort})
+	return err
 }
 
-// injectDirect pastes text without turn tracking (see the '!' note in
-// SendToSession), then emits the turn.user + subprocess.exit events a normal
-// turn would, so the web client adopts the echo and returns to idle with no
-// special-casing. No activeSend: nothing to cancel, and the session stays
-// "live" rather than "running". The 45s budget covers a cold window's resume.
 func (r *Router) runSend(ctx context.Context, sessionID, prompt, cwd, model string, tok *sendToken) {
 	defer r.releaseSend(sessionID, tok)
-
-	format, err := r.transcriptForBackend(r.backendOf(sessionID))
+	name := tok.backend
+	if name == "" {
+		name = r.backendOf(sessionID)
+	}
+	fail := func(err error) {
+		// A queued web prompt that the runtime never accepted must remain
+		// available for an explicit retry. Never replay a started turn.
+		if tok.restoreOnFailure {
+			r.sendMu.Lock()
+			if ctx.Err() == nil && r.activeSend[sessionID] == tok {
+				p := pendingSend{QueueItem: QueueItem{ID: rand.Text(), Text: prompt, Model: model}, web: true}
+				r.sendQueue[sessionID] = append([]pendingSend{p}, r.sendQueue[sessionID]...)
+				tok.hold = true
+			}
+			r.sendMu.Unlock()
+		}
+		tok.terminal = true
+		raw, _ := json.Marshal(backendpkg.ErrorPayload{Message: err.Error()})
+		r.broker.Publish(broker.Event{SessionID: sessionID, Type: backendpkg.EventError, Raw: raw})
+	}
+	format, err := r.transcriptForBackend(name)
 	if err != nil {
-		r.markSendIdle(sessionID, tok)
-		errMsg, _ := json.Marshal(backendpkg.ErrorPayload{Message: err.Error()})
-		r.broker.Publish(broker.Event{SessionID: sessionID, Type: backendpkg.EventError, Raw: errMsg})
+		fail(err)
+		return
+	}
+	rt := r.senderForBackend(name)
+	if rt == nil {
+		fail(readOnlyError(name))
+		return
+	}
+	if ctx.Err() != nil {
 		return
 	}
 	started := time.Now()
-	rt := r.senderFor(sessionID)
-	if rt == nil {
-		// Transcript-only backend: nothing can run a turn. Report it the way a
-		// failed send would, so a relay collector on the other end still ends.
-		r.markSendIdle(sessionID, tok)
-		errMsg, _ := json.Marshal(backendpkg.ErrorPayload{Message: readOnlyError(r.backendOf(sessionID)).Error()})
-		r.broker.Publish(broker.Event{SessionID: sessionID, Type: backendpkg.EventError, Raw: errMsg})
-		return
-	}
 	var ch <-chan sender.StreamEvent
-	if model != "" {
-		if ms, ok := rt.(interface {
-			SendWithModel(context.Context, string, string, string, string) (<-chan sender.StreamEvent, error)
-		}); ok {
-			ch, err = ms.SendWithModel(ctx, sessionID, prompt, cwd, model)
-		} else {
-			ch, err = rt.Send(ctx, sessionID, prompt, cwd)
-		}
+	if ms, ok := rt.(interface {
+		SendWithModel(context.Context, string, string, string, string) (<-chan sender.StreamEvent, error)
+	}); model != "" && ok {
+		ch, err = ms.SendWithModel(ctx, sessionID, prompt, cwd, model)
 	} else {
 		ch, err = rt.Send(ctx, sessionID, prompt, cwd)
 	}
 	if err != nil {
-		r.markSendIdle(sessionID, tok)
-		errMsg, _ := json.Marshal(map[string]string{"message": err.Error()})
-		r.broker.Publish(broker.Event{SessionID: sessionID, Type: backendpkg.EventError, Raw: errMsg})
+		fail(err)
 		return
 	}
+	r.sendMu.Lock()
+	tok.restoreOnFailure = false
+	if tok.starting != nil {
+		close(tok.starting)
+		tok.starting = nil
+	}
+	r.sendMu.Unlock()
 	asm := format.NewAssembler()
 	for ev := range ch {
-		// Publish BEFORE clearing the running bit: once activeSend is empty a
-		// new send's collector may subscribe, and it must not see this
-		// turn's exit.
-		r.publishStream(sessionID, asm, ev, started)
-		if ev.Type == backendpkg.EventProcessExit {
-			r.markSendIdle(sessionID, tok)
+		r.publishTurn(sessionID, tok, asm, ev, started)
+	}
+}
+
+func (r *Router) publishTurn(id string, tok *sendToken, asm backendpkg.Assembler, ev sender.StreamEvent, started time.Time) []*jsonl.TurnPart {
+	// The Codex rollout records an intentional interrupt as turn_aborted
+	// followed by an exit. Preserve real runtime failures.
+	if ev.Type == backendpkg.EventError && extractErrorMessage(ev.Raw) == "turn aborted before completion" {
+		r.sendMu.Lock()
+		stopping := tok.stopping
+		r.sendMu.Unlock()
+		if stopping {
+			return nil
 		}
 	}
+	if ev.Type == backendpkg.EventProcessExit || ev.Type == backendpkg.EventError {
+		tok.terminal = true
+	}
+	return r.publishStream(id, asm, ev, started)
 }
 
 // publishStream forwards one tail event to broker subscribers, deriving the
@@ -865,117 +857,27 @@ func applyTurnTimestamps(payload map[string]any, turns []jsonl.Turn) {
 	}
 }
 
-func (r *Router) releaseSend(sessionID string, tok *sendToken) {
-	r.sendMu.Lock()
-	if cur, ok := r.activeSend[sessionID]; ok && cur == tok {
-		delete(r.activeSend, sessionID)
-	}
-	delete(r.creating, sessionID) // discovery owns it once the turn hit disk
-	// Belt over markSendIdle's bump — and the ONLY bump for create paths,
-	// which end their first turn here without ever calling markSendIdle.
-	r.bumpForeignBaseLocked(sessionID)
-
-	// Promote the next queued send. runSend's event loop has ended, so the
-	// finished turn is fully published — the promoted send's pre() (relay
-	// subscription) can't see stale events.
-	var next *pendingSend
-	var nextTok *sendToken
-	var nextCtx context.Context
-	if _, busy := r.activeSend[sessionID]; !busy {
-		if q := r.sendQueue[sessionID]; len(q) > 0 {
-			n := q[0]
-			next = &n
-			if len(q) == 1 {
-				delete(r.sendQueue, sessionID)
-			} else {
-				r.sendQueue[sessionID] = q[1:]
-			}
-			ctx, cancel := context.WithCancel(context.Background())
-			nextTok = &sendToken{cancel: cancel}
-			nextCtx = ctx
-			r.activeSend[sessionID] = nextTok
-		}
-	}
-	r.sendMu.Unlock()
-	tok.cancel()
-
-	if next == nil {
-		return
-	}
-	sess, ok := r.discovery.Get(sessionID)
-	if !ok {
-		// Session vanished while this send was queued.
-		if next.abort != nil {
-			next.abort(errors.New("session no longer exists"))
-		}
-		r.releaseSend(sessionID, nextTok) // drain the rest of the queue
-		return
-	}
-	if next.pre != nil {
-		next.pre()
-	}
-	r.startTurn(nextCtx, sess.ID, next.text, sess.Cwd, next.model, nextTok)
-}
-
-// flushSendQueue drops every queued send for sessionID, calling each abort.
-// Used when the user cancels the in-flight turn or the session goes away —
-// continuing to inject queued messages after an explicit stop would surprise.
+// Pausing or deleting the whole session also discards pending sends.
+// Cancel under the same lock so an unstarted prompt cannot be restored
+// between the flush and the worker being killed.
 func (r *Router) flushSendQueue(sessionID string, reason error) {
 	r.sendMu.Lock()
 	q := r.sendQueue[sessionID]
 	delete(r.sendQueue, sessionID)
+	tok := r.activeSend[sessionID]
+	if tok != nil {
+		tok.hold, tok.stopping = true, true
+		tok.cancel()
+	}
+	if tok != nil || len(q) > 0 {
+		r.sendChangedLocked(sessionID)
+	}
 	r.sendMu.Unlock()
 	for _, p := range q {
 		if p.abort != nil {
 			p.abort(reason)
 		}
 	}
-}
-
-// markSendIdle clears the running-state bit before publishing a terminal
-// event. The creating overlay stays in place until releaseSend, so a just-born
-// session remains addressable while the browser receives error/exit.
-func (r *Router) markSendIdle(sessionID string, tok *sendToken) {
-	r.sendMu.Lock()
-	defer r.sendMu.Unlock()
-	cur, ok := r.activeSend[sessionID]
-	if ok && cur != tok {
-		return
-	}
-	if ok {
-		delete(r.activeSend, sessionID)
-	}
-	// This turn's log lines are usher's own (already relayed by its
-	// collector) — move the foreign watcher's baseline past them.
-	r.bumpForeignBaseLocked(sessionID)
-	if sess, ok := r.creating[sessionID]; ok {
-		sess.Status = core.StatusIdle
-		sess.LastEventAt = time.Now()
-		r.creating[sessionID] = sess
-	}
-}
-
-// CancelSend stops the in-flight turn for sessionID. It both cancels usher's
-// tail goroutine (tok.cancel) and interrupts the live interactive claude with
-// Ctrl-C — the process is persistent now, so cancelling the listener alone
-// would leave claude generating into the void.
-func (r *Router) CancelSend(sessionID string) error {
-	r.sendMu.Lock()
-	tok, ok := r.activeSend[sessionID]
-	r.sendMu.Unlock()
-	if !ok {
-		return errors.New("no active send")
-	}
-	// Cancel means stop: drop queued follow-ups too, before cancelling the
-	// turn, so releaseSend finds nothing to promote.
-	r.flushSendQueue(sessionID, errors.New("cancelled"))
-	if s := r.senderFor(sessionID); s != nil {
-		if err := s.Interrupt(sessionID); err != nil {
-			slog.Warn("interrupt session turn", "session", sessionID, "err", err)
-		}
-	}
-	tok.cancel()
-	return nil
 }
 
 // InterruptSession stops the in-flight turn for sessionID — the plugin API
@@ -1521,10 +1423,7 @@ func (r *Router) StartSessionWithBackend(backend, cwd, initialMsg, model string)
 		defer r.releaseSend(id, tok)
 		asm := format.NewAssembler()
 		for ev := range ch {
-			r.publishStream(id, asm, ev, time.Time{})
-			if ev.Type == backendpkg.EventProcessExit {
-				r.markSendIdle(id, tok)
-			}
+			r.publishTurn(id, tok, asm, ev, time.Time{})
 		}
 	}()
 	return id, nil
@@ -1564,7 +1463,7 @@ func (r *Router) beginNewSession(ctx context.Context, cancel context.CancelFunc,
 	if err != nil {
 		return "", nil, nil, err
 	}
-	tok := &sendToken{cancel: cancel}
+	tok := &sendToken{id: rand.Text(), backend: backendName, cancel: cancel}
 	now := time.Now()
 	r.sendMu.Lock()
 	r.activeSend[id] = tok
@@ -1576,6 +1475,7 @@ func (r *Router) beginNewSession(ctx context.Context, cancel context.CancelFunc,
 		LastInputAt: now, Backend: backendName,
 		Runtime: core.SessionRuntime{Model: base, Effort: effort},
 	}
+	r.sendChangedLocked(id)
 	r.sendMu.Unlock()
 	return id, ch, tok, nil
 }
@@ -1649,7 +1549,7 @@ func (r *Router) CreateSessionWithBackend(ctx context.Context, cwd, initialMsg, 
 		return "", "", err
 	}
 
-	reply := r.collectNewSessionText(sessionID, backend, ch)
+	reply := r.collectNewSessionText(sessionID, backend, ch, tok)
 	expired := waitCtx.Err() != nil // before releaseSend, which cancels waitCtx
 	r.releaseSend(sessionID, tok)
 
@@ -1689,7 +1589,7 @@ func (r *Router) CreateSessionRelayedWithBackend(cwd, initialMsg, backend, model
 	}
 
 	go func() {
-		reply := r.collectNewSessionText(sessionID, backend, ch)
+		reply := r.collectNewSessionText(sessionID, backend, ch, tok)
 		expired := waitCtx.Err() != nil // before releaseSend, which cancels waitCtx
 		r.releaseSend(sessionID, tok)
 		if expired && reply == "" {
@@ -1705,7 +1605,7 @@ func (r *Router) CreateSessionRelayedWithBackend(cwd, initialMsg, backend, model
 // every event to broker subscribers (raw + derived part/turn.user events, so a
 // session-detail tab opened on the new id sees the live stream too) while
 // accumulating the assistant text parts.
-func (r *Router) collectNewSessionText(sessionID, backendName string, ch <-chan sender.StreamEvent) string {
+func (r *Router) collectNewSessionText(sessionID, backendName string, ch <-chan sender.StreamEvent, tok *sendToken) string {
 	var buf strings.Builder
 	format, err := r.transcriptForBackend(backendName)
 	if err != nil {
@@ -1715,7 +1615,7 @@ func (r *Router) collectNewSessionText(sessionID, backendName string, ch <-chan 
 	}
 	asm := format.NewAssembler()
 	for ev := range ch {
-		for _, p := range r.publishStream(sessionID, asm, ev, time.Time{}) {
+		for _, p := range r.publishTurn(sessionID, tok, asm, ev, time.Time{}) {
 			if p.Type == "text" {
 				if buf.Len() > 0 {
 					buf.WriteString("\n")

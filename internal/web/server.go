@@ -28,6 +28,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -341,6 +342,8 @@ func (s *Server) Run(ctx context.Context) error {
 	webMux.HandleFunc("POST /api/sessions/{id}/fork", s.handleFork)
 	webMux.HandleFunc("POST /api/sessions/{id}/send", s.handleSend)
 	webMux.HandleFunc("DELETE /api/sessions/{id}/send", s.handleCancelSend)
+	webMux.HandleFunc("DELETE /api/sessions/{id}/queue/{item}", s.handleRemoveQueued)
+	webMux.HandleFunc("POST /api/sessions/{id}/queue/{item}/resume", s.handleResumeQueue)
 	webMux.HandleFunc("POST /api/sessions/{id}/pause", s.handlePauseSession)
 	webMux.HandleFunc("GET /api/sessions/{id}/events", s.handleEvents)
 	webMux.HandleFunc("POST /api/sessions/{id}/terminal", s.handleOpenTerminal)
@@ -1063,6 +1066,7 @@ func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
 }
 
 type sendRequest struct {
+	After string `json:"after,omitempty"`
 	Text  string `json:"text"`
 	Model string `json:"model"`
 }
@@ -1082,19 +1086,60 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 	if model == "default" {
 		model = ""
 	}
-	if err := s.router.SendToSessionWithModel(id, req.Text, model); err != nil {
-		writeErr(w, http.StatusNotFound, err.Error())
+	queued, err := s.router.Submit(id, req.Text, model, req.After)
+	if err != nil {
+		s.sendFailure(w, id, err)
 		return
 	}
-	writeJSON(w, http.StatusAccepted, map[string]string{"status": "accepted"})
+	writeJSON(w, http.StatusAccepted, map[string]any{"status": "accepted", "queued": queued, "state": s.router.SendState(id)})
 }
 
 func (s *Server) handleCancelSend(w http.ResponseWriter, r *http.Request) {
-	if err := s.router.CancelSend(r.PathValue("id")); err != nil {
-		writeErr(w, http.StatusNotFound, err.Error())
+	id := r.PathValue("id")
+	var err error
+	if r.URL.Query().Has("turn") {
+		err = s.router.StopTurn(id, r.URL.Query().Get("turn"))
+	} else {
+		err = s.router.CancelSend(id)
+	}
+	if err != nil {
+		s.sendFailure(w, id, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "cancelled"})
+	writeJSON(w, http.StatusOK, map[string]any{"status": "cancelled", "state": s.router.SendState(id)})
+}
+
+func (s *Server) handleRemoveQueued(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.router.RemoveQueued(id, r.PathValue("item")); err != nil {
+		s.sendFailure(w, id, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"state": s.router.SendState(id)})
+}
+
+func (s *Server) handleResumeQueue(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.router.ResumeQueue(id, r.PathValue("item")); err != nil {
+		s.sendFailure(w, id, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"state": s.router.SendState(id)})
+}
+
+func (s *Server) sendFailure(w http.ResponseWriter, id string, err error) {
+	status := http.StatusBadRequest
+	switch {
+	case errors.Is(err, router.ErrInterrupt):
+		status = http.StatusBadGateway
+	case errors.Is(err, router.ErrQueueFull):
+		status = http.StatusTooManyRequests
+	case errors.Is(err, router.ErrSessionNotFound):
+		status = http.StatusNotFound
+	case errors.Is(err, router.ErrStopping), errors.Is(err, router.ErrTurnChanged), errors.Is(err, router.ErrQueueChanged):
+		status = http.StatusConflict
+	}
+	writeJSON(w, status, map[string]any{"error": err.Error(), "state": s.router.SendState(id)})
 }
 
 func (s *Server) handleTranscript(w http.ResponseWriter, r *http.Request) {
@@ -1494,13 +1539,27 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	// either way: turn.active stands the bubble back up; turn.idle lets a client
 	// that still thinks it's mid-turn (its subprocess.exit was dropped on a
 	// dropped connection) finalize. The client handles both idempotently.
+	state := s.router.SendState(id)
 	turnEvent := "turn.idle"
-	if sess, ok := s.router.GetSession(id); ok &&
-		(sess.Status == core.StatusRunning || sess.Status == core.StatusAwaitingPermission) {
+	if state.Active != "" {
 		turnEvent = "turn.active"
 	}
-	if _, err := fmt.Fprintf(w, "event: %s\ndata: {}\n\n", turnEvent); err == nil {
+	writeState := func(event string) error {
+		b, _ := json.Marshal(state)
+		_, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, b)
 		flusher.Flush()
+		return err
+	}
+	if writeState(turnEvent) != nil {
+		return
+	}
+	refreshState := func() error {
+		next := s.router.SendState(id)
+		if state.Revision == next.Revision || (state.Active == next.Active && state.Stopping == next.Stopping && state.Paused == next.Paused && slices.Equal(state.Queue, next.Queue)) {
+			return nil
+		}
+		state = next
+		return writeState(router.EventSendState)
 	}
 
 	heartbeat := time.NewTicker(15 * time.Second)
@@ -1511,6 +1570,10 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case <-heartbeat.C:
+			// Repair a missed transition if the bounded broker overflowed.
+			if refreshState() != nil {
+				return
+			}
 			if _, err := fmt.Fprint(w, ": heartbeat\n\n"); err != nil {
 				return
 			}
@@ -1518,6 +1581,12 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		case ev, ok := <-ch:
 			if !ok {
 				return
+			}
+			if ev.Type == router.EventSendState {
+				if refreshState() != nil {
+					return
+				}
+				continue
 			}
 			if !sseForward[ev.Type] {
 				continue

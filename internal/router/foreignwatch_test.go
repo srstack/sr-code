@@ -166,7 +166,6 @@ func TestForeignWatchIgnoresUsherTurns(t *testing.T) {
 	if len(got) != 0 {
 		t.Fatalf("usher turn relayed as foreign: %v", got)
 	}
-	r.markSendIdle("abc12345", tok)
 	r.releaseSend("abc12345", tok)
 	r.scanForeignTurns() // baseline was bumped at turn end
 	if len(got) != 0 {

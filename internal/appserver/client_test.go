@@ -142,6 +142,10 @@ func TestClientTracksSpontaneousTurnActivity(t *testing.T) {
 	if !c.Busy("session-1") {
 		t.Fatal("turn/started did not mark the session busy")
 	}
+	c.dispatch(rpcMessage{Method: "turn/completed", Params: json.RawMessage(`{"threadId":"session-1","turn":{"id":"previous","status":"completed"}}`)})
+	if !c.Busy("session-1") || c.active["session-1"] != "turn-1" {
+		t.Fatal("an old completion cleared the new turn")
+	}
 	c.dispatch(rpcMessage{Method: "turn/completed", Params: json.RawMessage(`{"threadId":"session-1","turn":{"id":"turn-1","status":"completed"}}`)})
 	if c.Busy("session-1") {
 		t.Fatal("turn/completed did not clear session activity")

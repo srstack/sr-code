@@ -3472,6 +3472,67 @@ pre.raw-markdown {
   border-radius: 0.7rem;
 }
 .session-dock .composer-send .send-circle:disabled { background: var(--bg-subtle); color: var(--text-faint); }
+.session-dock .send-circle[hidden] { display: none; }
+.session-dock .composer-send .stop:not(:disabled):hover { background: var(--danger-text); }
+.session-dock .composer-send:has(.stop:not([hidden])) #send {
+  color: var(--accent);
+  background: var(--accent-bg);
+}
+.session-dock .composer-send:has(.stop:not([hidden])) #send:enabled:hover { background: var(--accent-border); }
+.send-notice {
+  margin-block-end: var(--space-2);
+  color: var(--danger-text);
+  overflow-wrap: anywhere;
+  font-size: 0.84rem;
+}
+.send-queue {
+  margin-block-end: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-base);
+  font-size: 0.82rem;
+}
+.queue-title, .send-queue li {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+.queue-title {
+  justify-content: space-between;
+  min-height: 1.5rem;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.send-queue ol {
+  overflow-y: auto;
+  max-height: min(7rem, 16dvh);
+  counter-reset: queued;
+  scrollbar-width: thin;
+}
+.send-queue li { counter-increment: queued; }
+.send-queue li::before {
+  content: counter(queued);
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+  min-width: 1.1rem;
+}
+.queue-text { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.send-queue button {
+  display: inline-grid;
+  place-items: center;
+  font: inherit;
+  color: var(--text-muted);
+  cursor: pointer;
+  border: 0;
+  background: transparent;
+  border-radius: var(--radius-sm);
+  min-height: 1.9rem;
+  min-width: 1.9rem;
+}
+.queue-title button { color: var(--accent); padding-inline: var(--space-2); }
+.send-queue button:enabled:hover { background: var(--bg-subtle); color: var(--text); }
+.send-queue button[data-action="remove"]:hover { color: var(--danger-text); }
 .session-dock .composer-context { display: flex; align-items: center; gap: var(--space-2); }
 .session-dock .session-bar {
   min-width: 0;

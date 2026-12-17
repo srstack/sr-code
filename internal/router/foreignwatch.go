@@ -216,7 +216,7 @@ func (r *Router) setForeignBaseLocked(id string, size int64) {
 }
 
 // bumpForeignBaseLocked advances the baseline to the log's current size —
-// called when an usher-initiated turn ends (markSendIdle/releaseSend, both
+// called when an usher-initiated turn ends (releaseSend,
 // under sendMu), so the watcher never re-reports a turn usher relayed.
 func (r *Router) bumpForeignBaseLocked(sessionID string) {
 	path, ok := r.discovery.Path(sessionID)

@@ -26,6 +26,7 @@ const SHELL = [
   '/components/workspace.css',
   '/list.js',
   '/detail.js',
+  '/sendqueue.js',
   '/conversation.js',
   '/terminal.js',
   '/interaction.js',
