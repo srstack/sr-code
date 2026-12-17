@@ -13,7 +13,7 @@ import (
 	"github.com/nexustar/usher/internal/appserver"
 )
 
-const defaultCacheTTL = 60 * time.Second
+const defaultCacheTTL = 15 * time.Minute
 
 // Codex reads ChatGPT account rate limits through the official app-server
 // account/rateLimits/read method.

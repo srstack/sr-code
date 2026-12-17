@@ -120,5 +120,5 @@ export function initQuota() {
     if (e.key === 'Escape' && !pop.hidden) close();
   });
   refresh();
-  setInterval(() => { if (!document.hidden) refresh(); }, 120000);
+  setInterval(() => { if (!document.hidden) refresh(); }, 15 * 60 * 1000);
 }
