@@ -688,6 +688,7 @@ body.sidebar-collapsed #sidebar-resizer { display: none; }
 .detail-col > .chat-area { padding-inline: var(--session-chat-gutter); }
 
 .chat-width-track {
+  container: chat-width / inline-size;
   position: absolute;
   inset: 0 var(--page-gutter);
   display: flex;
@@ -713,6 +714,10 @@ body.sidebar-collapsed #sidebar-resizer { display: none; }
 }
 .chat-width-handle[data-edge="left"] { right: 100%; }
 .chat-width-handle[data-edge="right"] { left: 100%; }
+/* Below the minimum chat width only the Files divider can move. */
+@container chat-width (max-width: 480px) {
+  .chat-width-handle { display: none; }
+}
 .chat-width-handle::before {
   content: "";
   width: 3px;
@@ -2987,8 +2992,7 @@ pre.raw-markdown {
 
 .files-panel {
   width: var(--files-width, 19rem);
-  max-width: min(380px, 60%);
-  min-width: min(160px, 60%);
+  min-width: 0;
   flex-shrink: 0;
   min-height: 0;
   display: flex;
@@ -3000,6 +3004,13 @@ pre.raw-markdown {
   container: files / inline-size;
 }
 .files-panel[hidden] { display: none; }
+.files-panel.is-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 12;
+  border: 0;
+}
+.files-panel.is-overlay .files-resizer, .files-expand[hidden] { display: none; }
 .files-head {
   display: flex;
   align-items: center;
@@ -3147,19 +3158,6 @@ pre.raw-markdown {
   line-height: 1.4;
 }
 .files-error { color: var(--danger-text); }
-
-@media (max-width: 720px) {
-  .files-panel {
-    position: absolute;
-    inset: 0;
-    z-index: 12;
-    width: 100%;
-    min-width: 0;
-    max-width: none;
-    border: 0;
-  }
-  .files-panel .files-resizer { display: none; }
-}
 
 /* ===== Timeline ===== */
 
@@ -3371,7 +3369,8 @@ pre.raw-markdown {
   border: 0;
   background: transparent;
 }
-.session-transcript > .chat-message.user { padding: 0.875rem 0 0.625rem; }
+/* Keep the visually hidden role anchored to its message while the split resizes. */
+.session-transcript > .chat-message.user { position: relative; padding: 0.875rem 0 0.625rem; }
 .session-transcript > .chat-message.user > .content {
   border-radius: 1.05rem;
   background: #eef1f7;
@@ -3627,19 +3626,35 @@ pre.raw-markdown {
   letter-spacing: normal;
 }
 
-/* Files panel resize handle: a thin strip over the panel's left border.
-   Pointer capture (filesview.js) keeps the drag alive off-handle. */
+/* Straddle the divider so the grip is reachable from either pane. */
 .files-resizer {
   position: absolute;
-  left: 0;
+  left: -8px;
   top: 0;
   bottom: 0;
-  width: 5px;
+  width: 15px;
   cursor: col-resize;
   touch-action: none;
-  z-index: 1;
+  z-index: 6;
+  display: grid;
+  place-items: center;
+  outline: none;
 }
-.files-resizer:hover { background: var(--border-strong, var(--border)); }
+.files-resizer::before, .files-resizer::after {
+  content: "";
+  grid-area: 1 / 1;
+  border-radius: var(--radius-pill);
+}
+.files-resizer::before { width: 2px; height: 100%; }
+.files-resizer::after {
+  width: 5px;
+  height: 3rem;
+  background: var(--border-strong);
+  box-shadow: 0 0 0 2px var(--bg-base);
+}
+.files-resizer:is(:hover, :focus-visible, .is-dragging)::before { background: var(--accent-border); }
+.files-resizer:is(:hover, :focus-visible, .is-dragging)::after { background: var(--accent); }
+.detail-row:has(.files-resizer.is-dragging) { user-select: none; cursor: col-resize; }
 /* File preview view (read-only). The tree is only hidden while this shows,
    so back restores expansion and scroll state. */
 .files-preview {
@@ -3675,11 +3690,20 @@ pre.raw-markdown {
   font-size: 0.75rem;
   color: var(--text-faint);
 }
+.files-preview-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: 0 var(--space-3) var(--space-2);
+  border-bottom: 1px solid var(--border-hr);
+  flex-shrink: 0;
+}
 .files-modes {
   display: flex;
   flex-wrap: wrap;
   gap: 2px;
-  margin: 0 var(--space-3) var(--space-2);
   padding: 2px;
   background: var(--bg-subtle);
   border: 1px solid var(--border-hr);
@@ -3703,9 +3727,6 @@ pre.raw-markdown {
   align-items: center;
   flex-wrap: wrap;
   gap: var(--space-1);
-  padding: 0 var(--space-3) var(--space-2);
-  border-bottom: 1px solid var(--border-hr);
-  flex-shrink: 0;
 }
 .files-textbtn {
   border: 1px solid var(--border);

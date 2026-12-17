@@ -38,14 +38,20 @@ const ICONS = {
   reload: svg('<path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.2v2.6H10.9"/>', 13),
   back: svg('<path d="M9.5 3.5 5 8l4.5 4.5M5.5 8h8"/>', 13),
   close: svg('<path d="m4 4 8 8m0-8-8 8"/>', 15),
+  expand: svg('<path d="M3 7V3h4m2 10h4V9M3 3l4 4m2 2 4 4"/>', 16),
+  restore: svg('<path d="M7 3v4H3m6 6V9h4M3 3l4 4m2 2 4 4"/>', 16),
   chevron: svg('<path d="m6 4 4 4-4 4"/>', 12),
   search: svg('<circle cx="7" cy="7" r="4"/><path d="m10 10 3 3"/>', 15),
 };
 
-// Bound the desktop panel width so the conversation keeps its own space.
-const MIN_PANEL_W = 160;
-const MAX_PANEL_W = 380;
-const PANEL_W_KEY = 'usher.files.width';
+// The legacy preference belongs to the tree, never to the code reader.
+const TREE = { key: 'usher.files.width', min: 160 };
+const PREVIEW = { key: 'usher.files.previewWidth', min: 320 };
+const MIN_CHAT = 360;
+
+function compactPanel(panel) {
+  return compactLayout.matches || panel.parentElement.clientWidth < MIN_CHAT + PREVIEW.min;
+}
 
 function formatSize(bytes) {
   if (!Number.isFinite(bytes)) return '';
@@ -84,7 +90,9 @@ export function setupFilesPanel(id, cwd) {
   const dirPart = idx >= 0 ? clean.slice(0, idx + 1) : '';
   const basePart = clean ? (idx >= 0 ? clean.slice(idx + 1) : clean) : '/';
   panel.innerHTML = `
-    <div class="files-resizer" role="separator" aria-orientation="vertical" aria-label="Resize files panel"></div>
+    <div class="files-resizer" role="separator" tabindex="0" aria-controls="files-panel"
+      aria-orientation="vertical" aria-label="Resize files panel"
+      title="Drag to resize. Double-click to reset."></div>
     <div class="files-head">
       <span class="files-heading-icon">${ICONS.dirClosed}</span>
       <div class="files-heading">
@@ -107,16 +115,19 @@ export function setupFilesPanel(id, cwd) {
             <strong class="files-preview-name"></strong>
             <span class="files-preview-path"></span>
           </div>
+          <button type="button" class="files-iconbtn files-expand" title="Expand preview" aria-label="Expand preview">${ICONS.expand}</button>
         </div>
-        <div class="files-modes" role="group" aria-label="File view">
-          <button type="button" class="files-mode" data-mode="recorded" aria-pressed="false" hidden>Turn patch</button>
-          <button type="button" class="files-mode" data-mode="source" aria-pressed="true">Source</button>
-          <button type="button" class="files-mode" data-mode="diff" aria-pressed="false">Diff vs HEAD</button>
-        </div>
-        <div class="files-preview-tools">
-          <button type="button" class="files-textbtn files-wrap" title="Wrap long lines" aria-pressed="false">Wrap</button>
-          <button type="button" class="files-textbtn files-copy-path" title="Copy workspace-relative path">Copy path</button>
-          <button type="button" class="files-textbtn files-copy" title="Copy displayed text" disabled>Copy text</button>
+        <div class="files-preview-bar">
+          <div class="files-modes" role="group" aria-label="File view">
+            <button type="button" class="files-mode" data-mode="recorded" aria-pressed="false" hidden>Turn patch</button>
+            <button type="button" class="files-mode" data-mode="source" aria-pressed="true">Source</button>
+            <button type="button" class="files-mode" data-mode="diff" aria-pressed="false">Diff vs HEAD</button>
+          </div>
+          <div class="files-preview-tools">
+            <button type="button" class="files-textbtn files-wrap" title="Wrap long lines" aria-pressed="false">Wrap</button>
+            <button type="button" class="files-textbtn files-copy-path" title="Copy workspace-relative path">Copy path</button>
+            <button type="button" class="files-textbtn files-copy" title="Copy displayed text" disabled>Copy text</button>
+          </div>
         </div>
         <div class="files-preview-body" tabindex="0" role="region" aria-label="File contents"></div>
         <div class="files-preview-footer">
@@ -128,15 +139,21 @@ export function setupFilesPanel(id, cwd) {
     </div>
   `;
 
-  // Restore the user's panel width (set by the resizer drag below).
+  const widths = new Map();
   try {
-    const w = parseInt(localStorage.getItem(PANEL_W_KEY), 10);
-    if (w >= MIN_PANEL_W) panel.style.setProperty('--files-width', w + 'px');
+    for (const mode of [TREE, PREVIEW]) {
+      const width = Number(localStorage.getItem(mode.key));
+      if (Number.isFinite(width) && width >= mode.min) widths.set(mode, width);
+    }
   } catch {/* private mode */}
 
   view = {
     id,
     panel,
+    widths,
+    maximized: false,
+    resizer: panel.querySelector('.files-resizer'),
+    expandBtn: panel.querySelector('.files-expand'),
     filterEl: panel.querySelector('.files-filter'),
     treeEl: panel.querySelector('.files-tree'),
     rootEl: panel.querySelector('.files-root'),
@@ -153,7 +170,7 @@ export function setupFilesPanel(id, cwd) {
     previewBody: panel.querySelector('.files-preview-body'),
     previewNote: panel.querySelector('.files-preview-note'),
     wrapBtn: panel.querySelector('.files-wrap'),
-    wrap: { source: false, diff: true, recorded: true },
+    wrap: { diff: true, recorded: true },
     copyBtn: panel.querySelector('.files-copy'),
     copyPathBtn: panel.querySelector('.files-copy-path'),
     previewText: '',
@@ -188,22 +205,23 @@ export function setupFilesPanel(id, cwd) {
   panel.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape' || event.target === mounted.filterEl && mounted.filterEl.value) return;
     event.preventDefault();
-    if (!mounted.previewEl.hidden) closePreview();
+    if (mounted.maximized) maximizePreview(mounted, false);
+    else if (!mounted.previewEl.hidden) closePreview();
     else setOpen(false, true);
   });
   view.backBtn.addEventListener('click', closePreview);
+  view.expandBtn.addEventListener('click', () => maximizePreview(mounted, !mounted.maximized));
   view.modes.addEventListener('click', (event) => {
     const button = event.target.closest('.files-mode');
     if (button && button.getAttribute('aria-pressed') !== 'true') loadFileView(mounted, button.dataset.mode);
   });
   view.wrapBtn.addEventListener('click', () => {
-    const wrap = mounted.previewBody.classList.toggle('is-wrapped');
-    mounted.wrap[mounted.mode] = wrap;
-    mounted.wrapBtn.setAttribute('aria-pressed', String(wrap));
+    mounted.wrap[mounted.mode] = !mounted.previewBody.classList.contains('is-wrapped');
+    applyWrap(mounted);
   });
   wireCopyButton(view.copyBtn, mounted, () => mounted.previewText);
   wireCopyButton(view.copyPathBtn, mounted, () => mounted.returnPath);
-  wireResizer(panel.querySelector('.files-resizer'), panel);
+  wireResizer(mounted);
 
   // Fade the clipped START of the root path when it overflows. The element
   // is scrolled to its end (scrollLeft clamps even with overflow:hidden), so
@@ -217,7 +235,16 @@ export function setupFilesPanel(id, cwd) {
     else delete el.dataset.clipped;
   };
   if (typeof ResizeObserver !== 'undefined') {
-    view.ro = new ResizeObserver(measureRootClip);
+    view.ro = new ResizeObserver(entries => {
+      if (view !== mounted) return;
+      if (entries.some(entry => entry.target === panel.parentElement)) layoutPanel(mounted);
+      if (!panel.hidden && !mounted.previewEl.hidden && entries.some(entry => entry.target === panel)) {
+        applyWrap(mounted);
+      }
+      measureRootClip();
+    });
+    view.ro.observe(panel.parentElement);
+    view.ro.observe(panel);
     view.ro.observe(view.rootEl);
   }
 
@@ -231,7 +258,7 @@ export function setupFilesPanel(id, cwd) {
     }
   }
   let open = false;
-  try { open = !compactLayout.matches && localStorage.getItem('usher.files.open') === '1'; } catch {/* private mode */}
+  try { open = !compactPanel(panel) && localStorage.getItem('usher.files.open') === '1'; } catch {/* private mode */}
   setOpen(open);
 }
 
@@ -252,31 +279,67 @@ function wireCopyButton(button, v, getText) {
 }
 
 function setOpen(open, restoreFocus = false) {
+  const v = view;
+  if (!v) return;
   const toggle = document.getElementById('files-toggle');
-  if (!compactLayout.matches) {
+  const compact = compactPanel(v.panel);
+  if (!compact) {
     try { localStorage.setItem('usher.files.open', open ? '1' : '0'); } catch {/* private mode */}
   }
   if (toggle) toggle.setAttribute('aria-pressed', open ? 'true' : 'false');
-  const v = view;
-  if (!v) return;
-  const chat = v.chatCol.querySelector('.session-transcript');
-  const position = readingPosition(chat);
-  v.panel.hidden = !open;
-  syncCompactLayout();
-  restoreReadingPosition(chat, position);
-  if (restoreFocus && (!open || compactLayout.matches)) {
+  layoutPanel(v, open);
+  if (restoreFocus && (!open || compact)) {
     (open ? v.closeBtn : toggle)?.focus({ preventScroll: true });
   }
   if (open && !v.levels.size) fetchLevel('');
 }
 
-function syncCompactLayout() {
-  if (view?.chatCol) {
-    view.chatCol.inert = !view.panel.hidden && compactLayout.matches;
-  }
+function maximizePreview(v, maximized) {
+  v.maximized = maximized;
+  layoutPanel(v);
 }
 
-compactLayout.addEventListener('change', syncCompactLayout);
+// Keep the requested width even when a smaller window or a wider workspace
+// sidebar temporarily limits the split. Only user actions save a preference.
+function layoutPanel(v, open = !v.panel.hidden) {
+  if (!open && v.panel.hidden) return;
+  const chat = v.chatCol.querySelector('.session-transcript');
+  const position = readingPosition(chat);
+  const restoreLine = rememberLine(v.previewBody);
+  const compact = compactPanel(v.panel);
+  if (!open || v.previewEl.hidden || compact) v.maximized = false;
+  v.panel.hidden = !open;
+  v.panel.classList.toggle('is-overlay', compact || v.maximized);
+  v.chatCol.inert = open && (compact || v.maximized);
+  v.expandBtn.hidden = compact;
+  const label = v.maximized ? 'Restore split view' : 'Expand preview';
+  if (v.expandBtn.title !== label) {
+    v.expandBtn.title = label;
+    v.expandBtn.setAttribute('aria-label', label);
+    v.expandBtn.innerHTML = v.maximized ? ICONS.restore : ICONS.expand;
+  }
+  if (v.chatCol.inert) {
+    // Resize with the split view so we capture the old line before reflow.
+    v.panel.style.setProperty('--files-width', v.panel.parentElement.clientWidth + 'px');
+  } else if (open) {
+    const mode = v.previewEl.hidden ? TREE : PREVIEW;
+    applyWidth(v, mode, v.widths.get(mode));
+  }
+  restoreReadingPosition(chat, position);
+  if (open) restoreLine();
+}
+
+function applyWidth(v, mode, requested) {
+  const room = v.panel.parentElement.clientWidth;
+  const max = room - MIN_CHAT;
+  const fallback = mode === TREE ? 304 : room * 0.6;
+  const width = Math.min(max, Math.max(mode.min, Math.round(requested ?? fallback)));
+  v.panel.style.setProperty('--files-width', width + 'px');
+  v.resizer.setAttribute('aria-valuemin', mode.min);
+  v.resizer.setAttribute('aria-valuemax', max);
+  v.resizer.setAttribute('aria-valuenow', width);
+  return width;
+}
 
 // toggleDir expands a directory (fetching its level lazily on first expand)
 // or collapses it. Collapsing keeps the loaded level, so a re-expand is
@@ -421,32 +484,69 @@ function rowHTML(entry, parentPath, depth, filtered = false) {
     '<span class="files-disclosure"></span>' + iconFor(entry) + name + size + '</button>';
 }
 
-// wireResizer drags the panel's left-edge handle: pointer capture on the
-// handle, width follows the pointer (clamped), persisted on release. The
-// panel sits at the row's right edge, so dragging left widens it.
-function wireResizer(handle, panel) {
-  handle.addEventListener('pointerdown', (e) => {
-    e.preventDefault();
-    handle.setPointerCapture(e.pointerId);
-    const row = panel.closest('.detail-row') || panel.parentElement;
-    const startX = e.clientX;
-    const startW = panel.getBoundingClientRect().width;
-    const move = (ev) => {
-      const maxW = Math.min(MAX_PANEL_W, Math.max(MIN_PANEL_W, Math.floor(row.getBoundingClientRect().width * 0.6)));
-      const w = Math.min(maxW, Math.max(MIN_PANEL_W, startW + (startX - ev.clientX)));
-      panel.style.setProperty('--files-width', w + 'px');
+function wireResizer(v) {
+  const handle = v.resizer;
+  const mode = () => v.previewEl.hidden ? TREE : PREVIEW;
+  function save(target, width) {
+    if (width == null) v.widths.delete(target);
+    else v.widths.set(target, width);
+    try {
+      if (width == null) localStorage.removeItem(target.key);
+      else localStorage.setItem(target.key, String(width));
+    } catch {/* private mode */}
+  }
+  function reset() {
+    save(mode(), null);
+    layoutPanel(v);
+  }
+  handle.addEventListener('dblclick', reset);
+  handle.addEventListener('keydown', e => {
+    const step = e.shiftKey ? 96 : 32;
+    const width = v.panel.offsetWidth;
+    const sizes = {
+      ArrowLeft: width + step, ArrowRight: width - step,
+      Home: mode().min, End: v.panel.parentElement.clientWidth - MIN_CHAT,
     };
-    const up = () => {
+    if (e.key === 'Enter') reset();
+    else if (Object.hasOwn(sizes, e.key)) {
+      const target = mode();
+      const width = Math.max(target.min, Math.min(sizes.End, sizes[e.key]));
+      save(target, width);
+      layoutPanel(v);
+    } else return;
+    e.preventDefault();
+  });
+  handle.addEventListener('pointerdown', e => {
+    if (e.button !== 0 || !e.isPrimary) return;
+    e.preventDefault();
+    handle.focus({preventScroll: true});
+    handle.setPointerCapture(e.pointerId);
+    handle.classList.add('is-dragging');
+    const target = mode();
+    const start = v.panel.offsetWidth;
+    const chat = v.chatCol.querySelector('.session-transcript');
+    const position = readingPosition(chat);
+    const restoreLine = rememberLine(v.previewBody);
+    let width;
+    const move = event => {
+      if (event.pointerId !== e.pointerId || v.chatCol.inert) return;
+      width = applyWidth(v, target, start + e.clientX - event.clientX);
+    };
+    const finish = event => {
+      if (event.pointerId !== e.pointerId) return;
       handle.removeEventListener('pointermove', move);
-      handle.removeEventListener('pointerup', up);
-      handle.removeEventListener('pointercancel', up);
-      try {
-        localStorage.setItem(PANEL_W_KEY, String(Math.round(panel.getBoundingClientRect().width)));
-      } catch {/* private mode */}
+      handle.removeEventListener('pointerup', finish);
+      handle.removeEventListener('lostpointercapture', finish);
+      handle.classList.remove('is-dragging');
+      if (event.type === 'pointerup' && width != null && width !== start && !v.chatCol.inert) {
+        save(target, width);
+      } else layoutPanel(v);
+      restoreReadingPosition(chat, position);
+      restoreLine();
     };
     handle.addEventListener('pointermove', move);
-    handle.addEventListener('pointerup', up);
-    handle.addEventListener('pointercancel', up);
+    handle.addEventListener('pointerup', finish);
+    handle.addEventListener('lostpointercapture', finish);
   });
 }
 
@@ -491,6 +591,7 @@ function openFile(path, patches = []) {
   v.modes.querySelector('[data-mode="recorded"]').hidden = !patches.length;
   v.panel.classList.add('has-preview');
   v.previewEl.hidden = false;
+  layoutPanel(v);
   const slash = path.lastIndexOf('/');
   const name = path.slice(slash + 1);
   v.previewIcon.innerHTML = iconFor({type: 'file', name});
@@ -504,6 +605,32 @@ function openFile(path, patches = []) {
   loadFileView(v, patches.length ? 'recorded' : 'source');
 }
 
+// A pixel scroll offset drifts to a different source line when lines rewrap.
+// Track the top visible row once per gesture, even in a very long file.
+function rememberLine(body) {
+  if (!body.scrollTop) return () => {};
+  const rect = body.getBoundingClientRect();
+  const row = document.elementFromPoint(rect.left + 24, rect.top + 1)
+    ?.closest('.files-source-line');
+  if (!row || !body.contains(row)) return () => {};
+  const offset = row.getBoundingClientRect().top - rect.top;
+  return () => {
+    if (!row.getClientRects().length) return;
+    const bounds = row.getBoundingClientRect();
+    body.scrollTop += bounds.top - body.getBoundingClientRect().top - Math.max(offset, 1 - bounds.height);
+  };
+}
+
+// Soft-wrap narrow source panes until the reader explicitly toggles Wrap.
+function applyWrap(v) {
+  const wrap = v.wrap[v.mode] ?? (v.panel.clientWidth < 640);
+  if (v.previewBody.classList.contains('is-wrapped') === wrap) return;
+  const restoreLine = rememberLine(v.previewBody);
+  v.previewBody.classList.toggle('is-wrapped', wrap);
+  v.wrapBtn.setAttribute('aria-pressed', String(wrap));
+  restoreLine();
+}
+
 async function loadFileView(v, mode) {
   const req = ++v.previewReq;
   const path = v.returnPath;
@@ -513,8 +640,7 @@ async function loadFileView(v, mode) {
     button.setAttribute('aria-pressed', String(button.dataset.mode === mode));
   }
   v.previewBody.classList.toggle('files-diff', diff);
-  v.previewBody.classList.toggle('is-wrapped', v.wrap[mode]);
-  v.wrapBtn.setAttribute('aria-pressed', String(v.wrap[mode]));
+  applyWrap(v);
   v.previewSize.textContent = '';
   v.previewLines.textContent = '';
   v.previewText = '';
@@ -583,7 +709,10 @@ export function fileQuote(range) {
   const ref = v.mode === 'source' ? v.returnPath + ':' + lines : v.returnPath + ' (' + label + ', lines ' + lines + ')';
   return {
     text: ref + '\n' + range.toString(),
-    onQuote() { if (compactLayout.matches) setOpen(false); },
+    onQuote() {
+      if (compactPanel(v.panel)) setOpen(false);
+      else if (v.maximized) maximizePreview(v, false);
+    },
   };
 }
 
@@ -593,6 +722,7 @@ function closePreview() {
   v.previewReq++; // cancel any in-flight preview fetch
   v.previewEl.hidden = true;
   v.panel.classList.remove('has-preview');
+  layoutPanel(v);
   renderTree();
   if (!focusFileRow(v, v.returnPath)) v.filterEl.focus({preventScroll: true});
 }
