@@ -1,7 +1,7 @@
 // usher SPA: entry point.
 // Hash-based routing between session list, detail view, new session, and main chat.
 
-import { closeES, clearListInterval, setEditorUrl, loadModelCatalogs } from './state.js';
+import { setEditorUrl, loadModelCatalogs } from './state.js';
 import './render.js'; // side-effect: sets up marked, render-pill listeners
 import { loadSidebar, updateSidebarActive } from './sidebar.js';
 import { showList, loadList } from './list.js';
@@ -39,7 +39,10 @@ function route() {
 setInterval(pollInteractions, 2000);
 pollInteractions();
 
-setInterval(loadSidebar, 5000);
+setInterval(() => {
+  loadSidebar();
+  loadList();
+}, 5000);
 loadSidebar();
 
 // Embedded agent UIs change rarely (a child flip to ready is the only live

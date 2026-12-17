@@ -3,7 +3,7 @@
 import {
   esc, fmt, root, subtitle, closeES,
   setCurrentDetailId, setCurrentDraftKey,
-  listInterval, clearListInterval, setListInterval,
+  fetchSessions,
 } from './state.js';
 import { statusDot, backendMark } from './render.js';
 import { appModal } from './sidebar.js';
@@ -54,7 +54,6 @@ export async function showList() {
   if (delEl) delEl.addEventListener('click', deleteSelected);
   const clrEl = document.getElementById('list-sel-clear');
   if (clrEl) clrEl.addEventListener('click', () => { selected.clear(); syncCheckboxes(); });
-  if (!listInterval) setListInterval(setInterval(loadList, 5000));
   await loadList();
 }
 
@@ -171,11 +170,8 @@ export async function loadList() {
   const rowsEl = document.getElementById('list-rows');
   if (!rowsEl) return; // shell not built (not on the list view)
   try {
-    // Always fetch the full set (incl. archived); the controls narrow it
-    // client-side, so toggling "show archived" needs no refetch.
-    const res = await fetch('/api/sessions?include_archived=1');
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    const data = (await res.json()) || [];
+    const data = ((await fetchSessions()) || []).filter(s => !s.is_subagent);
+    if (rowsEl !== document.getElementById('list-rows')) return;
     const sorted = data.slice().sort((a, b) =>
       (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0));
     const html = sorted.length ? sorted.map(s => {
@@ -217,6 +213,7 @@ export async function loadList() {
     applyListFilter(); // keep the active filters applied across polls
     syncCheckboxes();
   } catch (e) {
+    if (lastListRowsHtml) return;
     rowsEl.innerHTML = '<tr><td colspan="5" class="err" style="padding:0.75rem">failed to load: ' + esc(String(e)) + '</td></tr>';
     lastListRowsHtml = '';
   }

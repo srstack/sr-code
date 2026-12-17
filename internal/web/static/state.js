@@ -27,8 +27,18 @@ export const renderPillRaw = document.getElementById('render-pill-raw');
 
 // --- cross-module mutable state ---
 
-export let listInterval = null;
-export function setListInterval(v) { listInterval = v; }
+let sessionListRequest = null;
+export function fetchSessions() {
+  if (!sessionListRequest) {
+    sessionListRequest = fetch('/api/sessions?include_archived=1&include_subagents=1')
+      .then(response => {
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        return response.json();
+      })
+      .finally(() => { sessionListRequest = null; });
+  }
+  return sessionListRequest;
+}
 
 export let currentES = null;
 export function setCurrentES(v) { currentES = v; }
@@ -280,7 +290,4 @@ export function closeES() {
 }
 export function closeTerminalES() {
   if (currentTerminalES) { currentTerminalES.close(); currentTerminalES = null; }
-}
-export function clearListInterval() {
-  if (listInterval) { clearInterval(listInterval); listInterval = null; }
 }

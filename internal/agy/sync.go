@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nexustar/usher/internal/acp"
@@ -96,9 +97,10 @@ func validSessionID(id string) bool {
 // syncOnce lists native agy conversations and imports stale ones. When
 // onlyID is non-empty, only that session is refreshed.
 func syncOnce(ctx context.Context, rt *Runtime, logger *slog.Logger, onlyID string) {
-	if rt == nil || rt.cmd == "" {
+	if rt == nil || rt.cmd == "" || !rt.syncMu.TryLock() {
 		return
 	}
+	defer rt.syncMu.Unlock()
 	cctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	conn, err := acp.Start(cctx, rt.cmd, []string{"acp"}, os.TempDir(), nil, nil)
@@ -144,25 +146,43 @@ func syncOnce(ctx context.Context, rt *Runtime, logger *slog.Logger, onlyID stri
 		if v, ok := rt.syncSeen.Load(s.SessionID); ok && v.(string) == seenKey {
 			continue
 		}
-		if err := syncOneSession(cctx, rt, conn, s, path, updated); err != nil {
+		synced, err := syncOneSession(cctx, rt, conn, s, path, updated)
+		if err != nil {
 			logger.Warn("agy sync: load failed", "session", s.SessionID, "err", err)
 			continue
 		}
-		rt.syncSeen.Store(s.SessionID, seenKey)
+		if synced {
+			rt.syncSeen.Store(s.SessionID, seenKey)
+		}
 	}
 }
 
-func syncOneSession(ctx context.Context, rt *Runtime, conn *acp.Conn, s agySessionEntry, path string, updated time.Time) error {
+func syncOneSession(ctx context.Context, rt *Runtime, conn *acp.Conn, s agySessionEntry, path string, updated time.Time) (bool, error) {
+	before, err := os.Stat(path)
+	if err != nil && !os.IsNotExist(err) {
+		return false, err
+	}
+
+	var replayMu sync.Mutex
 	var updates []acp.Update
+	collecting := true
 	conn.SetUpdateHandler(func(u acp.Update) {
-		if u.SessionID == s.SessionID {
+		if u.SessionID != s.SessionID {
+			return
+		}
+		replayMu.Lock()
+		defer replayMu.Unlock()
+		if collecting {
 			updates = append(updates, u)
 		}
 	})
-	defer conn.SetUpdateHandler(nil)
 	raw, err := conn.SessionLoadResult(ctx, s.SessionID, s.Cwd)
+	conn.SetUpdateHandler(nil)
+	replayMu.Lock()
+	collecting = false
+	replayMu.Unlock()
 	if err != nil {
-		return err
+		return false, err
 	}
 	model, effort := parseLoadConfig(raw)
 	if model == "" {
@@ -176,23 +196,54 @@ func syncOneSession(ctx context.Context, rt *Runtime, conn *acp.Conn, s agySessi
 		modelRef = model + "#" + effort
 	}
 	data := buildShadowFromReplay(s.SessionID, s.Cwd, s.Title, modelRef, updated, updates)
-	if len(data) > 0 {
-		data = append(data, syncMetaLine(s.SessionID, updated.Unix(), s.Title, updated)...)
-		data = append(data, '\n')
-	} else {
-		// Blank native conversation: still record meta so we don't reload it
-		// every sync tick. Do not create a visible shadow unless there is
-		// actual content.
-		return nil
+	if len(data) == 0 {
+		// Do not create a visible shadow for a blank native conversation.
+		return true, nil
 	}
+	data = append(data, syncMetaLine(s.SessionID, updated.Unix(), s.Title, updated)...)
+	data = append(data, '\n')
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
+		return false, err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".agy-sync-*")
+	if err != nil {
+		return false, err
 	}
-	return os.Rename(tmp, path)
+	defer os.Remove(tmp.Name())
+	_, writeErr := tmp.Write(data)
+	closeErr := tmp.Close()
+	if writeErr != nil {
+		return false, writeErr
+	}
+	if closeErr != nil {
+		return false, closeErr
+	}
+
+	return rt.commitShadow(s.SessionID, path, tmp.Name(), before)
+}
+
+func (r *Runtime) commitShadow(id, path, tmp string, before os.FileInfo) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if workerOwnsShadow(r.workers[id]) || r.forgottenHas(id) {
+		return false, nil
+	}
+	// A worker may have appended and then exited while ACP was replaying.
+	after, err := os.Stat(path)
+	if err != nil && !os.IsNotExist(err) {
+		return false, err
+	}
+	if before != nil && after != nil {
+		if !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+			return false, nil
+		}
+	} else if before != after {
+		return false, nil
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // RefreshSession re-mirrors one session at point-of-use when the UI opens it.
@@ -215,8 +266,10 @@ func (r *Runtime) RefreshSession(id string) error {
 // DeleteNative removes the conversation from agy's store (best-effort) and
 // records a tombstone so a sync tick cannot resurrect the shadow.
 func (r *Runtime) DeleteNative(id string) error {
+	r.mu.Lock()
 	r.forgotten.Store(id, time.Now())
 	r.persistTombstones()
+	r.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, r.cmd, "conversations", "clean", "--yes", id).CombinedOutput()

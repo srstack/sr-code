@@ -331,6 +331,30 @@ func TestReadTurns_Limit(t *testing.T) {
 	}
 }
 
+func TestReadTurns_LimitCountsHistoryBeyondTwoMiB(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "long.jsonl")
+	content := strings.Repeat("x", 800_000)
+	var data strings.Builder
+	for _, prefix := range []string{"first", "second", "third", "fourth"} {
+		data.WriteString(`{"type":"user","message":{"role":"user","content":"` + prefix + content + `"}}` + "\n")
+	}
+	if err := os.WriteFile(path, []byte(data.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	turns, total, err := ReadTurns(path, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 4 || len(turns) != 3 {
+		t.Fatalf("got %d turns with total %d, want 3 and 4", len(turns), total)
+	}
+	for i, prefix := range []string{"second", "third", "fourth"} {
+		if turns[i].Content != prefix+content {
+			t.Fatalf("turn %d: want content starting with %q", i, prefix)
+		}
+	}
+}
+
 func TestReadTurns_Missing(t *testing.T) {
 	if _, _, err := ReadTurns("testdata/does-not-exist.jsonl", 0); err == nil {
 		t.Error("expected error")

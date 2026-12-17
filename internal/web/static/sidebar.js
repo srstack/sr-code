@@ -1,7 +1,7 @@
 // usher SPA: sidebar rendering, kebab popover, toggle, settings menu.
 
 import {
-  esc, cwdExpanded,
+  esc, cwdExpanded, fetchSessions,
   isUnread, reconcileUnread,
   setLastSessions,
   updateTabBadge,
@@ -29,11 +29,7 @@ const subagentExpanded = new Set();
 
 export async function loadSidebar() {
   try {
-    // Always fetch include_archived=1 so the count and per-cwd disclosure
-    // can show how many are archived even when collapsed. Payload size is
-    // trivial at this scale.
-    const res = await fetch('/api/sessions?include_archived=1&include_subagents=1');
-    const sessions = res.ok ? (await res.json() || []) : [];
+    const sessions = (await fetchSessions()) || [];
     // Cache the FULL list (incl. subagents): markViewing() re-renders the
     // sidebar from this cache on selection, and it must still see subagents
     // or expanded child rows would blink out until the next poll. Unread

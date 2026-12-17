@@ -1,6 +1,7 @@
 package agy
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nexustar/usher/internal/acp"
+	"github.com/nexustar/usher/internal/backend"
 	"github.com/nexustar/usher/internal/jsonl"
 )
 
@@ -58,5 +60,82 @@ func TestBuildShadowFromReplay(t *testing.T) {
 	}
 	if turns[1].Parts[0].Type != "tool" || turns[1].Parts[0].ToolTarget != "echo hi" || turns[1].Parts[1].Type != "text" || turns[1].Parts[1].Content != "done" {
 		t.Fatalf("parts = %+v", turns[1].Parts)
+	}
+}
+
+func TestRunTurnKeepsACPUpdatesBeforePromptResponse(t *testing.T) {
+	const chunks = 640
+	const script = `IFS= read -r line
+i=0
+while [ "$i" -lt 640 ]; do
+  printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"test","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"x"}}}}'
+  i=$((i+1))
+done
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}'
+IFS= read -r line
+`
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	conn, err := acp.Start(ctx, "sh", []string{"-c", script}, dir, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	rt := NewRuntime("", dir, 1, nil, nil)
+	w := &worker{conn: conn, id: "test", cwd: dir, busy: true}
+	rt.workers[w.id] = w
+
+	var deltas int
+	var exited bool
+	for ev := range rt.runTurn(ctx, w, "test prompt", false) {
+		switch ev.Type {
+		case backend.EventPartDelta:
+			deltas++
+		case backend.EventProcessExit:
+			exited = true
+			if rt.Has(w.id) {
+				t.Fatal("worker still busy after exit event")
+			}
+		}
+	}
+	if !exited || deltas != chunks {
+		t.Fatalf("exit=%v, got %d chunks, want %d", exited, deltas, chunks)
+	}
+	raw, err := os.ReadFile(logPath(rt.root, w.cwd, w.id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), strings.Repeat("x", chunks)) {
+		t.Fatal("shadow transcript did not retain every chunk")
+	}
+}
+
+func TestCommitShadowKeepsLiveAppend(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "session.jsonl")
+	tmp := filepath.Join(dir, ".replay")
+	if err := os.WriteFile(path, []byte("original\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := appendShadow(path, []byte(`"live"`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tmp, []byte("stale replay\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rt := NewRuntime("", dir, 1, nil, nil)
+	committed, err := rt.commitShadow("session", path, tmp, before)
+	if err != nil || committed {
+		t.Fatalf("changed shadow committed=%v, err=%v", committed, err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || string(raw) != "original\n\"live\"\n" {
+		t.Fatalf("live shadow = %q, err=%v", raw, err)
 	}
 }

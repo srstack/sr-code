@@ -1,6 +1,9 @@
 package core
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 // SessionMeta is the backend-neutral descriptor discovery needs to list a
 // persisted agent session without loading its full transcript.
@@ -90,4 +93,35 @@ func (t *Turn) Touch(ts time.Time) {
 	if t != nil && !ts.IsZero() {
 		t.EndTime = ts
 	}
+}
+
+// TurnWindow counts all assembled turns while retaining only the requested
+// tail. A non-positive limit retains the entire transcript.
+type TurnWindow struct {
+	Limit int
+
+	total int
+	turns []Turn
+}
+
+func (w *TurnWindow) Add(turns ...Turn) {
+	for _, turn := range turns {
+		if w.Limit > 0 && len(w.turns) == w.Limit {
+			w.turns[w.total%w.Limit] = turn
+		} else {
+			w.turns = append(w.turns, turn)
+		}
+		w.total++
+	}
+}
+
+// Result puts the retained turns in chronological order. Call once after Add.
+func (w *TurnWindow) Result() ([]Turn, int) {
+	if w.Limit > 0 && w.total > w.Limit {
+		start := w.total % w.Limit
+		slices.Reverse(w.turns[:start])
+		slices.Reverse(w.turns[start:])
+		slices.Reverse(w.turns)
+	}
+	return w.turns, w.total
 }

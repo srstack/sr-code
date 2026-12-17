@@ -102,12 +102,12 @@ func claudeRemoteModels(ctx context.Context) []backend.Model {
 	return out
 }
 
-func (Claude) DefaultEffort(context.Context, string) (string, error) { return "", nil }
+func (*Claude) DefaultEffort(context.Context, string) (string, error) { return "", nil }
 
 // ValidateModel accepts the stock aliases, any claude-* id, and (permissively)
 // whatever a gateway might offer — a wrong id fails at spawn with a visible
 // error in the session rather than blocking creation here.
-func (c Claude) ValidateModel(ctx context.Context, model string) error {
+func (*Claude) ValidateModel(ctx context.Context, model string) error {
 	for _, candidate := range claudeStaticModels {
 		if candidate.ID == model {
 			return nil
@@ -280,7 +280,7 @@ type codexDocument struct {
 	} `json:"models"`
 }
 
-func (c Codex) read() (codexDocument, error) {
+func (c *Codex) read() (codexDocument, error) {
 	var doc codexDocument
 	raw, err := os.ReadFile(c.Path)
 	if err != nil {
@@ -545,7 +545,7 @@ func (c *Codex) DefaultModel(ctx context.Context) (string, error) {
 // account cache cannot enumerate what the provider accepts, so a wrong guess
 // surfaces as a spawn-time error in the session instead of a creation-time
 // refusal here.
-func (c Codex) ValidateModel(context.Context, string) error { return nil }
+func (*Codex) ValidateModel(context.Context, string) error { return nil }
 
 // DefaultEffort reports config.toml's model_reasoning_effort override when
 // set, else the model's defaultReasoningEffort from app-server model/list (or
@@ -698,7 +698,7 @@ func (c *OpenCode) ValidateModel(ctx context.Context, model string) error {
 	return fmt.Errorf("unknown OpenCode model %q", model)
 }
 
-func (OpenCode) DefaultEffort(context.Context, string) (string, error) { return "", nil }
+func (*OpenCode) DefaultEffort(context.Context, string) (string, error) { return "", nil }
 
 // DefaultModel reports the service's own default model (/api/model/default),
 // so the pickers can name the default instead of showing a bare "Default".

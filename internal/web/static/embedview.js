@@ -5,7 +5,7 @@
 // LAN clients that can reach it) behind the same auth cookie as the main UI.
 
 import {
-  esc, root, subtitle, closeES, clearListInterval,
+  esc, root, subtitle, closeES,
   setCurrentDetailId, setCurrentDraftKey,
 } from './state.js';
 
@@ -61,7 +61,6 @@ function renderSidebarEmbeds() {
 // <body>; style.css hides the header). While the child is still starting, a
 // centered note stands in and the next poll (or a 5s retry) swaps it out.
 export function showEmbed(name) {
-  clearListInterval();
   closeES();
   setCurrentDetailId(null);
   setCurrentDraftKey(null);

@@ -842,9 +842,11 @@ type sessionDTO struct {
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	includeArchived := r.URL.Query().Get("include_archived") == "1"
 	includeSubagents := r.URL.Query().Get("include_subagents") == "1"
-	sessions := s.router.ListSessions()
+	var sessions []core.Session
 	if includeSubagents {
 		sessions = s.router.ListSessionsWithSubagents()
+	} else {
+		sessions = s.router.ListSessions()
 	}
 	out := make([]sessionDTO, 0, len(sessions))
 	for _, sess := range sessions {

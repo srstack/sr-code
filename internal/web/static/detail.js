@@ -1,7 +1,7 @@
 // usher SPA: detail view + main chat + new session.
 
 import {
-  esc, root, subtitle, closeES, closeTerminalES, clearListInterval,
+  esc, root, subtitle, closeES, closeTerminalES,
   currentDetailId, setCurrentDetailId, setCurrentDraftKey,
   setSuppressAppendScroll,
   isNearBottom, markViewing, setCurrentES,
@@ -181,7 +181,6 @@ window.addEventListener('hashchange', () => {
 // the freshly-created session's detail page.
 
 export async function showNewSession(prefillCwd) {
-  clearListInterval();
   setCurrentDetailId(null);
   setCurrentDraftKey(null); // not draft-managed; don't clobber a session draft
   closeES();
@@ -422,7 +421,6 @@ function composerMarkup(sess, readOnly) {
 
 export async function showDetail(id) {
   const epoch = ++detailEpoch;
-  clearListInterval();
   closeES();
   // Fresh view: reset sync state so a prior session's signature/stream flag
   // can't suppress this one's first render.
@@ -1442,7 +1440,6 @@ function openEventStream(id, chatEl, renderAction, confirmRunningAction) {
 // ---------- Main chat view ----------
 
 export async function showMainChat(id) {
-  clearListInterval();
   setCurrentDetailId(null);
   setCurrentDraftKey('c:' + id);
   closeES();

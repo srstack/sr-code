@@ -30,6 +30,7 @@ type Runtime struct {
 	maxLive int
 
 	mu        sync.Mutex
+	syncMu    sync.Mutex
 	workers   map[string]*worker
 	starting  int
 	forgotten sync.Map // session id -> time.Time tombstone
@@ -117,10 +118,16 @@ func (r *Runtime) hasWorker(id string) bool {
 // ACP child (busy or idle). Dead map entries from finished turns are ignored.
 func (r *Runtime) hasLiveWorker(id string) bool {
 	r.mu.Lock()
-	w := r.workers[id]
-	r.mu.Unlock()
+	defer r.mu.Unlock()
+	return workerOwnsShadow(r.workers[id])
+}
+
+func workerOwnsShadow(w *worker) bool {
 	if w == nil || w.conn == nil {
 		return false
+	}
+	if w.busy {
+		return true
 	}
 	select {
 	case <-w.conn.Done():
@@ -202,6 +209,11 @@ func (r *Runtime) workerFor(ctx context.Context, id, cwd string) (*worker, error
 			case <-w.conn.Done():
 				delete(r.workers, id)
 			default:
+				if w.busy {
+					r.mu.Unlock()
+					return nil, errors.New("agy session already running")
+				}
+				w.busy = true
 				w.lastUsed = time.Now()
 				r.mu.Unlock()
 				return w, nil
@@ -240,8 +252,9 @@ func (r *Runtime) workerFor(ctx context.Context, id, cwd string) (*worker, error
 		if existing := r.workers[id]; existing != nil {
 			r.mu.Unlock()
 			r.closeWorker(w)
-			return existing, nil
+			continue
 		}
+		w.busy = true
 		r.workers[id] = w
 		r.mu.Unlock()
 		return w, nil
@@ -282,6 +295,7 @@ func (r *Runtime) Start(ctx context.Context, req backend.StartRequest) (string, 
 	r.applyModel(ctx, w, req.Model)
 	r.mu.Lock()
 	r.starting--
+	w.busy = true
 	r.workers[id] = w
 	r.mu.Unlock()
 	return id, r.runTurn(ctx, w, req.Prompt, true), nil
@@ -306,7 +320,6 @@ type liveTurn struct {
 	sessionID    string
 	cwd          string
 	modelRef     string
-	path         string
 	title        string
 	ts           time.Time
 	pendingThink strings.Builder
@@ -316,9 +329,9 @@ type liveTurn struct {
 	writeLine    func(raw json.RawMessage)
 }
 
-func newLiveTurn(sessionID, cwd, modelRef, path string, writeLine func(json.RawMessage)) *liveTurn {
+func newLiveTurn(sessionID, cwd, modelRef string, writeLine func(json.RawMessage)) *liveTurn {
 	return &liveTurn{
-		sessionID: sessionID, cwd: cwd, modelRef: modelRef, path: path,
+		sessionID: sessionID, cwd: cwd, modelRef: modelRef,
 		ts: time.Now().UTC(), tools: map[string]acp.Update{}, emitted: map[string]bool{},
 		writeLine: writeLine,
 	}
@@ -332,7 +345,6 @@ func (t *liveTurn) flushThought() {
 	t.pendingThink.Reset()
 	raw := assistantLine(t.sessionID, thinkingBlocks(text), t.modelRef, time.Now().UTC(), "")
 	if raw != nil {
-		_ = appendShadow(t.path, raw)
 		t.writeLine(raw)
 	}
 }
@@ -345,7 +357,6 @@ func (t *liveTurn) flushText() {
 	t.pendingText.Reset()
 	raw := assistantLine(t.sessionID, textBlocks(text), t.modelRef, time.Now().UTC(), "")
 	if raw != nil {
-		_ = appendShadow(t.path, raw)
 		t.writeLine(raw)
 	}
 }
@@ -366,11 +377,9 @@ func (t *liveTurn) emitTool(id string) {
 	t.emitted[id] = true
 	ts := time.Now().UTC()
 	if raw := assistantLine(t.sessionID, toolBlocks(u), t.modelRef, ts, ""); raw != nil {
-		_ = appendShadow(t.path, raw)
 		t.writeLine(raw)
 	}
 	if raw := toolResultLine(t.sessionID, t.cwd, u, ts, ""); raw != nil {
-		_ = appendShadow(t.path, raw)
 		t.writeLine(raw)
 	}
 }
@@ -413,7 +422,6 @@ func (t *liveTurn) feed(u acp.Update) {
 				"uuid":      stableUUID("agy-title", t.sessionID, u.Title),
 			})
 			if raw != nil {
-				_ = appendShadow(t.path, raw)
 				t.writeLine(raw)
 			}
 		}
@@ -422,31 +430,20 @@ func (t *liveTurn) feed(u acp.Update) {
 
 func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh bool) <-chan backend.Event {
 	out := make(chan backend.Event, 64)
-	r.mu.Lock()
-	w.busy = true
-	w.lastUsed = time.Now()
-	r.mu.Unlock()
-
+	stopUpdates := make(chan struct{})
 	updates := make(chan acp.Update, 256)
 	w.conn.SetUpdateHandler(func(u acp.Update) {
 		if u.SessionID == w.id {
 			select {
 			case updates <- u:
-			default:
+			case <-stopUpdates:
+			case <-ctx.Done():
 			}
 		}
 	})
 
 	go func() {
 		defer close(out)
-		defer w.conn.SetUpdateHandler(nil)
-		defer func() {
-			r.mu.Lock()
-			w.busy = false
-			w.lastUsed = time.Now()
-			r.mu.Unlock()
-		}()
-
 		emit := func(ev backend.Event) bool {
 			select {
 			case out <- ev:
@@ -455,6 +452,20 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 				return false
 			}
 		}
+		finished := false
+		defer func() {
+			close(stopUpdates)
+			w.conn.SetUpdateHandler(nil)
+			r.mu.Lock()
+			w.busy = false
+			w.lastUsed = time.Now()
+			r.mu.Unlock()
+			if finished {
+				// The router can start the next queued prompt as soon as
+				// it receives this event. Release the worker first.
+				emit(backend.Event{Type: backend.EventProcessExit, Raw: json.RawMessage(`{"code":0}`)})
+			}
+		}()
 		emitErr := func(msg string) {
 			r.logger.Warn("agy turn error", "session", w.id, "err", msg)
 			raw, _ := json.Marshal(backend.ErrorPayload{Message: msg})
@@ -465,13 +476,22 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 		}
 
 		path := logPath(r.root, w.cwd, w.id)
+		appendLine := func(raw json.RawMessage) {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if r.workers[w.id] == w {
+				if err := appendShadow(path, raw); err != nil {
+					r.logger.Warn("agy shadow append failed", "session", w.id, "err", err)
+				}
+			}
+		}
 		started, _ := json.Marshal(backend.ProcessStartedPayload{Cwd: w.cwd, Fresh: fresh})
 		if !emit(backend.Event{Type: backend.EventProcessStarted, Raw: started}) {
 			return
 		}
 		userRaw := userLine(w.id, w.cwd, prompt, time.Now().UTC(), "")
 		if userRaw != nil {
-			_ = appendShadow(path, userRaw)
+			appendLine(userRaw)
 			if !emit(backend.Event{Type: "user", Raw: userRaw}) {
 				return
 			}
@@ -481,6 +501,7 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 			if len(raw) == 0 {
 				return
 			}
+			appendLine(raw)
 			var head struct {
 				Type string `json:"type"`
 			}
@@ -490,7 +511,7 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 			}
 			emit(backend.Event{Type: head.Type, Raw: raw})
 		}
-		lt := newLiveTurn(w.id, w.cwd, w.modelRef(), path, emitLine)
+		lt := newLiveTurn(w.id, w.cwd, w.modelRef(), emitLine)
 
 		promptDone := make(chan error, 1)
 		go func() {
@@ -513,40 +534,49 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 			}
 			now := time.Now().UTC()
 			complete := turnCompleteLine(w.id, now, "")
-			_ = appendShadow(path, complete)
-			_ = appendShadow(path, syncMetaLine(w.id, now.Unix(), "", now))
+			appendLine(complete)
+			appendLine(syncMetaLine(w.id, now.Unix(), "", now))
 			if err != nil && ctx.Err() == nil {
 				emitErr("agy turn failed: " + err.Error())
 			}
 			rt := core.SessionRuntime{Model: w.model, Effort: w.effort, ContextTokens: used, ContextWindow: size}
 			raw, _ := json.Marshal(rt)
 			emit(backend.Event{Type: backend.EventRuntime, Raw: raw})
-			exited, _ := json.Marshal(map[string]any{"code": 0})
-			emit(backend.Event{Type: backend.EventProcessExit, Raw: exited})
+			finished = true
 		}
 
+		consume := func(u acp.Update) bool {
+			if u.SessionUpdate == "usage_update" && (u.Used > 0 || u.Size > 0) {
+				used, size = u.Used, u.Size
+			}
+			lt.feed(u)
+			if u.SessionUpdate == "agent_message_chunk" || u.SessionUpdate == "agent_thought_chunk" {
+				if txt := u.Text(); txt != "" {
+					raw, _ := json.Marshal(backend.PartDeltaPayload{Delta: txt})
+					return emit(backend.Event{Type: backend.EventPartDelta, Raw: raw})
+				}
+			}
+			return true
+		}
 		for {
 			select {
 			case u := <-updates:
-				if u.SessionUpdate == "usage_update" && (u.Used > 0 || u.Size > 0) {
-					used, size = u.Used, u.Size
-				}
-				lt.feed(u)
-				if u.SessionUpdate == "agent_message_chunk" || u.SessionUpdate == "agent_thought_chunk" {
-					if txt := u.Text(); txt != "" {
-						raw, _ := json.Marshal(backend.PartDeltaPayload{Delta: txt})
-						if !emit(backend.Event{Type: backend.EventPartDelta, Raw: raw}) {
-							return
-						}
-					}
+				if !consume(u) {
+					return
 				}
 			case err := <-promptDone:
-				finish(err)
+				// ACP dispatches updates before delivering the prompt response.
+				// Some of those updates may still be queued here.
+				for range len(updates) {
+					if !consume(<-updates) {
+						return
+					}
+				}
+				if ctx.Err() == nil {
+					finish(err)
+				}
 				return
 			case <-ctx.Done():
-				return
-			case <-w.conn.Done():
-				emitErr("agy acp process exited")
 				return
 			}
 		}

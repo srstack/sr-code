@@ -332,9 +332,11 @@ func (r *Router) ListSessionsWithSubagents() []core.Session {
 }
 
 func (r *Router) listSessions(includeSubagents bool) []core.Session {
-	sessions := r.discovery.List()
+	var sessions []core.Session
 	if includeSubagents {
 		sessions = r.discovery.ListAll()
+	} else {
+		sessions = r.discovery.List()
 	}
 	live := r.liveSet()
 	r.sendMu.Lock()
