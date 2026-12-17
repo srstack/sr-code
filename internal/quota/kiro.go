@@ -2,9 +2,11 @@ package quota
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -16,15 +18,18 @@ import (
 // command. Kiro 3.x treats slash commands in the v3 engine as prompts, so the
 // command explicitly selects the v2 engine for this one-shot probe.
 type Kiro struct {
-	Cmd string
-	TTL time.Duration
+	Cmd          string
+	SessionsRoot string // kiro sessions root (~/.kiro/sessions); used to remove /usage probe session
+	TTL          time.Duration
 
 	mu       sync.Mutex
 	cached   *Snapshot
 	cachedAt time.Time
 }
 
-func NewKiro(cmd string) *Kiro { return &Kiro{Cmd: cmd} }
+func NewKiro(cmd, sessionsRoot string) *Kiro {
+	return &Kiro{Cmd: cmd, SessionsRoot: sessionsRoot}
+}
 
 func (p *Kiro) ttl() time.Duration {
 	if p.TTL > 0 {
@@ -54,16 +59,100 @@ func (p *Kiro) Quota(ctx context.Context) (Snapshot, error) {
 	return s, nil
 }
 
+func (p *Kiro) cliSessionsDir() string {
+	if p.SessionsRoot != "" {
+		return filepath.Join(p.SessionsRoot, "cli")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".kiro", "sessions", "cli")
+}
+
+func legacySessionFile(path string) string {
+	if strings.HasSuffix(path, ".jsonl") {
+		return strings.TrimSuffix(path, ".jsonl") + ".json"
+	}
+	return path
+}
+
+func legacySessionCWD(path string) string {
+	raw, err := os.ReadFile(legacySessionFile(path))
+	if err != nil {
+		return ""
+	}
+	var meta struct {
+		Cwd string `json:"cwd"`
+	}
+	if json.Unmarshal(raw, &meta) != nil {
+		return ""
+	}
+	return meta.Cwd
+}
+
+func (p *Kiro) existingLegacySessions() map[string]bool {
+	dir := p.cliSessionsDir()
+	ids := map[string]bool{}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return ids
+	}
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
+			ids[strings.TrimSuffix(e.Name(), ".json")] = true
+		}
+	}
+	return ids
+}
+
+// cleanupProbeSessions removes the blank legacy session that Kiro CLI's
+// non-interactive /usage command creates. Only newly created sessions whose
+// cwd matches our private probe directory are removed, so concurrent user
+// sessions are never touched.
+func (p *Kiro) cleanupProbeSessions(before map[string]bool, probeDir string) {
+	dir := p.cliSessionsDir()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	cleanProbe := filepath.Clean(probeDir)
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		id := strings.TrimSuffix(e.Name(), ".json")
+		if before[id] {
+			continue
+		}
+		path := filepath.Join(dir, e.Name())
+		if filepath.Clean(legacySessionCWD(path)) != cleanProbe {
+			continue
+		}
+		_ = os.Remove(path)
+		_ = os.Remove(filepath.Join(dir, id+".jsonl"))
+		_ = os.Remove(filepath.Join(dir, id+".history"))
+	}
+}
+
 func (p *Kiro) fetch(ctx context.Context) (Snapshot, error) {
 	if p.Cmd == "" {
 		return Snapshot{}, fmt.Errorf("kiro binary unavailable")
 	}
+	probeDir, err := os.MkdirTemp("", "usher-kiro-quota-")
+	if err != nil {
+		probeDir = os.TempDir()
+	} else {
+		defer os.RemoveAll(probeDir)
+	}
+	before := p.existingLegacySessions()
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, p.Cmd, "chat", "--no-interactive", "--v2", "/usage")
-	cmd.Dir = os.TempDir()
+	cmd.Dir = probeDir
 	cmd.WaitDelay = 2 * time.Second
 	out, err := cmd.CombinedOutput()
+	p.cleanupProbeSessions(before, probeDir)
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("kiro usage probe: %w: %s", err, strings.TrimSpace(string(out)))
 	}

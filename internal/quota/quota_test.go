@@ -55,6 +55,48 @@ func TestCodexSnapshot(t *testing.T) {
 	}
 }
 
+func TestKiroUsageCleansProbeSession(t *testing.T) {
+	dir := t.TempDir()
+	sessionsRoot := filepath.Join(dir, "sessions")
+	cliDir := filepath.Join(sessionsRoot, "cli")
+	if err := os.MkdirAll(cliDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-existing user session must survive cleanup.
+	existing := filepath.Join(cliDir, "existing.json")
+	if err := os.WriteFile(existing, []byte(`{"session_id":"existing","cwd":"/tmp"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(dir, "fake-kiro")
+	body := `#!/bin/sh
+f="$FAKE_KIRO_CLI/probe.json"
+printf '{"session_id":"probe","cwd":"%s","session_state":{"conversation_metadata":{"user_turn_metadatas":[]}}}' "$PWD" > "$f"
+printf '' > "$FAKE_KIRO_CLI/probe.jsonl"
+printf 'Estimated Usage | resets on 2027-01-01 | KIRO PRO\nCredits (11.41 of 1000 covered in plan), 1.1%%\n'
+`
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FAKE_KIRO_CLI", cliDir)
+	p := &Kiro{Cmd: script, SessionsRoot: sessionsRoot, TTL: 1}
+	snap, err := p.Quota(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Windows) != 1 || snap.Windows[0].UsedPercent != 1.1 {
+		t.Fatalf("snapshot = %+v", snap)
+	}
+	if _, err := os.Stat(filepath.Join(cliDir, "probe.json")); !os.IsNotExist(err) {
+		t.Fatalf("probe sidecar was not removed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cliDir, "probe.jsonl")); !os.IsNotExist(err) {
+		t.Fatalf("probe transcript was not removed: %v", err)
+	}
+	if _, err := os.Stat(existing); err != nil {
+		t.Fatalf("pre-existing session was removed: %v", err)
+	}
+}
+
 func TestParseKimiUsage(t *testing.T) {
 	snap, err := parseKimiUsage([]byte(`{"usages":{
 		"limit_5h":{"used_ratio":0.12,"reset_time":"2026-12-17T12:00:00Z"},

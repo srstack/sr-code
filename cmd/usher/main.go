@@ -311,7 +311,7 @@ func serve(args []string) error {
 			Transcript: kiro.Transcript{},
 			Models:     kiroRuntime.Models(),
 		}
-		quotas["kiro"] = quota.NewKiro(*kiroCmd)
+		quotas["kiro"] = quota.NewKiro(*kiroCmd, dir)
 		if defaultBackend == "" {
 			defaultBackend = "kiro"
 		}
