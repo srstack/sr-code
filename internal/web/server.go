@@ -897,7 +897,21 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 // handleConfig exposes the few server-side settings the SPA needs to render
 // optional UI.
 func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{"editor_url": s.editorURL})
+	var assets fs.FS = staticFS
+	entry := "static/components/workspace.js"
+	style := "static/components/workspace.css"
+	if s.uiDir != "" {
+		assets = os.DirFS(s.uiDir)
+		entry = "components/workspace.js"
+		style = "components/workspace.css"
+	}
+	entryInfo, entryErr := fs.Stat(assets, entry)
+	styleInfo, styleErr := fs.Stat(assets, style)
+	componentUI := entryErr == nil && styleErr == nil && !entryInfo.IsDir() && !styleInfo.IsDir()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"editor_url":   s.editorURL,
+		"component_ui": componentUI,
+	})
 }
 
 func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
@@ -1269,6 +1283,11 @@ func (s *Server) handleSessionFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rel := r.URL.Query().Get("path")
+	view := r.URL.Query().Get("view")
+	if view != "" && view != "diff" {
+		writeErr(w, http.StatusBadRequest, "unknown file view")
+		return
+	}
 	full, ok := pathutil.ResolveWithinDir(sess.Cwd, rel)
 	if !ok {
 		// ResolveWithinDir fails on escape AND on a missing target
@@ -1322,17 +1341,38 @@ func (s *Server) handleSessionFile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnsupportedMediaType, "binary file")
 		return
 	}
+	var baseline string
+	if view == "diff" {
+		if truncated {
+			writeErr(w, http.StatusRequestEntityTooLarge, "file exceeds the preview size limit")
+			return
+		}
+		var previewErr error
+		buf, baseline, truncated, previewErr = diffFilePreview(r.Context(), sess.Cwd, full, buf)
+		if previewErr != nil {
+			writeErr(w, http.StatusUnprocessableEntity, previewErr.Error())
+			return
+		}
+		if len(buf) > maxFilePreviewBytes {
+			buf = buf[:maxFilePreviewBytes]
+			truncated = true
+		}
+	}
 	content := strings.ToValidUTF8(string(buf), "�")
 	if i := afterLine(content, maxFilePreviewLines); i >= 0 && i < len(content) {
 		content = content[:i]
 		truncated = true
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	response := map[string]any{
 		"path":      rel,
 		"size":      info.Size(),
 		"truncated": truncated,
 		"content":   content,
-	})
+	}
+	if view == "diff" {
+		response["baseline"] = baseline
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 // afterLine returns the byte offset just past the nth newline in s, or -1

@@ -1568,10 +1568,13 @@ func (r *Router) beginNewSession(ctx context.Context, cancel context.CancelFunc,
 	now := time.Now()
 	r.sendMu.Lock()
 	r.activeSend[id] = tok
+	// Show the requested model and effort until the transcript reports them.
+	base, effort, _ := strings.Cut(model, "#")
 	r.creating[id] = core.Session{
 		ID: id, Title: truncateRunes(prompt, 60), Cwd: cwd,
 		Status: core.StatusRunning, StartedAt: now, LastEventAt: now,
 		LastInputAt: now, Backend: backendName,
+		Runtime: core.SessionRuntime{Model: base, Effort: effort},
 	}
 	r.sendMu.Unlock()
 	return id, ch, tok, nil

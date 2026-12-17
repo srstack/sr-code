@@ -1,9 +1,9 @@
 // usher SPA: sidebar rendering, kebab popover, toggle, settings menu.
 
 import {
-  esc, cwdExpanded, fetchSessions,
+  esc, fetchSessions,
   isUnread, reconcileUnread,
-  setLastSessions,
+  getLastSessions, setLastSessions,
   updateTabBadge,
   registerRenderSidebarSessions,
   refreshSubtitle, currentDetailId,
@@ -16,16 +16,58 @@ import { loadList } from './list.js';
 // Last sidebar HTML written to the DOM. The sidebar re-polls every 5s; skipping
 // the innerHTML rewrite when nothing changed keeps the live-dot CSS animation
 // from restarting (jumping back to its bright peak) on every poll.
-let lastSidebarHtml = '';
-let lastPinnedHtml = '';
+const lastSessionSections = new Map();
 const subagentExpanded = new Set();
+const workspaceList = document.getElementById('sidebar-sessions');
+const reorderWorkspaces = document.getElementById('sidebar-reorder');
+const WORKSPACE_ORDER_KEY = 'usher.workspaceOrder';
+let workspaceOrder = [];
+try {
+  const savedOrder = JSON.parse(localStorage.getItem(WORKSPACE_ORDER_KEY) || '[]');
+  if (Array.isArray(savedOrder)) {
+    workspaceOrder = [...new Set(savedOrder.filter(cwd => typeof cwd === 'string'))];
+  }
+} catch {/* private mode or corrupt preference */}
+
+// Discovery sorts by last user input and falls back to the last event when
+// the input timestamp is missing, including transcripts with Go's zero time.
+const recencyKey = s => {
+  const input = Date.parse(s.last_input_at);
+  return input > 0 ? input : (Date.parse(s.last_event_at) || 0);
+};
+const byRecent = (a, b) => recencyKey(b) - recencyKey(a) || a.id.localeCompare(b.id);
+
+function paintHTML(id, html) {
+  const element = document.getElementById(id);
+  if (!element || lastSessionSections.get(id) === html) return;
+  lastSessionSections.set(id, html);
+  element.innerHTML = html;
+}
+
+// Keep labels short while distinguishing workspaces that share a folder name.
+function workspaceLabels(paths) {
+  const partsByPath = new Map();
+  const suffixCounts = new Map();
+  for (const path of paths) {
+    const parts = path.split(/[\\/]/).filter(Boolean);
+    partsByPath.set(path, parts);
+    for (let start = parts.length - 1; start >= 0; start--) {
+      const suffix = parts.slice(start).join('/');
+      suffixCounts.set(suffix, (suffixCounts.get(suffix) || 0) + 1);
+    }
+  }
+  return new Map([...partsByPath].map(([path, parts]) => {
+    for (let start = parts.length - 1; start >= 0; start--) {
+      const suffix = parts.slice(start).join('/');
+      if (suffixCounts.get(suffix) === 1) return [path, suffix];
+    }
+    return [path, path];
+  }));
+}
 
 // ---------- Sidebar ----------
 //
-// Polled every 5s independently of the active route. Renders Claude Code
-// sessions grouped by cwd, recent activity first. The "main chat" entry is
-// static markup in index.html — no fetch needed since we only ever route
-// to a single mainchat (id=default).
+// Polled every 5s independently of the active route.
 
 export async function loadSidebar() {
   try {
@@ -43,8 +85,7 @@ export async function loadSidebar() {
 }
 
 export function renderSidebarSessions(allSessions) {
-  const wrap = document.getElementById('sidebar-sessions');
-  const count = document.getElementById('sidebar-session-count');
+  if (!workspaceList) return;
   const roots = allSessions.filter(s => !s.is_subagent);
   const children = new Map();
   for (const s of allSessions) {
@@ -57,60 +98,23 @@ export function renderSidebarSessions(allSessions) {
   const active = allSessions.find(s => s.id === currentDetailId);
   if (active?.is_subagent && active.parent_id) subagentExpanded.add(active.parent_id);
   const visible = roots.filter(s => !s.archived);
-  if (count) {
-    count.textContent = visible.length === roots.length
-      ? '(' + roots.length + ')'
-      : '(' + visible.length + '/' + roots.length + ')';
-  }
-  if (!wrap) return;
-  if (!allSessions.length) {
-    wrap.innerHTML = '<div class="sidebar-empty">no sessions found</div>';
-    lastSidebarHtml = '';
-    return;
-  }
-  // Group ALL sessions by cwd (incl. archived) so each group's tail can
-  // offer a "└[ N archived ]" disclosure without a separate count lookup.
-  const groups = new Map();
-  for (const s of roots) {
-    const cwd = s.cwd || '(unknown)';
-    if (!groups.has(cwd)) groups.set(cwd, []);
-    groups.get(cwd).push(s);
-  }
-  // Per design decision (a): cwds whose every session is archived simply
-  // disappear from the sidebar. They can still be reached by URL; if a
-  // user needs to recover one we may add a bottom "+ N from archived
-  // cwds" affordance later, but not yet.
-  const cwds = [...groups.keys()]
-    .filter(cwd => groups.get(cwd).some(s => !s.archived));
-  if (!cwds.length) {
-    wrap.innerHTML = '<div class="sidebar-empty">no sessions found</div>';
-    lastSidebarHtml = '';
-    return;
-  }
-  // Order by last user input, not file mtime, so a session doesn't jump on
-  // streaming or on pause/kill. Falls back to last_event_at when unset.
-  const recencyKey = s => Date.parse(s.last_input_at) || Date.parse(s.last_event_at) || 0;
-  const recencyOf = arr => Math.max(...arr.map(recencyKey));
-  const byRecent = (a, b) => recencyKey(b) - recencyKey(a);
-  // Sort cwd groups by their most-recent visible activity, not absolute
-  // — stale cwds with one expanded archived row shouldn't jump to the top.
-  cwds.sort((a, b) => {
-    const av = groups.get(a).filter(s => !s.archived);
-    const bv = groups.get(b).filter(s => !s.archived);
-    return recencyOf(bv) - recencyOf(av);
-  });
+  const needsReview = s => s.status === 'awaiting_permission' || pendingPermissionCount(s.id) > 0;
+  const review = visible.filter(needsReview);
+  const running = visible.filter(s => s.status === 'running' && !needsReview(s));
+  const pinned = visible.filter(s => s.pinned && !needsReview(s) && s.status !== 'running');
+  const labels = workspaceLabels(new Set(roots.map(s => s.cwd).filter(Boolean)));
 
   // A single row. Subagent rows (child=true) are read-only: indented link,
   // no kebab. A root row carries the kebab, which offers "Show subagents"
   // when the session has any — the only way to reveal its children.
-  const renderRow = (s, child = false) => {
+  const renderRow = (s, {child = false, showWorkspace = false} = {}) => {
     // Every session opens usher's detail view, including transcript-only dsh
     // sessions (rendered read-only). The native dsh UI stays reachable from
     // the Interfaces list, not from these rows.
     const href = '#/s/' + encodeURIComponent(s.id);
     const permissions = pendingPermissionCount(s.id);
-    const dot = permissions
-      ? `<span class="running-dot permission" title="${permissions} permission request${permissions === 1 ? '' : 's'} pending">●</span>`
+    const dot = permissions || s.status === 'awaiting_permission'
+      ? `<span class="running-dot permission" title="${permissions ? permissions + ' pending' : 'Approval needed'}">●</span>`
       : isUnread(s)
         ? '<span class="running-dot unread" title="new response">●</span>'
         : statusDot(s.status);
@@ -125,6 +129,7 @@ export function renderSidebarSessions(allSessions) {
       </li>`;
     }
     const liClass = s.archived ? 'sidebar-item archived-row' : 'sidebar-item';
+    const workspace = labels.get(s.cwd) || 'Unknown workspace';
     const subs = children.get(s.id) || [];
     const archAction = s.archived ? 'unarchive' : 'archive';
     const archTitle = s.archived ? 'unarchive' : 'archive';
@@ -135,8 +140,17 @@ export function renderSidebarSessions(allSessions) {
       : `<button class="row-action-btn row-action-danger" type="button" data-quick="delete" data-id="${esc(s.id)}" title="delete" aria-label="delete">
           <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4h12M6 4V2.5A.5.5 0 0 1 6.5 2h3a.5.5 0 0 1 .5.5V4M3.5 4l.7 9a1 1 0 0 0 1 .9h5.6a1 1 0 0 0 1-.9l.7-9"/></svg>
         </button>`;
+    const link = showWorkspace
+      ? `<a class="sidebar-workspace-link" href="${esc(href)}" data-route="s:${esc(s.id)}" title="${esc(title)}">
+          <span>${mark}</span>
+          <span>
+            <span class="sidebar-session-title">${dot}${auto}${esc(title)}</span>
+            <span class="sidebar-session-workspace" title="${esc(s.cwd || workspace)}">${esc(workspace)}</span>
+          </span>
+        </a>`
+      : `<a href="${esc(href)}" data-route="s:${esc(s.id)}" title="${esc(title)}">${mark}${dot}${auto}${esc(title)}</a>`;
     return `<li class="${liClass}">
-      <a href="${esc(href)}" data-route="s:${esc(s.id)}" title="${esc(title)}">${mark}${dot}${auto}${esc(title)}</a>
+      ${link}
       <span class="row-actions">
         <button class="row-action-btn" type="button" data-quick="${archAction}" data-id="${esc(s.id)}" title="${archTitle}" aria-label="${archTitle}">
           ${s.archived
@@ -149,6 +163,7 @@ export function renderSidebarSessions(allSessions) {
         data-id="${esc(s.id)}" data-archived="${s.archived ? '1' : '0'}"
         data-pinned="${s.pinned ? '1' : '0'}"
         data-status="${esc(s.status || '')}"
+        data-new-cwd="${esc(s.cwd || '')}"
         data-subagents="${subs.length}"
         data-readonly="${s.read_only ? '1' : '0'}"
         aria-label="session actions" title="more">⋮</button>
@@ -156,64 +171,114 @@ export function renderSidebarSessions(allSessions) {
   };
 
   // A root row, plus its subagent rows when the user has toggled them on.
-  const renderItem = s => {
-    let html = renderRow(s);
+  const renderItem = (s, showWorkspace = false) => {
+    let html = renderRow(s, {showWorkspace});
     if (subagentExpanded.has(s.id)) {
       const subs = (children.get(s.id) || []).slice().sort(byRecent);
-      html += subs.map(sub => renderRow(sub, true)).join('');
+      html += subs.map(sub => renderRow(sub, {child: true})).join('');
     }
     return html;
   };
 
-  // Pinned sessions: fixed group above the scroll container.
-  const pinnedEl = document.getElementById('sidebar-pinned');
-  const pinnedItems = roots.filter(s => s.pinned && !s.archived).sort(byRecent);
-  const pinnedHtml = pinnedItems.length
-    ? `<div class="cwd-label"><span class="cwd-label-text pinned-label">Pinned</span></div>
-       <ul class="sidebar-list">${pinnedItems.map(renderItem).join('')}</ul>` : '';
-  if (pinnedEl && pinnedHtml !== lastPinnedHtml) {
-    lastPinnedHtml = pinnedHtml;
-    pinnedEl.innerHTML = pinnedHtml;
+  const paintSection = (id, title, rows) => {
+    paintHTML(id, rows.length ? `<section aria-label="${title}">
+      <div class="sidebar-heading"><span>${title}</span><span class="sidebar-group-count">${rows.length}</span></div>
+      <ul class="sidebar-list">${rows.sort(byRecent).map(s => renderItem(s, true)).join('')}</ul>
+    </section>` : '');
+  };
+  paintSection('sidebar-review', 'Needs approval', review);
+  paintSection('sidebar-running', 'Running', running);
+  paintSection('sidebar-pinned', 'Pinned', pinned);
+
+  renderWorkspaces(roots, labels, rows => rows.map(s => renderItem(s)).join(''));
+  updateSidebarActive();
+}
+
+function renderWorkspaces(roots, labels, renderItems) {
+  const groups = new Map();
+  for (const session of roots.sort(byRecent)) {
+    const cwd = session.cwd || '';
+    if (!groups.has(cwd)) groups.set(cwd, {current: [], archived: []});
+    const group = groups.get(cwd);
+    (session.archived ? group.archived : group.current).push(session);
+  }
+  const order = new Map(workspaceOrder.map((cwd, index) => [cwd, index]));
+  const sorted = [...groups].sort(([a, first], [b, second]) =>
+    (order.get(a) ?? order.size) - (order.get(b) ?? order.size) ||
+    Number(!first.current.length) - Number(!second.current.length) ||
+    byRecent(first.current[0] ?? first.archived[0], second.current[0] ?? second.archived[0]));
+  if (reorderWorkspaces) {
+    reorderWorkspaces.disabled = sorted.length < 2 && !workspaceList.classList.contains('is-reordering');
   }
 
-  const html = cwds.map(cwd => {
-    const all = groups.get(cwd);
-    const visibleItems = all.filter(s => !s.archived && !s.pinned).sort(byRecent);
-    const archivedItems = all.filter(s => s.archived).sort(byRecent);
-    const expanded = cwdExpanded.has(cwd);
-    if (!visibleItems.length && !archivedItems.length) return '';
-    let lis = visibleItems.map(renderItem).join('');
-    if (expanded) lis += archivedItems.map(renderItem).join('');
-    const toggleRow = archivedItems.length === 0
-      ? ''
-      : `<button class="cwd-toggle-archived" type="button" data-cwd="${esc(cwd)}">${
-          expanded ? '└ [ collapse ]' : '└ [ ' + archivedItems.length + ' archived ]'
-        }</button>`;
-    const newHere = cwd === '(unknown)'
-      ? ''
-      : `<a class="sidebar-new cwd-new" href="${esc('#/new/' + encodeURIComponent(cwd))}"
-           title="new session here" aria-label="new session here">+</a>`;
-    return `<div class="cwd-group">
-      <div class="cwd-label">
-        <span class="cwd-label-text" title="${esc(cwd)}">${esc(cwd)}</span>
-        ${newHere}
+  const html = sorted.map(([cwd, {current, archived}], index) => {
+    const label = labels.get(cwd) || 'Unknown workspace';
+    const workspace = esc(cwd);
+    const archive = archived.length ? `<details class="workspace-archive" data-disclosure="archive:${workspace}">
+      <summary class="sidebar-archive-toggle">Archived <span>${archived.length}</span></summary>
+      <ul class="sidebar-list">${renderItems(archived)}</ul>
+    </details>` : '';
+    const newSession = cwd ? `<a class="workspace-action workspace-new" href="#/new/${encodeURIComponent(cwd)}"
+      title="New session here" aria-label="New session in ${esc(label)}">+</a>` : '';
+    const currentList = current.length ? `<ul class="sidebar-list" aria-label="${esc(label)} sessions">${renderItems(current)}</ul>` : '';
+    return `<li class="sidebar-workspace" data-workspace="${workspace}">
+      <details data-disclosure="workspace:${workspace}" open>
+        <summary class="workspace-toggle" title="${esc(cwd || label)}"><span>${esc(label)}</span></summary>
+        ${currentList}${archive}
+      </details>
+      ${newSession}
+      <div class="workspace-order-controls">
+        <button class="workspace-action" type="button" data-move="-1" ${index === 0 ? 'disabled' : ''}
+                title="Move up" aria-label="Move ${esc(label)} up">↑</button>
+        <button class="workspace-action" type="button" data-move="1" ${index === sorted.length - 1 ? 'disabled' : ''}
+                title="Move down" aria-label="Move ${esc(label)} down">↓</button>
       </div>
-      <ul class="sidebar-list">${lis}</ul>
-      ${toggleRow}
-    </div>`;
-  }).join('');
-  // Only touch the DOM when the rendered markup actually changed, so a steady
-  // session's status-dot animation keeps running smoothly across polls.
-  if (html === lastSidebarHtml) return;
-  lastSidebarHtml = html;
-  wrap.innerHTML = html;
+    </li>`;
+  }).join('') || '<li class="sidebar-empty">No workspaces yet</li>';
+
+  if (lastSessionSections.get(workspaceList.id) === html) return;
+  const disclosures = new Map([...workspaceList.querySelectorAll('details[data-disclosure]')]
+    .map(details => [details.dataset.disclosure, details.open]));
+  paintHTML(workspaceList.id, html);
+  for (const details of workspaceList.querySelectorAll('details[data-disclosure]')) {
+    details.open = disclosures.get(details.dataset.disclosure) ?? details.open;
+  }
+}
+
+if (workspaceList && reorderWorkspaces) {
+  reorderWorkspaces.addEventListener('click', () => {
+    const reordering = workspaceList.classList.toggle('is-reordering');
+    reorderWorkspaces.setAttribute('aria-pressed', String(reordering));
+    reorderWorkspaces.textContent = reordering ? 'Done' : 'Reorder';
+    reorderWorkspaces.disabled = !reordering && workspaceList.querySelectorAll(':scope > [data-workspace]').length < 2;
+  });
+  workspaceList.addEventListener('click', event => {
+    const button = event.target.closest('button[data-move]');
+    if (!button) return;
+    const groups = [...workspaceList.querySelectorAll(':scope > [data-workspace]')];
+    const from = groups.indexOf(button.closest('[data-workspace]'));
+    const to = from + Number(button.dataset.move);
+    if (from < 0 || to < 0 || to >= groups.length) return;
+    [groups[from], groups[to]] = [groups[to], groups[from]];
+    workspaceOrder = groups.map(item => item.dataset.workspace);
+    try {
+      localStorage.setItem(WORKSPACE_ORDER_KEY, JSON.stringify(workspaceOrder));
+    } catch {/* private mode */}
+    renderSidebarSessions(getLastSessions());
+    const moved = workspaceList.children[to];
+    const next = moved.querySelector(`button[data-move="${button.dataset.move}"]:enabled`);
+    (next || moved.querySelector('button[data-move]:enabled'))?.focus();
+  });
 }
 
 export function updateSidebarActive() {
   const hash = location.hash || '#/';
-  document.querySelectorAll('.sidebar-newsession').forEach(a => {
-    a.classList.toggle('active', hash === '#/new' || hash.startsWith('#/new/'));
-  });
+  const home = document.getElementById('sidebar-home');
+  const newSession = document.querySelector('.sidebar-newsession');
+  if (hash === '#/sessions') home?.setAttribute('aria-current', 'page');
+  else home?.removeAttribute('aria-current');
+  if (hash === '#/new' || hash.startsWith('#/new/')) newSession?.setAttribute('aria-current', 'page');
+  else newSession?.removeAttribute('aria-current');
   let sessionKey = '';
   if (hash.startsWith('#/s/')) {
     sessionKey = 's:' + decodeURIComponent(hash.slice(4));
@@ -221,7 +286,10 @@ export function updateSidebarActive() {
     sessionKey = 'ui:' + decodeURIComponent(hash.slice(5));
   }
   document.querySelectorAll('#sidebar a[data-route]').forEach(a => {
-    a.classList.toggle('active', a.dataset.route === sessionKey);
+    const active = a.dataset.route === sessionKey;
+    a.classList.toggle('active', active);
+    if (active) a.setAttribute('aria-current', 'page');
+    else a.removeAttribute('aria-current');
   });
 }
 
@@ -235,28 +303,58 @@ registerRenderSidebarSessions(renderSidebarSessions);
 const mobileToggle = document.getElementById('mobile-toggle');
 const sidebarEl = document.getElementById('sidebar');
 const sidebarCollapse = document.getElementById('sidebar-collapse');
-if (mobileToggle && sidebarEl) {
-  mobileToggle.addEventListener('click', () => {
-    if (document.body.classList.contains('sidebar-collapsed')) {
-      document.body.classList.remove('sidebar-collapsed');
-    } else {
-      sidebarEl.classList.toggle('open');
-    }
-  });
-  window.addEventListener('hashchange', () => sidebarEl.classList.remove('open'));
-}
-if (sidebarCollapse) {
-  sidebarCollapse.addEventListener('click', () => {
-    if (sidebarEl && sidebarEl.classList.contains('open')) {
-      sidebarEl.classList.remove('open');
-    } else {
-      document.body.classList.add('sidebar-collapsed');
-    }
-  });
-}
 const sidebarBackdrop = document.getElementById('sidebar-backdrop');
-if (sidebarBackdrop && sidebarEl) {
-  sidebarBackdrop.addEventListener('click', () => sidebarEl.classList.remove('open'));
+const sidebarNarrow = matchMedia('(max-width: 720px)');
+if (mobileToggle && sidebarEl && sidebarCollapse) {
+  function syncSidebar() {
+    const shown = sidebarNarrow.matches ? sidebarEl.classList.contains('open') :
+      !document.body.classList.contains('sidebar-collapsed');
+    sidebarEl.inert = !shown;
+    mobileToggle.setAttribute('aria-expanded', String(shown));
+    mobileToggle.setAttribute('aria-label', shown ? 'Close sidebar' : 'Open sidebar');
+  }
+  function closeDrawer(restoreFocus = false) {
+    if (!sidebarEl.classList.contains('open')) return;
+    sidebarEl.classList.remove('open');
+    syncSidebar();
+    if (restoreFocus) mobileToggle.focus({ preventScroll: true });
+  }
+  mobileToggle.addEventListener('click', () => {
+    if (sidebarNarrow.matches) {
+      if (sidebarEl.classList.contains('open')) closeDrawer(true);
+      else {
+        sidebarEl.classList.add('open');
+        syncSidebar();
+        sidebarCollapse.focus({ preventScroll: true });
+      }
+    } else {
+      document.body.classList.remove('sidebar-collapsed');
+      syncSidebar();
+      sidebarCollapse.focus({ preventScroll: true });
+    }
+  });
+  sidebarCollapse.addEventListener('click', () => {
+    if (sidebarNarrow.matches) closeDrawer(true);
+    else {
+      document.body.classList.add('sidebar-collapsed');
+      syncSidebar();
+      mobileToggle.focus({ preventScroll: true });
+    }
+  });
+  sidebarBackdrop?.addEventListener('click', () => closeDrawer(true));
+  sidebarEl.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && !kebabOpenFor) closeDrawer(true);
+  });
+  sidebarEl.addEventListener('click', e => {
+    if (!e.defaultPrevented && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey &&
+        e.target.closest('a[href^="#/"]')) closeDrawer();
+  });
+  window.addEventListener('hashchange', () => closeDrawer());
+  sidebarNarrow.addEventListener('change', () => {
+    sidebarEl.classList.remove('open');
+    syncSidebar();
+  });
+  syncSidebar();
 }
 
 // Sidebar width drag. The resizer is a 6px hit strip on the sidebar's right
@@ -349,6 +447,9 @@ function openKebabPopover(btn) {
   // {cwd} is substituted verbatim: templates place it in a path
   // (vscode://file{cwd}) or query — encoding is the template author's call.
   const cwd = btn.dataset.cwd;
+  const newItem = btn.dataset.newCwd
+    ? `<a class="kebab-item" href="#/new/${encodeURIComponent(btn.dataset.newCwd)}">New session here</a>`
+    : '';
   const editorItem = (editorUrl && cwd)
     ? `<a class="kebab-item" data-action="editor" target="usher-editor"
          href="${esc(editorUrl.split('{cwd}').join(cwd))}">Open in editor</a>`
@@ -366,6 +467,7 @@ function openKebabPopover(btn) {
     : '';
   kebabPopover.innerHTML =
     reloadItem +
+    newItem +
     editorItem +
     subItem +
     `<button type="button" class="kebab-item" data-action="rename" data-id="${esc(id)}">Rename</button>` +
@@ -406,15 +508,6 @@ document.addEventListener('click', (e) => {
     handleKebabAction(quick.dataset.quick, quick.dataset.id);
     return;
   }
-  const cwdToggle = e.target.closest('.cwd-toggle-archived');
-  if (cwdToggle) {
-    e.preventDefault();
-    const cwd = cwdToggle.dataset.cwd;
-    if (cwdExpanded.has(cwd)) cwdExpanded.delete(cwd);
-    else cwdExpanded.add(cwd);
-    loadSidebar();
-    return;
-  }
   // .subtitle-menu (the detail header's title-as-menu button) shares the
   // popover and every action handler with the sidebar/list kebabs.
   const kebab = e.target.closest('.kebab-btn, .subtitle-menu');
@@ -430,8 +523,8 @@ document.addEventListener('click', (e) => {
   }
   const item = e.target.closest('.kebab-item');
   if (item) {
-    if (item.dataset.action === 'editor') {
-      // Let the <a> navigate natively (named-tab target); just tidy up.
+    if (item instanceof HTMLAnchorElement) {
+      // Let the link navigate natively and dismiss the menu.
       closeKebabPopover();
       return;
     }

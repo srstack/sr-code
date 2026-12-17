@@ -457,6 +457,7 @@ func (b *builder) toolResult(ev wireEvent) {
 		delete(b.callParts, callID)
 		p := &ref.turn.Parts[ref.idx]
 		p.Content = content
+		p.Failed = isErr
 		start := p.Time
 		if ct, ok := b.callTimes[callID]; ok {
 			start = ct
@@ -478,7 +479,7 @@ func (b *builder) toolResult(ev wireEvent) {
 	}
 	t.Touch(ts)
 	meta := b.callMeta[callID]
-	part := core.TurnPart{Type: "tool", ToolName: meta.name, ToolTarget: meta.target, ToolUseID: callID, Content: content, Time: ts}
+	part := core.TurnPart{Type: "tool", ToolName: meta.name, ToolTarget: meta.target, ToolUseID: callID, Content: content, Time: ts, Failed: isErr}
 	if ct, ok := b.callTimes[callID]; ok && !ct.IsZero() && !ts.IsZero() {
 		part.Time = ct
 		if dur := ts.Sub(ct); dur > 0 {

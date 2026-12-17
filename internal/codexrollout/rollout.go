@@ -458,25 +458,14 @@ func (a *Assembler) appendTool(ts time.Time, name, target, body string) *core.Tu
 		tp.Content = fence(clampBody(body))
 	}
 	a.cur.Parts = append(a.cur.Parts, tp)
-	return &tp
-}
-
-// appendToolRaw is appendTool for bodies that already carry their own fences
-// (e.g. a patch body mixing ```diff fences with plain output fences) —
-// wrapping them again would nest code blocks and hide the diff from the
-// side-by-side renderer.
-func (a *Assembler) appendToolRaw(ts time.Time, name, target, body string) *core.TurnPart {
-	a.ensureTurn(ts)
-	tp := core.TurnPart{Type: "tool", ToolName: name, ToolTarget: target, Content: body}
-	a.cur.Parts = append(a.cur.Parts, tp)
-	return &tp
+	return &a.cur.Parts[len(a.cur.Parts)-1]
 }
 
 func (a *Assembler) patchApplyPart(l line) *core.TurnPart {
 	var p struct {
 		Stdout  string `json:"stdout"`
 		Stderr  string `json:"stderr"`
-		Success bool   `json:"success"`
+		Success *bool  `json:"success"`
 		Status  string `json:"status"`
 		Changes map[string]struct {
 			UnifiedDiff string `json:"unified_diff"`
@@ -491,9 +480,12 @@ func (a *Assembler) patchApplyPart(l line) *core.TurnPart {
 	}
 	sort.Strings(paths)
 	var out strings.Builder
+	var edits []core.ToolEdit
 	for _, path := range paths {
-		if d := p.Changes[path].UnifiedDiff; d != "" {
-			out.WriteString(fenceLang("diff", clampBody(d)))
+		d := clampBody(p.Changes[path].UnifiedDiff)
+		edits = append(edits, core.ToolEdit{Path: path, Patch: d})
+		if d != "" {
+			out.WriteString(fenceLang("diff", d))
 			out.WriteByte('\n')
 		}
 	}
@@ -506,10 +498,16 @@ func (a *Assembler) patchApplyPart(l line) *core.TurnPart {
 		out.WriteByte('\n')
 	}
 	body := strings.TrimRight(out.String(), "\n")
-	if body == "" && (!p.Success || p.Status != "") {
+	if body == "" && p.Status != "" {
 		body = fence(clampBody(p.Status))
 	}
-	return a.appendToolRaw(l.Timestamp, "Edit", strings.Join(paths, ", "), body)
+	// Keep the fenced rendering for transcript clients, and preserve path
+	// boundaries even for names containing commas or edits without a diff.
+	part := a.appendTool(l.Timestamp, "Edit", strings.Join(paths, ", "), "")
+	part.Content = body
+	part.Failed = (p.Success != nil && !*p.Success) || p.Status == "failed"
+	part.ToolEdits = edits
+	return part
 }
 
 func (a *Assembler) execCommandPart(l line) *core.TurnPart {
@@ -518,6 +516,7 @@ func (a *Assembler) execCommandPart(l line) *core.TurnPart {
 		AggregatedOutput string   `json:"aggregated_output"`
 		Stdout           string   `json:"stdout"`
 		Stderr           string   `json:"stderr"`
+		ExitCode         *int     `json:"exit_code"`
 	}
 	if json.Unmarshal(l.Payload, &p) != nil {
 		return nil
@@ -526,7 +525,9 @@ func (a *Assembler) execCommandPart(l line) *core.TurnPart {
 	if body == "" {
 		body = strings.TrimSpace(p.Stdout + "\n" + p.Stderr)
 	}
-	return a.appendTool(l.Timestamp, "Shell", strings.Join(p.Command, " "), body)
+	part := a.appendTool(l.Timestamp, "Shell", strings.Join(p.Command, " "), body)
+	part.Failed = p.ExitCode != nil && *p.ExitCode != 0
+	return part
 }
 
 func (a *Assembler) simpleEventToolPart(l line, name string) *core.TurnPart {

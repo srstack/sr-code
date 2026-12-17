@@ -167,7 +167,10 @@ export function updateTabBadge() {
 }
 
 // --- render mode (shared between render.js writer and state reader) ---
-export let renderMode = localStorage.getItem('usher.renderMode') === 'raw' ? 'raw' : 'md';
+export let renderMode = 'md';
+try {
+  if (localStorage.getItem('usher.renderMode') === 'raw') renderMode = 'raw';
+} catch {/* private mode */}
 export function setRenderModeValue(v) { renderMode = v; }
 
 // --- drafts (shared between detail.js writer and state's input listener) ---
@@ -258,9 +261,7 @@ document.addEventListener('focusout', (e) => {
   }
 });
 
-// Per-cwd archived-disclosure expansion state. Session-only — refresh
-// collapses everything, matching the assumption that browsing archived
-// sessions is a rare action.
+// Kept for cached sidebar.js versions that expand archived sessions by folder.
 export const cwdExpanded = new Set();
 
 // --- utility functions ---

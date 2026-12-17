@@ -1,0 +1,324 @@
+// Remember a content block, not a percentage of the transcript. The dock,
+// older pages and Markdown changes can all move the text above the reader.
+export function readingPosition(chat) {
+  if (!chat || chat.hidden) return null;
+  if (chat.scrollHeight - chat.scrollTop - chat.clientHeight < 8) return { tail: true };
+  const top = chat.getBoundingClientRect().top;
+  const message = [...chat.querySelectorAll(':scope > .chat-message')]
+    .find(n => n.getBoundingClientRect().bottom > top);
+  const block = message && [...message.children].find(n => n.getBoundingClientRect().bottom > top);
+  const node = block || message;
+  return { node, offset: node && node.getBoundingClientRect().top - top, scrollTop: chat.scrollTop };
+}
+
+export function restoreReadingPosition(chat, pos) {
+  if (!pos || chat.hidden) return;
+  if (pos.tail) chat.scrollTop = chat.scrollHeight;
+  else if (pos.node?.isConnected && pos.node.getClientRects().length) {
+    chat.scrollTop += pos.node.getBoundingClientRect().top - chat.getBoundingClientRect().top - pos.offset;
+  } else chat.scrollTop = pos.scrollTop;
+}
+
+// Only structured tool targets are candidates. The existing read-only file
+// endpoint enforces the cwd fence, including symlink resolution.
+function relativeFile(path, cwd) {
+  if (!path || !cwd || /[\0\r\n\\]|…$|^(~|[a-z]+:|\/\/)/i.test(path)) return '';
+  if (path.startsWith('/')) {
+    const root = cwd.replace(/\/+$/, '') + '/';
+    if (!path.startsWith(root)) return '';
+    path = path.slice(root.length);
+  }
+  path = path.replace(/^(\.\/)+/, '');
+  return path.split('/').some(s => !s || s === '..' || s === '.') ? '' : path;
+}
+
+function toolKind(name) {
+  switch (name.toLowerCase().replace(/[_-]/g, '')) {
+    case 'read': case 'readfile': case 'viewfile': return 'read';
+    case 'edit': case 'multiedit': case 'write': case 'editfile': case 'writefile':
+    case 'replaceinfile': case 'applypatch': return 'edit';
+    case 'shell': case 'bash': case 'localshell': case 'exec': case 'execcommand':
+    case 'execute': case 'runcommand': return 'command';
+    case 'glob': case 'grep': case 'search': case 'websearch': case 'searchfiles': return 'search';
+    default: return 'other';
+  }
+}
+
+function summarizeActivity(parts, cwd, live) {
+  const counts = {read: 0, edit: 0, command: 0, search: 0, other: 0};
+  const reads = new Set();
+  const files = new Map();
+  let pending, thinking = false, failed = 0;
+  for (const p of parts) {
+    if (p.type === 'thinking') thinking = true;
+    if (p.type !== 'tool' || (p.toolTarget && /(^|__)show_image$/.test(p.toolName))) continue;
+    const kind = toolKind(p.toolName || '');
+    if (p.failed) failed++;
+    if (live && !p.content && !p.failed) {
+      pending = p;
+      continue;
+    }
+    counts[kind]++;
+    if (kind === 'read' && p.toolTarget) reads.add(p.toolTarget);
+    if (kind !== 'edit' || p.failed) continue;
+    for (const edit of p.toolEdits?.length ? p.toolEdits : [{path: p.toolTarget}]) {
+      const path = relativeFile(edit.path, cwd);
+      if (!path) continue;
+      if (!files.has(path)) files.set(path, []);
+      if (edit.patch) files.get(path).push(edit.patch);
+    }
+  }
+  const count = (n, noun) => `${n} ${noun}${n === 1 ? '' : 's'}`;
+  const labels = [];
+  if (pending) {
+    const target = pending.toolTarget || pending.toolName || 'tool';
+    const action = {read: 'Reading', edit: 'Editing', search: 'Searching'}[toolKind(pending.toolName || '')] || 'Running';
+    labels.push(`${action} ${target.replace(/\s+/g, ' ').slice(0, 72)}`);
+  }
+  if (counts.read) labels.push(reads.size === counts.read ? `Read ${count(reads.size, 'file')}` : count(counts.read, 'read'));
+  if (counts.edit) {
+    const name = files.size === 1 ? files.keys().next().value.split('/').pop() : '';
+    labels.push(count(counts.edit, 'edit') + (name ? ' in ' + name : ''));
+  }
+  if (counts.search) labels.push(`${counts.search} ${counts.search === 1 ? 'search' : 'searches'}`);
+  if (counts.command) labels.push(count(counts.command, 'command'));
+  if (counts.other) labels.push(count(counts.other, 'tool call'));
+  if (failed) labels.push(`${failed} failed`);
+  if (!labels.length && thinking) labels.push('Reasoning');
+  return { label: labels.join(' · '), files };
+}
+
+function renderRelatedFiles(turn, files) {
+  if (!files.size) return;
+  const row = document.createElement('div');
+  row.className = 'related-files';
+  row.innerHTML = '<span>Related files</span>';
+  const names = [...files.keys()].map(path => path.split('/').pop());
+  for (const [path, patches] of files) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    const name = path.split('/').pop();
+    button.textContent = names.indexOf(name) === names.lastIndexOf(name) ? name : path;
+    button.title = path;
+    button.setAttribute('aria-label', 'Review ' + path);
+    button.addEventListener('click', () => {
+      button.dispatchEvent(new CustomEvent('review-file', { bubbles: true, detail: { path, patches } }));
+    });
+    row.append(button);
+  }
+  if (files.size > 3) {
+    const extras = [...row.children].slice(4);
+    const more = document.createElement('button');
+    more.type = 'button';
+    more.className = 'related-more';
+    const toggle = expanded => {
+      for (const b of extras) b.hidden = !expanded;
+      more.textContent = expanded ? 'Show less' : `+${files.size - 3} more`;
+      more.setAttribute('aria-expanded', String(expanded));
+    };
+    toggle(false);
+    more.addEventListener('click', () => toggle(more.getAttribute('aria-expanded') !== 'true'));
+    row.append(more);
+  }
+  turn.append(row);
+}
+
+// The turn control never moves a tool across prose. The inner details keep
+// their own open state, including when the reader expands an in-flight turn.
+export function updateTurnActivity(turn, parts, chat, live = false) {
+  if (!live) {
+    turn.querySelectorAll('.thinking-live').forEach(n => n.classList.remove('thinking-live'));
+    for (const tool of turn.querySelectorAll('.tool-details.running')) {
+      tool.classList.remove('running');
+      tool.querySelector('.tool-duration')?.remove();
+      tool.querySelector('.tool-body').textContent = 'No output recorded';
+    }
+  }
+  const {label, files} = summarizeActivity(parts, chat.dataset.cwd, live);
+  const role = turn.querySelector(':scope > .role');
+  let toggle = role.querySelector('.turn-activity');
+  if (label && !toggle) {
+    toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'turn-activity';
+    toggle.innerHTML = '<span class="activity-summary"></span>';
+    toggle.setAttribute('aria-expanded', 'false');
+    turn.classList.add('activity-folded');
+    role.append(toggle);
+    toggle.addEventListener('click', () => {
+      const position = readingPosition(chat);
+      const folded = turn.classList.toggle('activity-folded');
+      toggle.setAttribute('aria-expanded', String(!folded));
+      // Opening should reveal the steps beneath the control, even on the
+      // latest answer. Closing above the viewport preserves the reading line.
+      if (folded && !position?.tail) restoreReadingPosition(chat, position);
+    });
+  }
+  if (toggle) {
+    toggle.firstChild.textContent = label;
+    toggle.title = label;
+  }
+  if (!live) renderRelatedFiles(turn, files);
+}
+
+// The outline is derived from loaded user messages. Keep long histories
+// usable with a bounded number of rail marks and a scrollable full list.
+export function setupOutline(chat) {
+  const nav = document.createElement('nav');
+  nav.className = 'chat-outline';
+  nav.setAttribute('aria-label', 'Conversation outline');
+  nav.innerHTML = `<div class="outline-rail" aria-hidden="true"></div>
+    <div id="outline-list" class="outline-list" hidden>
+      <header>In this conversation <span></span></header>
+      <button type="button" class="outline-earlier">Load earlier messages</button>
+      <div class="outline-links"></div>
+    </div>`;
+  nav.hidden = true;
+  chat.after(nav);
+  const rail = nav.querySelector('.outline-rail');
+  const menu = nav.querySelector('.outline-list');
+  const links = nav.querySelector('.outline-links');
+  const earlier = nav.querySelector('.outline-earlier');
+  const trigger = document.createElement('button');
+  trigger.type = 'button';
+  trigger.className = 'outline-trigger';
+  trigger.title = 'Conversation outline';
+  trigger.setAttribute('aria-label', trigger.title);
+  trigger.setAttribute('aria-controls', menu.id);
+  trigger.setAttribute('aria-expanded', 'false');
+  trigger.innerHTML = `<svg viewBox="0 0 18 18" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 4h2m2 0h10M2 9h2m2 0h10M2 14h2m2 0h10"/></svg><span></span>`;
+  document.getElementById('view-pill').before(trigger);
+  let prompts = [];
+  let current = -1;
+  let jumped;
+  let frame = 0;
+  const reveal = () => {
+    const button = links.children[current];
+    if (!menu.hidden && button) links.scrollTop = button.offsetTop - (links.clientHeight - button.offsetHeight) / 2;
+  };
+  function highlight() {
+    frame = 0;
+    if (chat.hidden || !prompts.length) return;
+    const top = chat.getBoundingClientRect().top + Math.min(90, chat.clientHeight / 4);
+    let lo = 0, hi = prompts.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (prompts[mid].getBoundingClientRect().top <= top) lo = mid + 1;
+      else hi = mid;
+    }
+    // Several prompts can fit in the last screen. Keep the selected one
+    // active until the reader scrolls, even if its top cannot align.
+    if (jumped && jumped.top !== chat.scrollTop) jumped = null;
+    const atEnd = chat.scrollHeight - chat.clientHeight - chat.scrollTop < 8;
+    const index = jumped?.index ?? (atEnd ? prompts.length - 1 : Math.max(0, lo - 1));
+    if (current === index) return;
+    links.children[current]?.removeAttribute('aria-current');
+    current = index;
+    links.children[current].setAttribute('aria-current', 'location');
+    rail.querySelector('.active')?.classList.remove('active');
+    const mark = Math.round(current * (rail.childElementCount - 1) / Math.max(1, prompts.length - 1));
+    rail.children[mark]?.classList.add('active');
+    reveal();
+  }
+  function schedule() {
+    if (!frame) frame = requestAnimationFrame(highlight);
+  }
+  function show(open, focus = false) {
+    if (open && (nav.hidden || chat.hidden)) return;
+    menu.hidden = !open;
+    trigger.setAttribute('aria-expanded', String(open));
+    if (open) {
+      reveal();
+      if (focus) (links.children[current] || earlier).focus({ preventScroll: true });
+    }
+  }
+  function jump(index) {
+    const target = prompts[index];
+    if (!target) return;
+    show(false);
+    chat.scrollTop += target.getBoundingClientRect().top - chat.getBoundingClientRect().top - 12;
+    jumped = {index, top: chat.scrollTop};
+    if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      target.querySelector('.content')?.animate([
+        {boxShadow: '0 0 0 2px var(--accent-border)'}, {boxShadow: '0 0 0 2px transparent'},
+      ], {duration: 1300, easing: 'ease-in'});
+    }
+    chat.focus({preventScroll: true});
+    schedule();
+  }
+  trigger.onclick = () => show(menu.hidden, true);
+  rail.addEventListener('pointerenter', () => show(true));
+  nav.addEventListener('pointerleave', () => {
+    if (!nav.contains(document.activeElement)) show(false);
+  });
+  rail.addEventListener('click', e => {
+    const mark = e.target.closest('[data-index]');
+    if (mark) jump(Number(mark.dataset.index));
+  });
+  links.addEventListener('click', e => {
+    const link = e.target.closest('button');
+    if (link) jump(Number(link.dataset.index));
+  });
+  earlier.onclick = () => chat.querySelector('.load-earlier')?.click();
+  menu.addEventListener('keydown', e => {
+    if (e.key === 'Escape') {
+      show(false);
+      trigger.focus();
+    }
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+    e.preventDefault();
+    const index = Number(e.target.dataset.index ?? -1) + (e.key === 'ArrowDown' ? 1 : -1);
+    if (index < 0 && !earlier.hidden) earlier.focus();
+    else links.children[index]?.focus();
+  });
+  const outside = e => {
+    if (!menu.hidden && !nav.contains(e.target) && !trigger.contains(e.target)) show(false);
+  };
+  document.addEventListener('pointerdown', outside);
+  document.addEventListener('focusin', outside);
+  chat.addEventListener('scroll', schedule, {passive: true});
+  const resize = new ResizeObserver(schedule);
+  resize.observe(chat);
+  window.addEventListener('hashchange', () => {
+    resize.disconnect();
+    trigger.remove();
+    document.removeEventListener('pointerdown', outside);
+    document.removeEventListener('focusin', outside);
+    cancelAnimationFrame(frame);
+  }, {once: true});
+
+  return () => {
+    const previous = chat.querySelector('.load-earlier');
+    earlier.hidden = !previous;
+    earlier.disabled = !!previous?.disabled;
+    const next = [...chat.querySelectorAll(':scope > .chat-message.user')];
+    nav.hidden = next.length < 2 && !previous;
+    if (prompts.length === next.length && prompts.every((p, i) => p === next[i])) {
+      schedule();
+      return;
+    }
+    current = -1;
+    jumped = null;
+    prompts = next;
+    trigger.lastChild.textContent = prompts.length;
+    nav.querySelector('header span').textContent = `${prompts.length} ${previous ? 'loaded' : 'prompts'}`;
+    links.replaceChildren(...prompts.map((prompt, i) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.dataset.index = i;
+      const title = prompt.querySelector('.content')?.dataset.raw?.trim().replace(/\s+/g, ' ') || 'Message';
+      button.title = title.slice(0, 400);
+      const number = document.createElement('span');
+      number.textContent = String(i + 1).padStart(2, '0');
+      button.append(number, document.createTextNode(title.length > 95 ? title.slice(0, 94) + '…' : title));
+      return button;
+    }));
+    const n = Math.min(16, prompts.length);
+    rail.replaceChildren(...Array.from({length: n}, (_, i) => {
+      const mark = document.createElement('span');
+      mark.dataset.index = Math.round(i * (prompts.length - 1) / Math.max(1, n - 1));
+      return mark;
+    }));
+    schedule();
+  };
+}

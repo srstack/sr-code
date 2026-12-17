@@ -7,3 +7,5 @@
 /usher-lark
 /plugins/lark/lark
 /.playwright-cli/
+/frontend/node_modules/
+/internal/web/static/components/

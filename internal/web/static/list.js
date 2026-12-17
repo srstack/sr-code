@@ -3,74 +3,161 @@
 import {
   esc, fmt, root, subtitle, closeES,
   setCurrentDetailId, setCurrentDraftKey,
-  fetchSessions,
+  fetchSessions, pendingPermissionCount,
 } from './state.js';
-import { statusDot, backendMark } from './render.js';
-import { appModal } from './sidebar.js';
-import { loadSidebar } from './sidebar.js';
+import { statusDot, backendMark, backendName } from './render.js';
+import { appModal, loadSidebar } from './sidebar.js';
+import { loadComponentUI } from './component-ui.js';
 
 // --- list-private state ---
 let lastListRowsHtml = '';
-let lastCwdSig = ''; // distinct-cwd set the list's cwd <select> was built from
+let lastCwdSig = ''; // distinct-cwd set the folder filter was built from
+let filter = 'recent';
+let listEpoch = 0;
+let componentList;
+let showedComponentSessions = false;
+const needsReview = s => s.status === 'awaiting_permission' || pendingPermissionCount(s.id) > 0;
 const selected = new Set(); // ids checked for batch actions; survives polls
 
 // ---------- List view ----------
 
-export async function showList() {
+export function leaveList() {
+  listEpoch++;
+  componentList?.dispose();
+  componentList = null;
+}
+
+function sessionLabels(s) {
+  const title = s.title || 'Untitled session';
+  const backend = backendName(s.backend);
+  return { title, backend, search: [title, s.cwd, backend, s.backend].filter(Boolean).join(' ').toLocaleLowerCase() };
+}
+
+export async function showList(mountComposer) {
   closeES();
   setCurrentDetailId(null);
   setCurrentDraftKey(null);
   selected.clear();
-  subtitle.textContent = 'discovered sessions';
-  // Stable shell: pinned controls + a .list-scroll wrapper (the scroll
-  // container — <main> is overflow:hidden). loadList only swaps the rows, so
-  // the 5s poll doesn't disturb the controls.
+  filter = 'recent';
+  subtitle.textContent = '';
+  leaveList();
+  const epoch = listEpoch;
+  const ui = await loadComponentUI();
+  if (epoch !== listEpoch) return;
+  if (ui) {
+    root.replaceChildren();
+    showedComponentSessions = false;
+    if (mountComposer) {
+      componentList = ui.mountStart(root, { mountComposer });
+      return;
+    }
+    componentList = ui.mountSessions(root, {
+      loading: true,
+      deleteSessions,
+      backendIcon: backendMark,
+      timeLabel: fmt,
+    });
+    await loadList();
+    return;
+  }
   root.innerHTML = `
-    <div class="list-controls">
-      <select id="list-cwd"><option value="">all folders</option></select>
-      <label class="archived-toggle"><input type="checkbox" id="list-archived"> show archived</label>
-      <span id="list-selection" class="list-selection" hidden>
+    <div class="session-index">
+      <div class="session-page-heading">
+        <h1>Sessions</h1>
+        <a class="new-session-link" href="#/new"><span aria-hidden="true">+</span> New session</a>
+      </div>
+      <div class="session-find">
+        <label class="session-search">
+          <input id="list-search" type="search" aria-label="Search sessions" placeholder="Search sessions…" autocomplete="off">
+        </label>
+        <select id="list-cwd" aria-label="Filter by folder"><option value="">All folders</option></select>
+      </div>
+      <div class="session-index-toolbar">
+        <div class="session-filters" role="group" aria-label="Session filter">
+          <button type="button" data-filter="recent" aria-pressed="true">Recent</button>
+          <button type="button" data-filter="active" aria-pressed="false">Active <span id="list-active-count" hidden></span></button>
+          <button type="button" data-filter="review" aria-pressed="false">Review <span id="list-review-count" hidden></span></button>
+          <button type="button" data-filter="archived" aria-pressed="false">Archived</button>
+        </div>
+        <button type="button" id="list-select" class="list-select" aria-pressed="false">Select</button>
+      </div>
+      <div class="session-selection" id="list-selection" hidden>
+        <label><input type="checkbox" id="list-check-all" aria-label="Select all shown sessions"> Select all</label>
         <span id="list-sel-count"></span>
-        <button id="list-sel-delete" class="list-sel-delete" type="button">Delete</button>
+        <button id="list-sel-delete" class="list-sel-delete" type="button" disabled>Delete</button>
         <button id="list-sel-clear" class="list-sel-clear" type="button">Clear</button>
-      </span>
-    </div>
-    <div class="list-scroll">
-      <table>
-        <colgroup><col class="col-sel"><col><col class="col-cwd"><col class="col-when"><col class="col-act"></colgroup>
-        <thead><tr><th class="sel"><input type="checkbox" id="list-check-all" title="select all shown"></th><th>title</th><th>cwd</th><th>last activity</th><th aria-label="actions"></th></tr></thead>
-        <tbody id="list-rows"></tbody>
-      </table>
+      </div>
+      <ul class="session-results" id="list-rows" aria-label="Sessions"></ul>
+      <p class="list-empty" id="list-empty" role="status">Loading sessions…</p>
     </div>`;
   lastListRowsHtml = '';
   lastCwdSig = '';
-  const cEl = document.getElementById('list-cwd');
-  if (cEl) cEl.addEventListener('change', applyListFilter);
-  const aEl = document.getElementById('list-archived');
-  if (aEl) aEl.addEventListener('change', applyListFilter);
-  const allEl = document.getElementById('list-check-all');
-  if (allEl) allEl.addEventListener('change', toggleSelectAll);
-  const delEl = document.getElementById('list-sel-delete');
-  if (delEl) delEl.addEventListener('click', deleteSelected);
-  const clrEl = document.getElementById('list-sel-clear');
-  if (clrEl) clrEl.addEventListener('click', () => { selected.clear(); syncCheckboxes(); });
+
+  document.getElementById('list-cwd').addEventListener('change', applyListFilter);
+  document.getElementById('list-search').addEventListener('input', applyListFilter);
+  document.querySelector('.session-filters').addEventListener('click', e => {
+    const button = e.target.closest('[data-filter]');
+    if (!button) return;
+    filter = button.dataset.filter;
+    document.querySelectorAll('.session-filters button').forEach(b =>
+      b.setAttribute('aria-pressed', String(b === button)));
+    applyListFilter();
+  });
+  const selectBtn = document.getElementById('list-select');
+  const selectionBar = document.getElementById('list-selection');
+  selectBtn.addEventListener('click', () => {
+    const selecting = selectionBar.hidden;
+    selectionBar.hidden = !selecting;
+    selectBtn.setAttribute('aria-pressed', String(selecting));
+    selectBtn.textContent = selecting ? 'Done' : 'Select';
+    document.querySelector('.session-index').classList.toggle('selecting', selecting);
+    if (!selecting) selected.clear();
+    syncCheckboxes();
+  });
+  document.getElementById('list-check-all').addEventListener('change', toggleSelectAll);
+  document.getElementById('list-sel-delete').addEventListener('click', deleteSelected);
+  document.getElementById('list-sel-clear').addEventListener('click', () => {
+    selected.clear();
+    syncCheckboxes();
+  });
   await loadList();
 }
 
-// applyListFilter hides rows that don't match the cwd dropdown and the
-// archived toggle. All client-side — the rows always include archived sessions.
 function applyListFilter() {
-  const rowsEl = document.getElementById('list-rows');
-  if (!rowsEl) return;
-  const cEl = document.getElementById('list-cwd');
-  const aEl = document.getElementById('list-archived');
-  const cwd = cEl ? cEl.value : '';
-  const showArchived = aEl ? aEl.checked : false;
-  rowsEl.querySelectorAll('tr[data-id]').forEach(tr => {
-    const okCwd = !cwd || tr.dataset.cwd === cwd;
-    const okArchived = showArchived || tr.dataset.archived !== '1';
-    tr.style.display = (okCwd && okArchived) ? '' : 'none';
-  });
+  const rows = document.getElementById('list-rows');
+  if (!rows) return;
+  const cwd = document.getElementById('list-cwd').value;
+  const query = document.getElementById('list-search').value.trim().toLocaleLowerCase();
+  const terms = query ? query.split(/\s+/) : [];
+  let visible = 0;
+  let active = 0;
+  let review = 0;
+  for (const row of rows.children) {
+    const archived = row.dataset.archived === '1';
+    const awaiting = !archived && needsReview(row.dataset);
+    const running = !archived && (row.dataset.status === 'running' || awaiting);
+    if (running) active++;
+    if (awaiting) review++;
+    const inFilter = filter === 'archived' ? archived :
+      !archived && (filter !== 'active' || running) && (filter !== 'review' || awaiting);
+    row.hidden = !(inFilter && (!cwd || row.dataset.cwd === cwd) &&
+      terms.every(term => row.dataset.search.includes(term)));
+    if (!row.hidden) visible++;
+  }
+  const empty = document.getElementById('list-empty');
+  for (const [id, value] of [['list-active-count', active], ['list-review-count', review]]) {
+    const count = document.getElementById(id);
+    count.hidden = value === 0;
+    if (count.textContent !== String(value)) count.textContent = value;
+  }
+  empty.hidden = visible > 0;
+  if (!empty.hidden) {
+    const message = query || cwd ? 'No sessions match these filters.' :
+      filter === 'active' ? 'No sessions are active.' :
+      filter === 'review' ? 'No sessions need approval.' :
+      filter === 'archived' ? 'No archived sessions.' : 'No sessions yet.';
+    if (empty.textContent !== message) empty.textContent = message;
+  }
   syncSelectAllState();
 }
 
@@ -79,9 +166,8 @@ function applyListFilter() {
 function visibleIds() {
   const rowsEl = document.getElementById('list-rows');
   if (!rowsEl) return [];
-  return [...rowsEl.querySelectorAll('tr[data-id]')]
-    .filter(tr => tr.style.display !== 'none')
-    .map(tr => tr.dataset.id);
+  return [...rowsEl.querySelectorAll('.session-result:not([hidden]) .row-check:not(:disabled)')]
+    .map(cb => cb.dataset.id);
 }
 
 function toggleSelectAll() {
@@ -101,12 +187,10 @@ function syncCheckboxes() {
     });
   }
   syncSelectAllState();
-  const bar = document.getElementById('list-selection');
   const count = document.getElementById('list-sel-count');
-  if (bar && count) {
-    bar.hidden = selected.size === 0;
-    count.textContent = selected.size + ' selected';
-  }
+  const deleteBtn = document.getElementById('list-sel-delete');
+  if (count) count.textContent = selected.size + ' selected';
+  if (deleteBtn) deleteBtn.disabled = selected.size === 0;
 }
 
 function syncSelectAllState() {
@@ -114,13 +198,21 @@ function syncSelectAllState() {
   if (!allEl) return;
   const ids = visibleIds();
   const n = ids.filter(id => selected.has(id)).length;
+  allEl.disabled = ids.length === 0;
   allEl.checked = ids.length > 0 && n === ids.length;
   allEl.indeterminate = n > 0 && n < ids.length;
 }
 
 async function deleteSelected() {
-  if (!selected.size) return;
-  const n = selected.size;
+  if (await deleteSessions([...selected])) {
+    selected.clear();
+    syncCheckboxes();
+  }
+}
+
+async function deleteSessions(ids) {
+  const n = ids.length;
+  if (!n) return false;
   const res = await appModal({
     title: `Delete ${n} session${n === 1 ? '' : 's'}?`,
     body: 'The conversation transcripts will be removed permanently and cannot be recovered.',
@@ -129,10 +221,7 @@ async function deleteSelected() {
       { name: 'cancel', label: 'Cancel', kind: 'plain' },
     ],
   });
-  if (!res || res.action !== 'delete') return;
-  const ids = [...selected];
-  selected.clear();
-  syncCheckboxes();
+  if (!res || res.action !== 'delete') return false;
   let failed = 0;
   for (const id of ids) {
     try {
@@ -149,6 +238,7 @@ async function deleteSelected() {
       actions: [{ name: 'ok', label: 'OK', kind: 'primary' }],
     });
   }
+  return true;
 }
 
 // updateCwdOptions rebuilds the cwd <select> from the distinct cwds, but only
@@ -160,49 +250,71 @@ function updateCwdOptions(cwds) {
   if (sig === lastCwdSig) return;
   lastCwdSig = sig;
   const cur = sel.value;
-  sel.innerHTML = '<option value="">all folders</option>' +
+  sel.innerHTML = '<option value="">All folders</option>' +
     cwds.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('');
   if (cwds.includes(cur)) sel.value = cur;
 }
 
 export async function loadList() {
-  if (location.hash && location.hash !== '#/' && location.hash !== '') return;
+  if (location.hash && location.hash !== '#/' && location.hash !== '#/sessions') return;
+  if (root.querySelector('.agent-home')) return;
+  const view = componentList;
   const rowsEl = document.getElementById('list-rows');
-  if (!rowsEl) return; // shell not built (not on the list view)
+  if (!rowsEl && !view) return;
   try {
     const data = ((await fetchSessions()) || []).filter(s => !s.is_subagent);
-    if (rowsEl !== document.getElementById('list-rows')) return;
+    if (view !== componentList || rowsEl !== document.getElementById('list-rows')) return;
     const sorted = data.slice().sort((a, b) =>
       (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0));
-    const html = sorted.length ? sorted.map(s => {
-      const title = s.title || '(untitled)';
-      const dot = statusDot(s.status);
-      const checked = selected.has(s.id) ? ' checked' : '';
+    if (view) {
+      const sessions = sorted.map(s => {
+        const { title, backend, search } = sessionLabels(s);
+        return { ...s, title, backendLabel: backend, search, review: needsReview(s) };
+      });
+      showedComponentSessions = true;
+      view.update({ sessions, loading: false, error: '' });
+      return;
+    }
+    const html = sorted.map(s => {
+      const { title, backend, search } = sessionLabels(s);
+      const status = needsReview(s) ? 'awaiting_permission' : s.status;
+      const dot = statusDot(status);
+      const state = status === 'awaiting_permission' ? 'Needs approval' :
+        status === 'running' ? 'Running' : status === 'live' ? 'Ready' : '';
+      const href = '#/s/' + encodeURIComponent(s.id);
       return `
-      <tr data-id="${esc(s.id)}" data-cwd="${esc(s.cwd || '')}" data-backend="${esc(s.backend || '')}" data-archived="${s.archived ? '1' : ''}" class="${s.archived ? 'archived' : ''}">
-        <td class="sel"><input type="checkbox" class="row-check" data-id="${esc(s.id)}"${checked}></td>
-        <td class="title" title="${esc(title)}">${backendMark(s.backend)}${dot ? dot + ' ' : ''}${esc(title)}</td>
-        <td class="cwd" title="${esc(s.cwd || '')}">${esc(s.cwd || '')}</td>
-        <td>${esc(fmt(s.last_event_at))}</td>
-        <td class="act"><button class="kebab-btn" type="button" data-id="${esc(s.id)}" data-archived="${s.archived ? '1' : '0'}" data-pinned="${s.pinned ? '1' : '0'}" data-status="${esc(s.status || '')}" data-readonly="${s.read_only ? '1' : '0'}" aria-label="session actions" title="more">⋮</button></td>
-      </tr>`;
-    }).join('') : '<tr><td colspan="5" class="muted" style="padding:0.75rem">no sessions found</td></tr>';
-    // Skip the rebuild when unchanged so status-dot animations don't restart
-    // and the current filter view is left untouched.
+        <li class="session-result" data-id="${esc(s.id)}" data-cwd="${esc(s.cwd || '')}"
+            data-search="${esc(search)}" data-status="${esc(s.status || '')}" data-archived="${s.archived ? '1' : '0'}">
+          <label class="session-check"><input type="checkbox" class="row-check" data-id="${esc(s.id)}"
+            aria-label="Select ${esc(title)}"${s.read_only ? ' disabled' : ''}></label>
+          <a class="session-entry" href="${esc(href)}">
+            <span class="session-agent-icon" title="${esc(backend)}">${backendMark(s.backend)}</span>
+            <span class="session-entry-main">
+              <strong class="session-entry-title">${esc(title)}</strong>
+              <span class="session-entry-meta">
+                <span>${esc(backend)}</span>${s.cwd ? `<span class="session-entry-path" title="${esc(s.cwd)}">${esc(s.cwd)}</span>` : ''}
+              </span>
+            </span>
+            <span class="session-entry-tail">
+              ${state ? `<span class="session-entry-state">${dot}${esc(state)}</span>` : ''}
+              ${s.last_event_at ? `<time datetime="${esc(s.last_event_at)}">${esc(fmt(s.last_event_at))}</time>` : ''}
+            </span>
+          </a>
+          <button class="kebab-btn" type="button" data-id="${esc(s.id)}" data-archived="${s.archived ? '1' : '0'}"
+            data-pinned="${s.pinned ? '1' : '0'}" data-status="${esc(s.status || '')}" data-readonly="${s.read_only ? '1' : '0'}"
+            aria-label="Actions for ${esc(title)}" title="Session actions">⋮</button>
+        </li>`;
+    }).join('');
+    // Keep steady rows mounted across polls so focus and status animations survive.
     if (html !== lastListRowsHtml) {
       lastListRowsHtml = html;
       rowsEl.innerHTML = html;
-      rowsEl.querySelectorAll('tr[data-id]').forEach(tr => {
-        tr.addEventListener('click', (e) => {
-          // Kebab clicks are taken by its own (document-level) popover handler;
-          // the row listener runs first while bubbling, so skip them here.
-          if (e.target.closest('.kebab-btn')) return;
-          location.hash = '#/s/' + encodeURIComponent(tr.dataset.id);
-        });
-      });
+      const selectable = new Set(sorted.filter(s => !s.read_only).map(s => s.id));
+      for (const id of selected) {
+        if (!selectable.has(id)) selected.delete(id);
+      }
       rowsEl.querySelectorAll('.row-check').forEach(cb => {
-        cb.addEventListener('click', (e) => {
-          e.stopPropagation();
+        cb.addEventListener('change', () => {
           if (cb.checked) selected.add(cb.dataset.id);
           else selected.delete(cb.dataset.id);
           syncCheckboxes();
@@ -213,8 +325,15 @@ export async function loadList() {
     applyListFilter(); // keep the active filters applied across polls
     syncCheckboxes();
   } catch (e) {
-    if (lastListRowsHtml) return;
-    rowsEl.innerHTML = '<tr><td colspan="5" class="err" style="padding:0.75rem">failed to load: ' + esc(String(e)) + '</td></tr>';
-    lastListRowsHtml = '';
+    if (view) {
+      if (view === componentList && !showedComponentSessions) {
+        view.update({ loading: false, error: 'Could not load sessions.' });
+      }
+      return;
+    }
+    if (rowsEl !== document.getElementById('list-rows') || lastListRowsHtml) return;
+    const empty = document.getElementById('list-empty');
+    empty.textContent = 'Could not load sessions: ' + String(e);
+    empty.hidden = false;
   }
 }

@@ -19,14 +19,15 @@ Do not introduce:
 - Config libs (viper) — use `encoding/json`
 - SDKs for LLM/IM/etc. APIs — write a small HTTP client instead
 - Utility libs (lo, samber/*) — write what you need
-- Frontend frameworks or build tooling (React/Vue, npm, bundlers, Tailwind)
 
 ## Frontend
 
-Priority order: maintainability > few dependencies > performance > visual
-polish. The UI is a plain-JS, client-rendered, hash-routed SPA under
-`internal/web/static/` — no build step, no npm. When a library is genuinely
-needed, vendor a popular, self-contained, minimal one.
+The frontend uses Vue 3, TDesign Vue Next, and Vite for component views
+under frontend/. Keep existing hash routes and API contracts. The Go
+server embeds the built assets, so Node.js is only needed at build time.
+During migration the plain JS views under internal/web/static/ remain
+available in Go-only builds. Keep dependencies locked and ask before
+adding a frontend library beyond the approved stack.
 
 - Polled `innerHTML` rebuilds restart CSS animations. Cache the last rendered
   HTML and skip the write when unchanged.
@@ -50,8 +51,9 @@ needed, vendor a popular, self-contained, minimal one.
   read-only file preview are fenced to the session's cwd (entry/size-capped,
   no editing, no navigation beyond the fence) — they exist to
   render references in the transcript's own workspace, not to browse the
-  machine. Still decided and out of scope: diff views, syntax
-  highlighting, path linkification in prose, a native VSCode extension.
+  machine. The preview can highlight supported file types or compare the
+  selected file with its Git HEAD version. Repository-wide diff views, path
+  linkification in prose, and native VSCode extensions remain out of scope.
 - **The main-chat agent never answers substantive questions itself.** Its only
   local job is session management (list, route, focus, permission handling,
   create). Anything else — however trivial-looking — is forwarded to a

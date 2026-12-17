@@ -8,8 +8,13 @@ import {
   esc, root, subtitle, closeES,
   setCurrentDetailId, setCurrentDraftKey,
 } from './state.js';
+import { backendMark } from './render.js';
+import { updateSidebarActive } from './sidebar.js';
 
 // --- embedview-private state ---
+const openLink = document.getElementById('embed-open');
+let loaded = false;
+let loading = false;
 let embeds = [];           // latest /api/embeds payload
 let lastSidebarHtml = '';  // innerHTML cache: skip rewrites when nothing changed
 let lastViewHtml = '';     // same for the active #/ui/ view (an iframe rewrite
@@ -23,10 +28,16 @@ let startRetry = null;     // 5s refetch timer while the viewed embed is !ready
 // #/ui/ view, so a poll that flips ready swaps the "Starting…" note for the
 // iframe without a route change.
 export async function loadEmbeds() {
+  if (loading) return;
+  loading = true;
   try {
     const res = await fetch('/api/embeds');
-    embeds = res.ok ? (await res.json() || []) : [];
+    if (res.ok) {
+      embeds = (await res.json()) || [];
+      loaded = true;
+    }
   } catch {/* server may be down briefly — keep the last list */}
+  finally { loading = false; }
   renderSidebarEmbeds();
   if (activeEmbed) renderEmbedView(activeEmbed);
 }
@@ -43,29 +54,27 @@ function renderSidebarEmbeds() {
   wrap.hidden = embeds.length === 0;
   const html = embeds.map(e => {
     const href = '#/ui/' + encodeURIComponent(e.name);
-    const dot = e.ready
-      ? '<span class="running-dot" title="running">●</span>'
-      : '<span class="running-dot starting" title="starting">●</span>';
+    const status = e.ready ? 'Ready' : 'Starting';
     return `<li class="sidebar-item embed-row">
-      <a href="${esc(href)}" data-route="ui:${esc(e.name)}" title="${esc(e.title)}">${dot}${esc(e.title)}</a>
+      <a href="${esc(href)}" data-route="ui:${esc(e.name)}" title="${esc(e.title)}">
+        ${backendMark(e.name)}
+        <span class="embed-row-title">${esc(e.title)}</span>
+        <span class="embed-row-status${e.ready ? ' ready' : ''}">${status}</span>
+      </a>
     </li>`;
   }).join('');
   if (html === lastSidebarHtml) return;
   lastSidebarHtml = html;
   list.innerHTML = html;
+  updateSidebarActive();
 }
 
 // ---------- #/ui/{name} view ----------
 
-// Full-view iframe with no usher header chrome (app.js tags the route on
-// <body>; style.css hides the header). While the child is still starting, a
-// centered note stands in and the next poll (or a 5s retry) swaps it out.
 export function showEmbed(name) {
   closeES();
   setCurrentDetailId(null);
   setCurrentDraftKey(null);
-  const e = embeds.find(x => x.name === name);
-  subtitle.textContent = e ? e.title : name;
   activeEmbed = name;
   lastViewHtml = ''; // force a fresh mount even if the markup matches a prior view
   renderEmbedView(name);
@@ -75,6 +84,8 @@ export function showEmbed(name) {
 // timer doesn't keep polling after the user navigates away.
 export function leaveEmbed() {
   activeEmbed = null;
+  openLink.hidden = true;
+  openLink.removeAttribute('href');
   if (startRetry) { clearTimeout(startRetry); startRetry = null; }
 }
 
@@ -88,6 +99,8 @@ function isDirectHost(hostname) {
 
 function renderEmbedView(name) {
   const e = embeds.find(x => x.name === name);
+  subtitle.textContent = e?.title || 'Interface';
+  openLink.hidden = !e?.ready;
   let html;
   if (e && e.ready) {
     // A dedicated origin per embed is the robust design: the child's workers
@@ -99,11 +112,22 @@ function renderEmbedView(name) {
     const src = direct
       ? location.protocol + '//' + location.hostname + ':' + e.port + '/' + (e.query || '')
       : '/embed/' + encodeURIComponent(e.name) + '/' + (e.query || '');
+    openLink.href = src;
     html = `<div class="embed-view"><iframe src="${esc(src)}" title="${esc(e.title)}"></iframe></div>`;
-  } else if (e) {
-    html = `<div class="embed-view"><div class="embed-note">Starting ${esc(e.title)}…</div></div>`;
+  } else if (!loaded || e) {
+    openLink.removeAttribute('href');
+    const title = e ? `Starting ${esc(e.title)}…` : 'Loading interface…';
+    html = `<div class="embed-view"><section class="embed-note" role="status">
+      <span class="embed-spinner" aria-hidden="true"></span>
+      <h1>${title}</h1>
+    </section></div>`;
   } else {
-    html = `<div class="embed-view"><div class="embed-note">Unknown interface "${esc(name)}"</div></div>`;
+    openLink.removeAttribute('href');
+    html = `<div class="embed-view"><section class="embed-note">
+      <h1>Interface unavailable</h1>
+      <p>No interface named “${esc(name)}” is configured.</p>
+      <a href="#/">Back to sessions</a>
+    </section></div>`;
   }
   if (html !== lastViewHtml) {
     lastViewHtml = html;
@@ -112,7 +136,7 @@ function renderEmbedView(name) {
   // While the viewed embed is up but not ready, poll faster than the 30s
   // baseline so the note swaps to the iframe soon after the child binds.
   if (startRetry) { clearTimeout(startRetry); startRetry = null; }
-  if (e && !e.ready && activeEmbed === name) {
+  if ((!loaded || (e && !e.ready)) && activeEmbed === name) {
     startRetry = setTimeout(() => {
       startRetry = null;
       if (activeEmbed === name) loadEmbeds();

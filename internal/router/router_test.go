@@ -220,6 +220,54 @@ func TestValidateModelFailsClosed(t *testing.T) {
 	}
 }
 
+func TestNewCodexSessionThinkingLevel(t *testing.T) {
+	dir := t.TempDir()
+	cmd := filepath.Join(dir, "fake-codex")
+	// Capture the initial thread and turn requests without running a model.
+	const script = `#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) echo '{"id":1,"result":{"userAgent":"test"}}' ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' "$line" >> "$0.log"
+      echo '{"id":2,"result":{"thread":{"id":"new-thread"}}}' ;;
+    *'"method":"turn/start"'*)
+      printf '%s\n' "$line" >> "$0.log"
+      echo '{"id":3,"result":{}}' ;;
+  esac
+done
+`
+	if err := os.WriteFile(cmd, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runtime := sender.NewCodex(cmd, dir, "", "", nil, 1, false, nil, nil)
+	defer runtime.Shutdown()
+	r := New(nil, map[string]backend.Backend{
+		"codex": {Runtime: runtime, Transcript: transcript.Codex{}},
+	}, "codex", nil, nil, nil, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	id, events, _, err := r.beginNewSession(ctx, cancel, dir, "hello", "model-a#high", "codex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	for range events {
+	}
+	if got := r.creating[id].Runtime; got.Model != "model-a" || got.Effort != "high" {
+		t.Fatalf("initial runtime = %+v", got)
+	}
+	raw, err := os.ReadFile(cmd + ".log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	thread, turn, _ := strings.Cut(string(raw), "\n")
+	if !strings.Contains(thread, `"model_reasoning_effort":"high"`) ||
+		!strings.Contains(turn, `"model":"model-a"`) || !strings.Contains(turn, `"effort":"high"`) {
+		t.Fatalf("missing initial thinking level in requests: %s", raw)
+	}
+}
+
 func TestResolveCreateBackend(t *testing.T) {
 	r := &Router{
 		defaultBackend: "claude",

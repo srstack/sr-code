@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -46,8 +47,11 @@ func startClient(bin, cwd, sessionPath, sessionsDir, model string, extra []strin
 	if sessionPath != "" {
 		args = append(args, "--session", sessionPath)
 	}
-	if model != "" {
-		args = append(args, "--model", model)
+	if base, effort, _ := strings.Cut(model, "#"); base != "" {
+		args = append(args, "--model", base)
+		if effort != "" {
+			args = append(args, "--thinking", effort)
+		}
 	}
 	args = append(args, extra...)
 	cmd := exec.Command(bin, args...)
@@ -292,8 +296,12 @@ func (m Models) ValidateModel(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
+	base, effort, specified := strings.Cut(id, "#")
 	for _, candidate := range models {
-		if candidate.ID == id {
+		if candidate.ID == base {
+			if specified && !slices.Contains(candidate.ThinkingLevels, effort) {
+				return fmt.Errorf("unsupported thinking level %q for pi model %q", effort, base)
+			}
 			return nil
 		}
 	}

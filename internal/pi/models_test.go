@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/nexustar/usher/internal/backend"
@@ -45,6 +46,42 @@ func TestModelsPersistsCatalog(t *testing.T) {
 	}
 	if info.Mode().Perm() != 0o600 {
 		t.Fatalf("cache permissions = %o, want 600", info.Mode().Perm())
+	}
+}
+
+func TestThinkingLevelOnStart(t *testing.T) {
+	dir := t.TempDir()
+	m := Models{Path: filepath.Join(dir, "models.json")}
+	if err := m.write([]backend.Model{{ID: "provider/model", ThinkingLevels: []string{"off", "high"}}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"provider/model#low", "unknown#high", "provider/model#"} {
+		if m.ValidateModel(t.Context(), id) == nil {
+			t.Fatalf("accepted unsupported model or effort %q", id)
+		}
+	}
+	bin := filepath.Join(dir, "fake-pi")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, effort := range []string{"", "off", "high"} {
+		id := "provider/model"
+		want := []string{"--model", id}
+		if effort != "" {
+			id += "#" + effort
+			want = append(want, "--thinking", effort)
+		}
+		if err := m.ValidateModel(t.Context(), id); err != nil {
+			t.Fatal(err)
+		}
+		c, err := startClient(bin, dir, "", dir, id, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-c.done
+		if !slices.Equal(c.cmd.Args[5:], want) {
+			t.Fatalf("args for %s = %q, want model flags %q", id, c.cmd.Args, want)
+		}
 	}
 }
 

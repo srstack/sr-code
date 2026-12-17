@@ -1,19 +1,21 @@
 # usher — build helpers.
 #
-# Plain GNU make. No build tool dependencies beyond `go` itself; this matches
-# the project's "stdlib-first, minimal toolchain" philosophy.
-
-.PHONY: build test vet check install run clean dist icons lark test-lark help
+.PHONY: build frontend test vet check install run clean dist icons lark test-lark help
 
 OUTPUT  := usher
 VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 GO_ENV  := CGO_ENABLED=0
 GO_LD   := -ldflags="-s -w -X main.Version=$(VERSION)"
 GO_TAGS := -trimpath
+PNPM ?= pnpm
 
 # Default target: build a stripped, statically-linked binary in the repo root.
-build:
+build: frontend
 	$(GO_ENV) go build $(GO_TAGS) $(GO_LD) -o $(OUTPUT) ./cmd/usher
+
+frontend:
+	$(PNPM) --dir frontend install --frozen-lockfile
+	$(PNPM) --dir frontend build
 
 # Run the full test suite.
 test:
@@ -27,7 +29,7 @@ vet:
 check: vet test
 
 # Install into $GOBIN (typically ~/go/bin) so `usher` is on PATH everywhere.
-install:
+install: frontend
 	$(GO_ENV) go install $(GO_TAGS) $(GO_LD) ./cmd/usher
 
 # Build then start the server with safe defaults (loopback only).
@@ -48,11 +50,12 @@ icons:
 
 # Remove build artifacts.
 clean:
-	rm -rf $(OUTPUT) usher-lark dist
+	rm -rf $(OUTPUT) usher-lark dist internal/web/static/components
 
 # Cross-compile release binaries for common targets into dist/.
 # Each binary is statically linked (CGO off) and has debug info stripped.
 dist: clean
+	$(MAKE) frontend
 	mkdir -p dist
 	GOOS=linux  GOARCH=amd64 $(GO_ENV) go build $(GO_TAGS) $(GO_LD) -o dist/$(OUTPUT)-linux-amd64  ./cmd/usher
 	GOOS=linux  GOARCH=arm64 $(GO_ENV) go build $(GO_TAGS) $(GO_LD) -o dist/$(OUTPUT)-linux-arm64  ./cmd/usher
@@ -64,6 +67,7 @@ dist: clean
 help:
 	@echo "Common targets:"
 	@echo "  build    compile ./$(OUTPUT) (default)"
+	@echo "  frontend  build Vue and TDesign assets"
 	@echo "  test     go test ./..."
 	@echo "  vet      go vet ./..."
 	@echo "  check    vet + test"

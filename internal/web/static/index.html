@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>SR Code</title>
-<meta name="theme-color" content="#f5f5f7">
+<meta name="theme-color" content="#f8f9fc">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
@@ -18,21 +18,40 @@
 <body>
 <div id="sidebar-backdrop" aria-hidden="true"></div>
 <aside id="sidebar">
-  <h1 class="sidebar-brand"><a href="#/"><img src="/icons/icon.svg" alt="" class="brand-icon">SR Code</a> <button class="sidebar-toggle sidebar-collapse" id="sidebar-collapse" title="Close sidebar" type="button"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1" y="1" width="14" height="14" rx="2"/><line x1="5.2" y1="1" x2="5.2" y2="15"/></svg></button></h1>
-  <a href="#/new" class="sidebar-newsession"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M8 2v12M2 8h12"/></svg>New session</a>
-  <div class="sidebar-heading">
-    <span>sessions <span id="sidebar-session-count" class="muted"></span></span>
-  </div>
-  <div class="sidebar-section">
-    <div id="sidebar-pinned"></div>
-    <div id="sidebar-sessions"></div>
-  </div>
+  <div class="sidebar-brand"><a href="#/"><img src="/icons/icon.svg" alt="" class="brand-icon">SR Code</a> <button class="sidebar-toggle sidebar-collapse" id="sidebar-collapse" title="Close sidebar" type="button"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1" y="1" width="14" height="14" rx="2"/><line x1="5.2" y1="1" x2="5.2" y2="15"/></svg></button></div>
+  <nav class="sidebar-nav" aria-label="Workspace">
+    <a href="#/new" class="sidebar-newsession">
+      <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M8 2v12M2 8h12"/></svg>
+      New session
+    </a>
+    <a id="sidebar-home" href="#/sessions">
+      <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="2" y="2.5" width="12" height="3.5" rx="0.75"/><rect x="2" y="9.5" width="12" height="3.5" rx="0.75"/></svg>
+      Sessions
+    </a>
+    <button id="sidebar-search" type="button" aria-keyshortcuts="Control+K Meta+K" aria-haspopup="dialog" aria-controls="session-switcher">
+      <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="6.8" cy="6.8" r="4"/><path d="m10 10 3.4 3.4"/></svg>
+      Find a session
+    </button>
+  </nav>
   <div id="sidebar-interfaces" class="sidebar-interfaces" hidden>
     <div class="sidebar-heading">
-      <span>interfaces</span>
+      <span>Interfaces</span>
     </div>
     <ul class="sidebar-list" id="sidebar-embeds"></ul>
   </div>
+  <nav class="sidebar-section" aria-label="Session history">
+    <div id="sidebar-review"></div>
+    <div id="sidebar-running"></div>
+    <div id="sidebar-pinned"></div>
+    <section aria-labelledby="sidebar-workspaces-label">
+      <div class="sidebar-heading">
+        <span id="sidebar-workspaces-label">Workspaces</span>
+        <button id="sidebar-reorder" class="workspace-reorder" type="button"
+                aria-controls="sidebar-sessions" aria-pressed="false" disabled>Reorder</button>
+      </div>
+      <ul id="sidebar-sessions" class="sidebar-list"></ul>
+    </section>
+  </nav>
   <div class="sidebar-footer">
     <div id="settings-menu" class="settings-menu" hidden>
       <button id="notif-toggle" class="settings-item" type="button" hidden>Enable notifications</button>
@@ -45,18 +64,37 @@
 <div id="sidebar-resizer" aria-hidden="true"></div>
 <div class="main-wrap">
   <header>
-    <button id="mobile-toggle" class="sidebar-toggle mobile-toggle" aria-label="Open sidebar" type="button"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1" y="1" width="14" height="14" rx="2"/><line x1="5.2" y1="1" x2="5.2" y2="15"/></svg></button>
-    <span id="subtitle" class="muted">discovered sessions</span>
-    <div class="quota-wrap">
-      <button id="quota-btn" class="quota-btn" type="button" title="account quotas" aria-expanded="false" aria-controls="quota-pop" hidden>quota</button>
-      <div id="quota-pop" class="quota-pop" hidden></div>
-    </div>
-    <span class="render-pill" role="radiogroup" aria-label="render mode"><button id="render-pill-md" class="render-pill-opt" type="button" aria-pressed="true">md</button><button id="render-pill-raw" class="render-pill-opt" type="button" aria-pressed="false">raw</button></span>
-    <span class="render-pill" id="view-pill" role="radiogroup" aria-label="detail view" hidden><button id="view-pill-chat" class="render-pill-opt" type="button" aria-pressed="true">chat</button><button id="view-pill-traj" class="render-pill-opt" type="button" aria-pressed="false">trajectory</button></span>
+    <button id="mobile-toggle" class="sidebar-toggle mobile-toggle" aria-controls="sidebar" aria-label="Open sidebar" type="button"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1" y="1" width="14" height="14" rx="2"/><line x1="5.2" y1="1" x2="5.2" y2="15"/></svg></button>
+    <span id="subtitle" class="muted"></span>
+    <span class="render-pill" id="render-pill" role="group" aria-label="Render mode" hidden><button id="render-pill-md" class="render-pill-opt" type="button" aria-pressed="true" title="Render Markdown">MD</button><button id="render-pill-raw" class="render-pill-opt" type="button" aria-pressed="false" title="Show original transcript text">Raw</button></span>
+    <span class="render-pill" id="view-pill" role="group" aria-label="Session view" hidden><button id="view-pill-chat" class="render-pill-opt" type="button" aria-pressed="true">Chat</button><button id="view-pill-traj" class="render-pill-opt" type="button" aria-pressed="false">Timeline</button></span>
     <button id="files-toggle" class="files-toggle" type="button" hidden aria-pressed="false" title="show or hide this session’s file list" aria-label="toggle files panel"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1" y="1" width="14" height="14" rx="2"/><line x1="10.8" y1="1" x2="10.8" y2="15"/></svg></button>
+    <a id="embed-open" class="embed-open" target="_blank" rel="noopener" hidden>Open in new tab</a>
+    <div class="quota-wrap">
+      <button id="quota-btn" class="quota-btn" type="button" aria-expanded="false" aria-controls="quota-pop" hidden>Quota</button>
+      <section id="quota-pop" class="quota-pop" aria-labelledby="quota-heading" hidden>
+        <div class="quota-panel-head">
+          <h2 id="quota-heading">Account quotas</h2>
+          <button id="quota-close" class="quota-close" type="button" aria-label="Close account quotas">×</button>
+        </div>
+        <div id="quota-content" class="quota-content"></div>
+      </section>
+    </div>
   </header>
   <main id="root"></main>
 </div>
+<dialog class="session-switcher" id="session-switcher" aria-labelledby="switcher-title">
+  <div class="switcher-surface">
+    <div class="switcher-head">
+      <h2 id="switcher-title">Find a session</h2>
+      <button id="switcher-close" type="button" aria-label="Close session search">×</button>
+    </div>
+    <input id="switcher-query" type="search" aria-label="Search sessions by title, folder, or agent"
+      placeholder="Title, folder, or agent…" autocomplete="off" autofocus>
+    <ul id="switcher-results" aria-label="Matching sessions"></ul>
+    <p id="switcher-status" role="status" hidden></p>
+  </div>
+</dialog>
 <div id="kebab-popover" hidden role="menu"></div>
 <script src="/vendor/marked.umd.js"></script>
 <script type="module" src="/app.js"></script>

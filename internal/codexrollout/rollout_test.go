@@ -456,6 +456,24 @@ func TestAssemblerCurrentCodexToolEvents(t *testing.T) {
 	}
 }
 
+func TestTurnReviewPreservesStructuredEditsAndFailures(t *testing.T) {
+	a := NewAssembler()
+	_, p := a.Feed([]byte(`{"type":"event_msg","payload":{"type":"patch_apply_end","success":true,"changes":{"b.go":{},"a, one.go":{"unified_diff":"@@ -1 +1 @@\n-old\n+new"}}}}`))
+	if p == nil || p.Failed || len(p.ToolEdits) != 2 {
+		t.Fatalf("live patch = %+v", p)
+	}
+	if p.ToolEdits[0].Path != "a, one.go" || !strings.Contains(p.ToolEdits[0].Patch, "+new") ||
+		p.ToolEdits[1].Path != "b.go" || p.ToolEdits[1].Patch != "" {
+		t.Fatalf("patches assigned to wrong files: %+v", p.ToolEdits)
+	}
+	a.Feed([]byte(`{"type":"event_msg","payload":{"type":"exec_command_end","command":["test"],"exit_code":1}}`))
+	a.Feed([]byte(`{"type":"event_msg","payload":{"type":"patch_apply_end","success":false,"stderr":"not applied"}}`))
+	turn := a.Flush()
+	if turn == nil || len(turn.Parts) != 3 || len(turn.Parts[0].ToolEdits) != 2 || !turn.Parts[1].Failed || !turn.Parts[2].Failed {
+		t.Fatalf("persisted tool results = %+v", turn)
+	}
+}
+
 func TestAssemblerCustomWrapperDeduplicatesCanonicalPatch(t *testing.T) {
 	a := NewAssembler()
 	a.Feed([]byte(`{"type":"response_item","payload":{"type":"custom_tool_call","call_id":"outer","name":"exec","input":"text(await tools.apply_patch(\"*** Begin Patch\"))"}}`))

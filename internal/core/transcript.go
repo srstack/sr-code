@@ -21,12 +21,21 @@ type SessionMeta struct {
 	Runtime     SessionRuntime
 }
 
+// ToolEdit identifies a target reported by a tool. Patch is the recorded
+// excerpt when available, never a diff inferred from the live workspace.
+type ToolEdit struct {
+	Path  string `json:"path"`
+	Patch string `json:"patch,omitempty"`
+}
+
 // TurnPart is one segment within a grouped assistant turn.
 type TurnPart struct {
-	Type       string `json:"type"`
-	Content    string `json:"content"`
-	ToolName   string `json:"toolName,omitempty"`
-	ToolTarget string `json:"toolTarget,omitempty"`
+	Type       string     `json:"type"`
+	Content    string     `json:"content"`
+	ToolName   string     `json:"toolName,omitempty"`
+	ToolTarget string     `json:"toolTarget,omitempty"`
+	ToolEdits  []ToolEdit `json:"toolEdits,omitempty"`
+	Failed     bool       `json:"failed,omitempty"`
 
 	// Time is the transcript timestamp of the record that produced the part.
 	Time time.Time `json:"ts,omitempty"`

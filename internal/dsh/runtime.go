@@ -342,6 +342,7 @@ func (t *updateTranslator) translate(u acp.Update) []backend.Event {
 			}
 		}
 		part.Content = u.ToolOutputText()
+		part.Failed = u.Status == "failed"
 		if part.Content == "" {
 			if u.Status == "failed" {
 				part.Content = "failed"

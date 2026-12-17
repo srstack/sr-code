@@ -268,7 +268,7 @@ func (s *Sender) Start(ctx context.Context, req backend.StartRequest) (string, <
 		if err != nil {
 			return "", nil, err
 		}
-		ch, err := s.appTurn(ctx, id, req.Prompt, req.Cwd, true)
+		ch, err := s.appTurnModel(ctx, id, req.Prompt, req.Cwd, req.Model, true)
 		return id, ch, err
 	}
 	return "", nil, errors.New("sender has no headless backend")

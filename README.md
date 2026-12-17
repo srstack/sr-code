@@ -48,9 +48,15 @@ for managed Claude sessions are supplied inline. No `sudo` required.
 ### Build from source
 
 ```
-go install github.com/nexustar/usher/cmd/usher@latest
-usher serve         # http://127.0.0.1:7777
+git clone https://github.com/srstack/sr-code.git
+cd sr-code
+make build
+./usher serve       # http://127.0.0.1:7777
 ```
+
+Building the UI from source requires Node.js 24 or newer and the pnpm version
+in `frontend/package.json`. The Go binary embeds the built assets. A direct
+`go install` uses the plain JS views.
 
 To run as a service, see the example files in
 [`docs/`](docs/) ([macOS plist](docs/io.github.nexustar.usher.plist),

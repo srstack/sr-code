@@ -5,7 +5,7 @@
 // fixed-height rows: one per turn part (a tool call+result pair arrives as a
 // single part; thinking parts fold into their assistant record), rendered as
 // a windowed list when long. Per-turn collapsing groups everything under the
-// user-turn header rows; a collapsed turn shows one 20px summary row.
+// user-turn header rows; a collapsed turn shows one summary row.
 //
 // On top of the list sit a dsh-style minimap strip (three lanes: input =
 // user/system, model = assistant/compaction, tools = tool; one span per
@@ -16,10 +16,10 @@
 //   window.usherTrajectory = { project(turns) → records, render(container, turns, opts) }
 
 import { esc } from './state.js';
-import { formatDuration, formatTokens } from './render.js';
+import { formatDuration, formatTokens, renderRawSource, renderTranscriptBody, systemEventLabel } from './render.js';
 
-const ROW_H = 30;        // fixed row height (binding)
-const SUMMARY_H = 20;    // collapsed turn summary row height
+const ROW_H = 42;        // fixed row height (binding)
+const SUMMARY_H = 31;    // collapsed turn summary row height
 const WINDOW_MIN = 100;  // windowed rendering only beyond this many rows
 const OVERSCAN = 12;     // extra rows rendered above/below the viewport
 const TAIL_PX = 2;       // tail-follow threshold: only follow when at bottom
@@ -37,23 +37,27 @@ const SEARCH_DEBOUNCE_MS = 300;
 //     turnIndex }
 // turnIndex is the 1-based user-turn number the record belongs to (0 for
 // anything before the first user turn — such records aren't collapsible).
-export function project(turns) {
+export function project(turns, turnOffset = 0) {
   const records = [];
   let turnIndex = 0;
+  let position = turnOffset;
   let seq = 0;
-  const push = (rec) => { rec.id = 'r' + (seq++); records.push(rec); return rec; };
+  const push = (rec) => { rec.id = 'r' + position + '-' + (seq++); records.push(rec); return rec; };
   for (const t of turns || []) {
+    position++;
+    seq = 0;
     if (!t || typeof t !== 'object') continue;
     const role = t.role || '';
     if (role === 'user') {
-      turnIndex++;
-      push({ kind: 'user', text: oneLine(t.content), right: clock(t.ts), turnIndex });
+      turnIndex = position;
+      push({ kind: 'user', text: oneLine(t.content), content: t.content, right: clock(t.ts), turnIndex });
       continue;
     }
     if (role === 'summary' || (role === 'system' && typeof t.content === 'string' && t.content.startsWith('Context compacted'))) {
       push({
         kind: 'compaction',
         text: role === 'summary' ? 'earlier conversation compressed' : oneLine(t.content),
+        content: t.content,
         right: clock(t.ts),
         turnIndex,
       });
@@ -63,8 +67,10 @@ export function project(turns) {
       // system / error / unknown roles: a single muted row.
       push({
         kind: 'system',
-        text: oneLine(t.content),
+        text: role === 'system' ? systemEventLabel(t.content) : oneLine(t.content),
+        content: t.content,
         right: clock(t.ts),
+        isSystemEvent: role === 'system',
         isError: role === 'error' || undefined,
         turnIndex,
       });
@@ -73,7 +79,7 @@ export function project(turns) {
     const parts = Array.isArray(t.parts) ? t.parts : [];
     if (!parts.length) {
       if (t.content) {
-        push({ kind: 'assistant', text: oneLine(t.content), right: clock(t.ts), usage: t.usage || undefined, turnIndex });
+        push({ kind: 'assistant', text: oneLine(t.content), content: t.content, right: clock(t.ts), usage: t.usage || undefined, turnIndex });
       }
       continue;
     }
@@ -90,6 +96,7 @@ export function project(turns) {
     let pendingMs = 0;  // forward-folding thinking span
     let danglingMs = 0; // thinking span no text part follows
     let sawThinking = false;
+    const thinking = [];
     let lastAssistant = null;
     let usagePending = t.usage || null;
     const takeUsage = () => { const u = usagePending; usagePending = null; return u || undefined; };
@@ -97,6 +104,7 @@ export function project(turns) {
       const p = parts[i];
       if (p.type === 'thinking') {
         sawThinking = true;
+        if (p.content) thinking.push(p.content);
         if (textAfter[i]) pendingMs += p.duration_ms || 0;
         else danglingMs += p.duration_ms || 0;
         continue;
@@ -106,7 +114,9 @@ export function project(turns) {
         // content marks a still-running call) — one row carries both.
         push({
           kind: 'tool',
+          isError: p.failed,
           text: (p.toolName || 'tool') + (p.toolTarget ? ' ' + p.toolTarget : ''),
+          content: p.content,
           right: clock(p.ts || t.ts),
           durationMs: p.duration_ms || undefined,
           toolName: p.toolName || undefined,
@@ -118,6 +128,7 @@ export function project(turns) {
       lastAssistant = push({
         kind: 'assistant',
         text: oneLine(p.content),
+        content: p.content,
         right: clock(p.ts || t.ts),
         usage: takeUsage(),
         durationMs: pendingMs || undefined,
@@ -132,6 +143,7 @@ export function project(turns) {
       push({
         kind: 'assistant',
         text: '',
+        content: thinking.join('\n\n'),
         right: clock(t.ts),
         usage: takeUsage(),
         durationMs: (pendingMs + danglingMs) || undefined,
@@ -149,20 +161,26 @@ let view = null;
 // render projects turns and paints the (windowed) rows into container.
 // Tail-follow: when the list is scrolled to the bottom (2px threshold) it
 // stays pinned as rows grow; a scrolled-up reader is never yanked.
-export function render(container, turns, opts) {
+export function render(container, turns, opts = {}) {
   if (!view || view.root !== container) mount(container);
   const v = view;
   const list = v.list;
   // Capture stick-to-bottom intent BEFORE mutating the geometry.
   const stick = v.fresh || (list.scrollHeight - list.scrollTop - list.clientHeight <= TAIL_PX);
+  const anchor = !stick && v.rows[firstVisible(v.rows, list.scrollTop)];
   v.fresh = false;
-  v.records = project(turns);
+  v.records = project(turns, opts.turnOffset);
+  v.earlier = opts;
   applySearch(v);
   v.rowsVersion++;
   buildRows(v);
-  const y = stick ? Math.max(0, v.total - list.clientHeight) : list.scrollTop;
+  const nextAnchor = anchor?.rec && v.rows.find(row => row.rec?.id === anchor.rec.id);
+  const y = stick ? Math.max(0, v.total - list.clientHeight)
+    : nextAnchor ? Math.max(0, nextAnchor.offset + list.scrollTop - anchor.offset) : list.scrollTop;
   paint(v, y);
   if (stick) list.scrollTop = list.scrollHeight;
+  else if (nextAnchor) list.scrollTop = y;
+  paintInspector(v);
   updateToolbar(v);
   scheduleMinimap(v);
 }
@@ -170,10 +188,17 @@ export function render(container, turns, opts) {
 function mount(container) {
   container.innerHTML =
     '<div class="traj-toolbar">' +
-      '<button type="button" class="traj-collapse-all">collapse all</button>' +
-      '<button type="button" class="traj-mode" title="minimap span widths: equal (sequence) or proportional to duration">sequence</button>' +
-      '<input type="search" class="traj-search" placeholder="search — all terms must match" aria-label="search rows">' +
-      '<span class="traj-count muted"></span>' +
+      '<div class="traj-query">' +
+        '<input type="search" class="traj-search" placeholder="Search timeline…" aria-label="Search timeline">' +
+        '<button type="button" class="traj-prev" aria-label="Previous match" title="Previous match">↑</button>' +
+        '<button type="button" class="traj-next" aria-label="Next match" title="Next match">↓</button>' +
+      '</div>' +
+      '<div class="traj-actions">' +
+        '<span class="traj-count"></span>' +
+        '<button type="button" class="traj-earlier" hidden>Load earlier</button>' +
+        '<button type="button" class="traj-collapse-all">Collapse all</button>' +
+        '<button type="button" class="traj-mode" title="Switch between chronological and duration-weighted overview">Sequence</button>' +
+      '</div>' +
     '</div>' +
     '<div class="traj-minimap">' +
       '<div class="traj-ticks"></div>' +
@@ -181,7 +206,12 @@ function mount(container) {
       '<div class="traj-lane traj-lane-model"></div>' +
       '<div class="traj-lane traj-lane-tools"></div>' +
     '</div>' +
-    '<div class="traj-list" tabindex="0"></div>';
+    '<div class="traj-list" tabindex="0" aria-label="Timeline events"></div>' +
+    '<section class="traj-inspector" aria-label="Event details" hidden>' +
+      '<div class="traj-inspector-head"><span class="traj-inspector-title"></span>' +
+        '<button type="button" class="traj-inspector-close" aria-label="Close event details">×</button></div>' +
+      '<div class="traj-inspector-body"></div>' +
+    '</section>';
   view = {
     root: container,
     list: container.querySelector('.traj-list'),
@@ -192,6 +222,16 @@ function mount(container) {
     laneEls: Array.from(container.querySelectorAll('.traj-lane')),
     modeBtn: container.querySelector('.traj-mode'),
     searchEl: container.querySelector('.traj-search'),
+    previousBtn: container.querySelector('.traj-prev'),
+    nextBtn: container.querySelector('.traj-next'),
+    earlierBtn: container.querySelector('.traj-earlier'),
+    inspector: container.querySelector('.traj-inspector'),
+    inspectorTitle: container.querySelector('.traj-inspector-title'),
+    inspectorBody: container.querySelector('.traj-inspector-body'),
+    earlier: {},
+    loadingEarlier: false,
+    selected: '',
+    inspectorKey: '',
     collapsed: new Set(), // turnIndexes, survives re-renders while mounted
     groups: [],
     records: [],
@@ -199,6 +239,7 @@ function mount(container) {
     total: 0,
     rowsVersion: 0,
     lastPaintKey: '',
+    lastPaintHTML: '',
     fresh: true, // first render pins to the tail (most recent activity)
     scrollRAF: 0,
     mapMode: 'sequence', // 'sequence' (equal widths) | 'duration' (∝ durationMs)
@@ -211,10 +252,17 @@ function mount(container) {
     searchTimer: 0,
   };
   const v = view;
+  v.earlierBtn.addEventListener('click', async () => {
+    if (v.earlierBtn.disabled || !v.earlier.onLoad) return;
+    v.loadingEarlier = true;
+    updateToolbar(v);
+    try { await v.earlier.onLoad(); }
+    finally { v.loadingEarlier = false; updateToolbar(v); }
+  });
   v.collapseBtn.addEventListener('click', () => toggleAll(v));
   v.modeBtn.addEventListener('click', () => {
     v.mapMode = v.mapMode === 'sequence' ? 'duration' : 'sequence';
-    v.modeBtn.textContent = v.mapMode;
+    v.modeBtn.textContent = v.mapMode === 'sequence' ? 'Sequence' : 'Duration';
     scheduleMinimap(v);
   });
   v.searchEl.addEventListener('input', () => {
@@ -222,11 +270,23 @@ function mount(container) {
     v.searchTimer = setTimeout(() => applyTerms(v), SEARCH_DEBOUNCE_MS);
   });
   v.searchEl.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && v.searchEl.value) {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      clearTimeout(v.searchTimer);
+      applyTerms(v);
+      stepMatch(v, e.shiftKey ? -1 : 1);
+    } else if (e.key === 'Escape' && v.searchEl.value) {
       v.searchEl.value = '';
       clearTimeout(v.searchTimer);
       applyTerms(v);
     }
+  });
+  v.previousBtn.addEventListener('click', () => stepMatch(v, -1));
+  v.nextBtn.addEventListener('click', () => stepMatch(v, 1));
+  container.querySelector('.traj-inspector-close').addEventListener('click', () => {
+    const selected = v.selected;
+    selectRecord(v, '');
+    (v.list.querySelector(`[data-id="${selected}"] .traj-record`) || v.list).focus({preventScroll: true});
   });
   // Click a span to scroll to its record; click empty strip to scroll to
   // the record nearest the click's x position.
@@ -251,16 +311,20 @@ function mount(container) {
       paint(v, v.list.scrollTop);
     });
   });
-  // Click a turn header toggles its collapse; double-click anywhere in the
-  // turn does the same (a dblclick on the header nets one toggle: its two
-  // clicks cancel, the dblclick toggles).
   v.list.addEventListener('click', (e) => {
-    const row = e.target.closest && e.target.closest('.traj-header');
-    if (row) toggleTurn(v, Number(row.dataset.turn));
-  });
-  v.list.addEventListener('dblclick', (e) => {
-    const row = e.target.closest && e.target.closest('.traj-row[data-turn]');
-    if (row) toggleTurn(v, Number(row.dataset.turn));
+    const toggle = e.target.closest('.traj-turn-toggle');
+    if (toggle) {
+      const turn = toggle.closest('[data-turn]').dataset.turn;
+      toggleTurn(v, Number(turn));
+      v.list.querySelector(`[data-turn="${turn}"] .traj-turn-toggle`)?.focus({preventScroll: true});
+      return;
+    }
+    const button = e.target.closest('.traj-record');
+    if (button) {
+      const id = button.closest('[data-id]').dataset.id;
+      selectRecord(v, id);
+      v.list.querySelector(`[data-id="${id}"] .traj-record`)?.focus({preventScroll: true});
+    }
   });
 }
 
@@ -285,7 +349,7 @@ function buildRows(v) {
   const rows = [];
   for (const g of groups) {
     const collapsed = g.header && v.collapsed.has(g.header.turnIndex);
-    if (g.header) rows.push({ rec: g.header, h: ROW_H, offset: 0 });
+    if (g.header) rows.push({ rec: g.header, collapsible: !!g.members.length, collapsed, h: ROW_H, offset: 0 });
     if (collapsed) {
       if (g.members.length) {
         rows.push({ summary: true, turnIndex: g.header.turnIndex, steps: g.steps, tools: g.tools, h: SUMMARY_H, offset: 0 });
@@ -323,11 +387,16 @@ function toggleAll(v) {
 
 function updateToolbar(v) {
   v.countEl.textContent = v.hits
-    ? v.hits.size + '/' + v.records.length + ' rows'
-    : v.records.length + ' rows';
+    ? v.hits.size + (v.hits.size === 1 ? ' match' : ' matches')
+    : v.records.length + (v.records.length === 1 ? ' event' : ' events');
   const collapsible = v.groups.filter(g => g.header && g.members.length);
   const allCollapsed = collapsible.length > 0 && collapsible.every(g => v.collapsed.has(g.header.turnIndex));
-  v.collapseBtn.textContent = allCollapsed ? 'expand all' : 'collapse all';
+  v.collapseBtn.textContent = allCollapsed ? 'Expand all' : 'Collapse all';
+  v.collapseBtn.disabled = !collapsible.length;
+  v.previousBtn.disabled = v.nextBtn.disabled = !v.hits?.size;
+  v.earlierBtn.hidden = !v.earlier.more;
+  v.earlierBtn.disabled = !!v.earlier.streaming || v.loadingEarlier;
+  v.earlierBtn.textContent = v.loadingEarlier ? 'Loading…' : 'Load earlier';
 }
 
 // applyTerms commits the search box value (300ms after the last keystroke):
@@ -348,15 +417,49 @@ function applySearch(v) {
   if (!v.terms.length) { v.hits = null; return; }
   const hits = new Set();
   for (const rec of v.records) {
-    const text = rec.text.toLowerCase();
+    const text = (rec.text + ' ' + (rec.content || '')).toLowerCase();
     if (v.terms.every(t => text.includes(t))) hits.add(rec.id);
   }
   v.hits = hits;
 }
 
-// scrollToRecord smooth-scrolls the list to a record's row, expanding its
-// turn first when collapsed (a collapsed turn has no row to land on). The
-// existing scroll listener drives the windowed repaint as the list moves.
+function stepMatch(v, direction) {
+  const matches = [...(v.hits || [])];
+  if (!matches.length) return;
+  const current = matches.indexOf(v.selected);
+  const index = current < 0 ? (direction > 0 ? 0 : matches.length - 1)
+    : (current + direction + matches.length) % matches.length;
+  selectRecord(v, matches[index]);
+  scrollToRecord(v, matches[index]);
+}
+
+function selectRecord(v, id) {
+  if (v.selected === id) return;
+  v.selected = id;
+  v.rowsVersion++;
+  paint(v, v.list.scrollTop);
+  paintInspector(v);
+}
+
+const KIND_LABELS = {
+  user: 'You', assistant: 'Assistant', tool: 'Tool', compaction: 'Compaction', system: 'System',
+};
+
+function paintInspector(v) {
+  const record = v.records.find(item => item.id === v.selected);
+  v.inspector.hidden = !record;
+  if (!record) return;
+  const key = JSON.stringify([record.id, record.text, record.content, record.right]);
+  if (v.inspectorKey === key) return;
+  v.inspectorKey = key;
+  const title = record.kind === 'tool' || record.isSystemEvent ? record.text : KIND_LABELS[record.kind];
+  v.inspectorTitle.textContent = title + (record.right ? ' · ' + record.right : '');
+  const content = record.content || (record.kind === 'tool' ? 'Waiting for output…' : record.text);
+  v.inspectorBody.innerHTML = record.isSystemEvent ? renderRawSource(content) : renderTranscriptBody(content);
+}
+
+// Expand a collapsed target and paint before scrolling. The new geometry
+// matters even for short lists where there is no windowed scroll listener.
 function scrollToRecord(v, id) {
   let idx = v.rows.findIndex(r => r.rec && r.rec.id === id);
   if (idx < 0) {
@@ -373,7 +476,8 @@ function scrollToRecord(v, id) {
   }
   v.fresh = false;
   const y = Math.max(0, v.rows[idx].offset - ROW_H);
-  v.list.scrollTo({ top: y, behavior: 'smooth' });
+  paint(v, y);
+  v.list.scrollTop = y;
 }
 
 // scheduleMinimap coalesces minimap repaints with the same rAF pattern the
@@ -455,7 +559,8 @@ function paint(v, y) {
     const key = 'all:' + v.rowsVersion;
     if (v.lastPaintKey !== key) {
       v.lastPaintKey = key;
-      v.list.innerHTML = rows.map(r => rowHTML(r, v.hits)).join('');
+      writeRows(v, rows.length ? rows.map(r => rowHTML(r, v)).join('')
+        : '<div class="traj-empty">No timeline events yet.</div>');
     }
     return;
   }
@@ -469,10 +574,16 @@ function paint(v, y) {
   const key = 'win:' + v.rowsVersion + ':' + start + ':' + end;
   if (key === v.lastPaintKey) return;
   v.lastPaintKey = key;
-  v.list.innerHTML =
+  writeRows(v,
     '<div class="traj-spacer" style="height:' + topH + 'px"></div>' +
-    rows.slice(start, end).map(r => rowHTML(r, v.hits)).join('') +
-    '<div class="traj-spacer" style="height:' + botH + 'px"></div>';
+    rows.slice(start, end).map(r => rowHTML(r, v)).join('') +
+    '<div class="traj-spacer" style="height:' + botH + 'px"></div>');
+}
+
+function writeRows(v, html) {
+  if (v.lastPaintHTML === html) return;
+  v.lastPaintHTML = html;
+  v.list.innerHTML = html;
 }
 
 // firstVisible bisects prefix-summed offsets for the first row whose bottom
@@ -487,20 +598,17 @@ function firstVisible(rows, y) {
   return lo;
 }
 
-function rowHTML(row, hits) {
+function rowHTML(row, v) {
+  const hits = v.hits;
   if (row.summary) {
     // Summaries carry no text, so an active search always dims them.
     return '<div class="traj-row traj-summary' + (hits ? ' traj-dimrow' : '') + '" data-turn="' + row.turnIndex + '" style="height:' + SUMMARY_H + 'px">' +
-      esc(row.steps + ' steps · ' + row.tools + ' tool calls') + '</div>';
+      '<button type="button" class="traj-turn-toggle">' + esc(row.steps + ' steps · ' + row.tools + ' tool calls') + '</button></div>';
   }
   const rec = row.rec;
   const turnAttr = rec.turnIndex ? ' data-turn="' + rec.turnIndex + '"' : '';
-  let badge, text;
-  if (rec.kind === 'user') { badge = 'you'; text = rec.text; }
-  else if (rec.kind === 'assistant') { badge = 'ai'; text = rec.text || (rec.durationMs ? 'thought for ' + formatDuration(rec.durationMs) : 'thinking…'); }
-  else if (rec.kind === 'tool') { badge = 'tool'; text = rec.text; }
-  else if (rec.kind === 'compaction') { badge = 'compact'; text = rec.text; }
-  else { badge = 'sys'; text = rec.text; }
+  const badge = KIND_LABELS[rec.kind];
+  const text = rec.text || (rec.durationMs ? 'Thought for ' + formatDuration(rec.durationMs) : 'Thinking…');
   let meta = '';
   if (rec.kind === 'tool' && rec.durationMs) {
     meta += ' <span class="traj-dim">· ' + esc(formatDuration(rec.durationMs)) + '</span>';
@@ -511,12 +619,19 @@ function rowHTML(row, hits) {
     const total = u ? (u.input || 0) + (u.output || 0) + (u.cache_read || 0) + (u.cache_write || 0) : 0;
     if (total > 0) meta += ' <span class="traj-dim">· ' + esc(formatTokens(total) + ' tok') + '</span>';
   }
-  const cls = 'traj-row traj-' + rec.kind + (rec.kind === 'user' ? ' traj-header' : '') + (rec.isError ? ' traj-error' : '') + (hits && !hits.has(rec.id) ? ' traj-dimrow' : '');
+  const selected = rec.id === v.selected;
+  const cls = 'traj-row traj-' + rec.kind + (rec.kind === 'user' ? ' traj-header' : '') +
+    (rec.isError ? ' traj-error' : '') + (hits ? hits.has(rec.id) ? ' traj-hit' : ' traj-dimrow' : '') +
+    (selected ? ' traj-selected' : '');
+  const toggle = row.collapsible ? `<button type="button" class="traj-turn-toggle" aria-expanded="${!row.collapsed}"
+    aria-label="${row.collapsed ? 'Expand turn' : 'Collapse turn'}"><span class="traj-chevron" aria-hidden="true"></span></button>`
+    : '<span class="traj-toggle-space" aria-hidden="true"></span>';
   return '<div class="' + cls + '"' + turnAttr + ' data-id="' + esc(rec.id) + '" style="height:' + ROW_H + 'px">' +
+    toggle + '<button type="button" class="traj-record" aria-pressed="' + selected + '">' +
     '<span class="traj-badge">' + badge + '</span>' +
     '<span class="traj-text">' + esc(text) + '</span>' + meta +
     (rec.right ? '<span class="traj-right">' + esc(rec.right) + '</span>' : '') +
-    '</div>';
+    '</button></div>';
 }
 
 function oneLine(s) {

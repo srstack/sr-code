@@ -4,23 +4,30 @@
 import { setEditorUrl, loadModelCatalogs } from './state.js';
 import './render.js'; // side-effect: sets up marked, render-pill listeners
 import { loadSidebar, updateSidebarActive } from './sidebar.js';
-import { showList, loadList } from './list.js';
-import { showDetail, showNewSession, showMainChat } from './detail.js';
+import { showList, loadList, leaveList } from './list.js';
+import { showDetail, showNewSession, showMainChat, mountSessionComposer } from './detail.js';
 import { pollInteractions } from './interaction.js';
 import { initServiceWorker } from './push.js';
 import { loadEmbeds, showEmbed, leaveEmbed } from './embedview.js';
 import { initQuota } from './quota.js';
+import { initSessionSwitcher } from './session-switcher.js';
+import { loadConfig } from './component-ui.js';
 
 window.addEventListener('hashchange', route);
 
 function route() {
   const hash = location.hash || '#/';
-  // Embedded agent UIs take over the whole main wrap (no header chrome);
-  // the body class is what style.css keys the header-hiding rule off.
+  // The embed route keeps the shared navigation available around the iframe.
   document.body.classList.toggle('embed-route', hash.startsWith('#/ui/'));
+  const listRoute = hash === '#/' || hash === '#/sessions';
+  document.body.classList.toggle('list-route', listRoute);
+  const transcriptRoute = hash.startsWith('#/s/') || hash === '#/chat' || hash.startsWith('#/chat/');
+  document.body.classList.toggle('transcript-route', transcriptRoute);
+  document.getElementById('render-pill').hidden = !transcriptRoute;
   if (!hash.startsWith('#/ui/')) leaveEmbed();
-  if (hash === '#/' || hash === '') {
-    showList();
+  if (!listRoute) leaveList();
+  if (listRoute) {
+    showList(hash === '#/' ? mountSessionComposer : null);
   } else if (hash === '#/new') {
     showNewSession();
   } else if (hash.startsWith('#/new/')) {
@@ -55,9 +62,9 @@ route();
 // Warm the shared model catalog cache at boot so no picker ever waits.
 loadModelCatalogs();
 initQuota();
+initSessionSwitcher();
 
-fetch('/api/config')
-  .then(r => (r.ok ? r.json() : null))
+loadConfig()
   .then(c => { if (c) setEditorUrl(c.editor_url || ''); })
   .catch(() => {});
 

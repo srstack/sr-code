@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -223,12 +224,22 @@ type filePreview struct {
 	Size      int64  `json:"size"`
 	Truncated bool   `json:"truncated"`
 	Content   string `json:"content"`
+	Baseline  string `json:"baseline"`
 }
 
 func getFile(t *testing.T, s *Server, id, path string) (*httptest.ResponseRecorder, filePreview) {
 	t.Helper()
+	return getFileView(t, s, id, path, "")
+}
+
+func getFileView(t *testing.T, s *Server, id, path, view string) (*httptest.ResponseRecorder, filePreview) {
+	t.Helper()
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/api/sessions/"+id+"/file?path="+url.QueryEscape(path), nil)
+	params := url.Values{"path": {path}}
+	if view != "" {
+		params.Set("view", view)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/sessions/"+id+"/file?"+params.Encode(), nil)
 	req.SetPathValue("id", id)
 	s.handleSessionFile(rec, req)
 	var body filePreview
@@ -238,6 +249,64 @@ func getFile(t *testing.T, s *Server, id, path string) (*httptest.ResponseRecord
 		}
 	}
 	return rec, body
+}
+
+func TestSessionFileGitDiff(t *testing.T) {
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("Git unavailable")
+	}
+	s, id, cwd := newFilesTestServer(t)
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command(git, append([]string{
+			"-c", "core.hooksPath=" + os.DevNull, "-c", "commit.gpgSign=false",
+			"-c", "user.name=Test", "-c", "user.email=test@example.com",
+		}, args...)...)
+		cmd.Dir = cwd
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	write := func(name, source string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(cwd, name), []byte(source), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rec, _ := getFileView(t, s, id, "cmd/main.go", "diff")
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("non-Git workspace %d: %q", rec.Code, rec.Body.String())
+	}
+	runGit("init", "--quiet", "--template=")
+	runGit("add", "--", "cmd/main.go", "go.mod")
+	runGit("commit", "--quiet", "-m", "baseline")
+	write("cmd/main.go", "package main\n\nconst Updated = true\n")
+	write("go.mod", "module unrelated.example/workspace\n")
+
+	rec, diff := getFileView(t, s, id, "cmd/main.go", "diff")
+	if rec.Code != http.StatusOK || diff.Baseline != "HEAD" ||
+		!strings.Contains(diff.Content, "+const Updated = true") ||
+		strings.Contains(diff.Content, "unrelated.example") {
+		t.Fatalf("tracked file diff %d: %q", rec.Code, rec.Body.String())
+	}
+	child := filepath.Join(cwd, "cmd")
+	nested, base, _, err := diffFilePreview(context.Background(), child, filepath.Join(child, "main.go"),
+		[]byte("package main\n\nconst Updated = true\n"))
+	if err != nil || base != "HEAD" || string(nested) != diff.Content {
+		t.Fatalf("diff from child workspace: %q %s %v", nested, base, err)
+	}
+	write("new.txt", "New file contents\n")
+	rec, diff = getFileView(t, s, id, "new.txt", "diff")
+	if rec.Code != http.StatusOK || diff.Baseline != "new" || !strings.Contains(diff.Content, "+New file contents") {
+		t.Fatalf("new file diff %d: %q", rec.Code, rec.Body.String())
+	}
+	rec, _ = getFileView(t, s, id, "escape", "diff")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("outside workspace %d: %q", rec.Code, rec.Body.String())
+	}
 }
 
 func TestSessionFilePreview(t *testing.T) {

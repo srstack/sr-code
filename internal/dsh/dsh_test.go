@@ -193,6 +193,9 @@ func TestReadTurnsErrorResults(t *testing.T) {
 	if got := a.Parts[1].Content; got != "error: E_IO: partial" {
 		t.Errorf("data.error content = %q, want code-prefixed", got)
 	}
+	if !a.Parts[0].Failed || !a.Parts[1].Failed {
+		t.Error("tool failures must remain visible when a turn is folded")
+	}
 }
 
 // TestReadTurnsReasoningStream proves the thinking part takes its start time

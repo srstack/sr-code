@@ -7,15 +7,16 @@ import {
   isNearBottom, markViewing, setCurrentES,
   restoreDraft, clearDraft, growPrompt,
   pushSendHistory, historyNavigate, resetHistoryNav,
-  registerRefreshSubtitle, loadModelCatalogs,
+  registerRefreshSubtitle, loadModelCatalogs, fetchSessions,
 } from './state.js';
 import {
   renderMarkdown, appendChatMessage, renderToolPart, renderThinkingPart,
-  forkBtnHTML, updateMessageTs, turnCopyText, turnMetaHTML,
-  backendMark, formatTokens,
+  turnFooterHTML, updateMessageTs, turnCopyText, turnMetaHTML,
+  backendMark, backendName, formatTokens, renderTranscriptBody, copyText,
 } from './render.js';
+import { readingPosition, restoreReadingPosition, updateTurnActivity, setupOutline } from './conversation.js';
 import { openTerminalScreen, wireTerminalControls, measureCols } from './terminal.js';
-import { setupFilesPanel } from './filesview.js';
+import { setupFilesPanel, fileQuote } from './filesview.js';
 import { render as renderTrajectory } from './trajectory.js';
 import { loadSidebar } from './sidebar.js';
 import { loadList } from './list.js';
@@ -89,6 +90,8 @@ let transcriptTotal = 0;
 const detailViewModes = new Map();
 let trajRAF = 0;
 let viewToggleWired = false;
+let hiddenChatPosition = null;
+let refreshOutline;
 
 function detailViewMode() {
   return detailViewModes.get(currentDetailId) || 'chat';
@@ -121,21 +124,21 @@ function setViewMode(mode) {
   applyViewMode();
 }
 
-// applyViewMode swaps which pane fills the detail column. The chat keeps
-// rendering underneath either way (its reconcile is incremental), so
-// switching back is instant. Trajectory mode hides only the transcript
-// content (via .chat-area--trajectory): .send-anchor — composer, status
-// bar, terminal drawer — stays visible and functional, so a running turn
-// can still be steered or interrupted while inspecting the trajectory.
+// The two views share the composer below them. The hidden transcript keeps
+// reconciling so switching back shows the latest conversation immediately.
 function applyViewMode() {
   const mode = detailViewMode();
   const chat = document.getElementById('chat-scroll');
   const traj = document.getElementById('traj-root');
   if (!chat || !traj) return;
-  chat.classList.toggle('chat-area--trajectory', mode === 'trajectory');
+  if (mode === 'trajectory' && !chat.hidden) hiddenChatPosition = readingPosition(chat);
+  chat.hidden = mode === 'trajectory';
   traj.hidden = mode !== 'trajectory';
-  if (mode === 'chat') chat.scrollTop = chat.scrollHeight;
-  else renderTrajectoryNow();
+  if (mode === 'chat') {
+    restoreReadingPosition(chat, hiddenChatPosition);
+    hiddenChatPosition = null;
+    refreshOutline();
+  } else renderTrajectoryNow();
 }
 
 function trajTurns() {
@@ -148,7 +151,13 @@ function trajTurns() {
 function renderTrajectoryNow() {
   const el = document.getElementById('traj-root');
   if (!el || el.hidden) return;
-  renderTrajectory(el, trajTurns());
+  const id = currentDetailId;
+  renderTrajectory(el, trajTurns(), {
+    turnOffset: Math.max(0, transcriptTotal - sessionTurns.length),
+    more: transcriptTotal > renderedTurns.length,
+    streaming: detailStreaming,
+    onLoad: () => loadEarlier(id),
+  });
 }
 
 // scheduleTrajRender re-projects on transcript/SSE updates. rAF-throttled:
@@ -170,168 +179,309 @@ window.addEventListener('hashchange', () => {
   if (pill) pill.hidden = true;
 });
 
+function focusOnDesktop(el) {
+  if (matchMedia('(min-width: 721px) and (pointer: fine)').matches) {
+    el.focus({ preventScroll: true });
+  }
+}
+
+const CHAT_WIDTH_KEY = 'usher.sessionChatWidth';
+const CHAT_WIDTH_PROPERTY = '--session-chat-width';
+const MIN_CHAT_WIDTH = 480;
+const chatWidthStyle = document.documentElement.style;
+try {
+  const width = Number(localStorage.getItem(CHAT_WIDTH_KEY));
+  if (Number.isFinite(width) && width >= MIN_CHAT_WIDTH) {
+    chatWidthStyle.setProperty(CHAT_WIDTH_PROPERTY, width + 'px');
+  }
+} catch {/* private mode */}
+
+function setupChatWidth(column) {
+  const track = document.createElement('div');
+  track.className = 'chat-width-track';
+  track.innerHTML = `
+    <div class="chat-width-frame">
+      <div class="chat-width-handle" data-edge="left" role="separator" tabindex="0"
+        aria-orientation="vertical" aria-controls="chat-scroll" aria-label="Resize chat from left"
+        title="Drag to resize. Double-click to reset."></div>
+      <div class="chat-width-handle" data-edge="right" role="separator" tabindex="0"
+        aria-orientation="vertical" aria-controls="chat-scroll" aria-label="Resize chat from right"
+        title="Drag to resize. Double-click to reset."></div>
+    </div>`;
+  column.appendChild(track);
+  const frame = track.firstElementChild;
+  const handles = frame.querySelectorAll('.chat-width-handle');
+
+  const updateRanges = (width, max) => {
+    for (const handle of handles) {
+      handle.setAttribute('aria-valuemin', Math.min(MIN_CHAT_WIDTH, max));
+      handle.setAttribute('aria-valuemax', max);
+      handle.setAttribute('aria-valuenow', width);
+    }
+  };
+  const measure = () => updateRanges(frame.clientWidth, track.clientWidth);
+  const applyWidth = (requested) => {
+    const max = track.clientWidth;
+    const width = Math.min(max, Math.max(MIN_CHAT_WIDTH, Math.round(requested)));
+    chatWidthStyle.setProperty(CHAT_WIDTH_PROPERTY, width + 'px');
+    updateRanges(width, max);
+    return width;
+  };
+  const saveWidth = (width) => {
+    try { localStorage.setItem(CHAT_WIDTH_KEY, String(width)); } catch {/* private mode */}
+  };
+  const resetWidth = () => {
+    chatWidthStyle.removeProperty(CHAT_WIDTH_PROPERTY);
+    try { localStorage.removeItem(CHAT_WIDTH_KEY); } catch {/* private mode */}
+    measure();
+  };
+
+  for (const handle of handles) {
+    const direction = handle.dataset.edge === 'left' ? -1 : 1;
+    handle.addEventListener('focus', measure);
+    handle.addEventListener('dblclick', resetWidth);
+    handle.addEventListener('keydown', event => {
+      const step = event.shiftKey ? 96 : 32;
+      const width = frame.clientWidth;
+      const options = {
+        ArrowLeft: width - direction * step, ArrowRight: width + direction * step,
+        Home: MIN_CHAT_WIDTH, End: track.clientWidth,
+      };
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        resetWidth();
+      } else if (Object.hasOwn(options, event.key)) {
+        event.preventDefault();
+        saveWidth(applyWidth(options[event.key]));
+      }
+    });
+    handle.addEventListener('pointerdown', event => {
+      if (event.button !== 0 || !event.isPrimary || track.classList.contains('is-dragging')) return;
+      event.preventDefault();
+      handle.focus({ preventScroll: true });
+      handle.setPointerCapture(event.pointerId);
+      track.classList.add('is-dragging');
+      const startX = event.clientX;
+      const startWidth = frame.clientWidth;
+      const original = chatWidthStyle.getPropertyValue(CHAT_WIDTH_PROPERTY);
+      let width = startWidth;
+      const move = next => {
+        if (next.pointerId !== event.pointerId) return;
+        // The column stays centered, so each edge moves by half the width change.
+        width = applyWidth(startWidth + direction * 2 * (next.clientX - startX));
+      };
+      const finish = () => {
+        handle.removeEventListener('pointermove', move);
+        track.classList.remove('is-dragging');
+        if (width !== startWidth) saveWidth(width);
+        else chatWidthStyle.setProperty(CHAT_WIDTH_PROPERTY, original);
+      };
+      handle.addEventListener('pointermove', move);
+      handle.addEventListener('lostpointercapture', finish, {once: true});
+    });
+  }
+  measure();
+}
+
 // ---------- New session view ----------
 //
-// Mirrors the regular session detail layout so the page transition after
-// creation is purely additive (empty placeholders fill in). The only
-// pre-creation difference is the auto-approve toggle position — replaced
-// with a cwd picker, since auto-approve can't be set without a session id.
-// Submitting POSTs to /api/sessions (router.StartSession returns the new
-// id immediately and streams to broker subscribers), then hash-routes to
-// the freshly-created session's detail page.
-
-export async function showNewSession(prefillCwd) {
+// The dedicated route and the Vue home screen use the same composer.
+export function showNewSession(prefillCwd) {
   setCurrentDetailId(null);
-  setCurrentDraftKey(null); // not draft-managed; don't clobber a session draft
+  setCurrentDraftKey(null);
   closeES();
-  subtitle.textContent = 'new session';
+  subtitle.textContent = '';
 
-  let cwds = [];
-  try {
-    const res = await fetch('/api/sessions');
-    if (res.ok) {
-      const data = (await res.json()) || [];
-      cwds = [...new Set(data.map(s => s.cwd).filter(Boolean))].sort();
+  const host = document.createElement('section');
+  host.className = 'agent-home';
+  host.setAttribute('aria-labelledby', 'agent-home-title');
+  root.replaceChildren(host);
+  mountSessionComposer(host, { prefillCwd, focus: true });
+}
+
+const folderIcon = '<svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M2 5a1.5 1.5 0 0 1 1.5-1.5h4l2 2h7A1.5 1.5 0 0 1 18 7v8a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 2 15z"/></svg>';
+
+function setupStartFolders(host, cwd, prompt) {
+  const recent = host.querySelector('.start-recent');
+  const list = host.querySelector('datalist');
+  fetchSessions().then(sessions => {
+    if (!host.isConnected) return;
+    const active = (sessions || []).filter(s => s.cwd && !s.archived && !s.is_subagent);
+    const time = s => Date.parse(s.last_input_at || s.last_event_at) || 0;
+    active.sort((a, b) => time(b) - time(a));
+    const folders = [...new Set(active.map(s => s.cwd))];
+    list.replaceChildren(...folders.map(folder => new Option(folder, folder)));
+    if (!folders.length || cwd.value) return;
+
+    for (const path of folders.slice(0, 3)) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.title = path;
+      const name = path.split('/').filter(Boolean).pop() || path;
+      button.innerHTML = `${folderIcon}<strong>${esc(name)}</strong><span dir="auto">${esc(path)}</span>
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 12.5l9-9m-7 0h7v7"/></svg>`;
+      button.addEventListener('click', () => {
+        cwd.value = path;
+        cwd.dispatchEvent(new Event('input', {bubbles: true}));
+        prompt.focus();
+      });
+      recent.append(button);
     }
-  } catch {/* offline → datalist just empty */}
+    recent.hidden = false;
+  }).catch(() => { /* Manual directory entry remains available. */ });
+}
 
-  const options = cwds.map(c => `<option value="${esc(c)}"></option>`).join('');
-  root.innerHTML = `
-    <div id="chat-scroll" class="chat-area">
-      <section class="send-anchor">
-        <div class="new-form">
-          <div class="new-form-row">
-            <label class="new-field">
-              <span class="new-field-label">directory</span>
-              <input id="new-cwd" type="text" list="new-cwd-list" autocomplete="off"
-                     placeholder="/absolute/path/to/project">
-              <datalist id="new-cwd-list">${options}</datalist>
-            </label>
+// "default" is a transport sentinel. A chosen effort needs the actual model
+// ID, while Auto leaves the backend's normal default resolution untouched.
+function defaultModelId(backend, models, defaults) {
+  if (defaults[backend]) return defaults[backend];
+  const first = models[0]?.id;
+  return backend === 'codex' && first && first !== 'default' ? first : '';
+}
+
+export function mountSessionComposer(host, { prefillCwd, focus = false } = {}) {
+  host.innerHTML = `
+    <div class="start-panel">
+      <h1 id="agent-home-title">What should we work on?</h1>
+      <form class="start-composer" aria-label="New session">
+        <label class="start-folder">
+          ${folderIcon}
+          <span>Workspace</span>
+          <input id="new-cwd" type="text" list="new-cwd-list" autocomplete="off"
+                 spellcheck="false" autocapitalize="off" aria-label="Folder"
+                 placeholder="Choose a folder or enter a path" required>
+          <datalist id="new-cwd-list"></datalist>
+        </label>
+        <textarea id="prompt" rows="2" aria-label="Initial message" required
+                  placeholder="Describe a task, ask a question, or paste code…"></textarea>
+        <div class="start-toolbar">
+          <div class="start-pickers" inert>
+            <div id="new-backend"></div>
+            <div id="new-model"></div>
+            <div id="new-effort" hidden></div>
           </div>
-          <div class="new-form-row new-form-split">
-            <div class="new-field">
-              <span class="new-field-label">agent</span>
-              <div id="new-backend" class="new-select-mount"></div>
-            </div>
-            <div class="new-field">
-              <span class="new-field-label">model</span>
-              <div id="new-model" class="new-select-mount"></div>
-            </div>
-          </div>
+          <button id="send" class="start-submit" type="submit" aria-label="Start session" title="Start session (Enter)" disabled>
+            <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 16V4m-6 6 6-6 6 6"/></svg>
+          </button>
         </div>
-        <div class="composer">
-          <textarea id="prompt" rows="1" placeholder="message…"></textarea>
-          <div class="composer-bar">
-            <div class="composer-send"><button id="send">send</button></div>
-          </div>
-        </div>
-        <div id="new-session-err" class="err" style="display:none; margin-top:0.5rem"></div>
+      </form>
+      <p id="new-session-err" class="start-error" role="alert" hidden></p>
+      <section class="start-recent" aria-labelledby="start-recent-title" hidden>
+        <h2 id="start-recent-title">Recent workspaces</h2>
       </section>
     </div>
   `;
+  const form = host.querySelector('form');
+  const promptEl = host.querySelector('#prompt');
+  const sendBtn = host.querySelector('#send');
+  const cwdEl = host.querySelector('#new-cwd');
+  const errEl = host.querySelector('#new-session-err');
+  const effortMount = host.querySelector('#new-effort');
+  if (prefillCwd) cwdEl.value = prefillCwd;
+  if (focus) focusOnDesktop(promptEl);
+  setupStartFolders(host, cwdEl, promptEl);
 
-  const promptEl = document.getElementById('prompt');
-  const sendBtn = document.getElementById('send');
-  const cwdEl = document.getElementById('new-cwd');
-  const backendMount = document.getElementById('new-backend');
-  const modelMount = document.getElementById('new-model');
-  const errEl = document.getElementById('new-session-err');
-  // Prefilled from a sidebar cwd "+": cwd is known, so drop the cursor in the
-  // message box instead of the cwd field.
-  if (prefillCwd) {
-    cwdEl.value = prefillCwd;
-    promptEl.focus();
-  } else {
-    cwdEl.focus();
+  let catalog;
+  let modelId = '';
+  const saved = key => {
+    try { return localStorage.getItem(key) || ''; } catch { return ''; }
+  };
+  const remember = (key, value) => {
+    try { localStorage.setItem(key, value); } catch { /* Private mode */ }
+  };
+  const modelKey = () => 'usher.newModel.' + backendDD.getValue();
+  const effortKey = () => 'usher.newEffort.' + backendDD.getValue() + '.' + modelId;
+  const effortDD = makeDropdown({
+    label: 'Thinking level',
+    boundary: host,
+    filterable: false,
+    placeholder: 'Auto',
+    onChange: value => remember(effortKey(), value),
+  });
+  effortMount.append(effortDD.el);
+
+  function renderEffort() {
+    const backend = backendDD.getValue();
+    const models = catalog.models[backend] || [];
+    const selected = modelDD.getValue();
+    modelId = selected === 'default' ? defaultModelId(backend, models, catalog.defaults) : selected;
+    const levels = models.find(m => m.id === modelId)?.thinking_levels || [];
+    effortMount.hidden = !levels.length;
+    effortDD.setOptions([
+      { id: '', label: 'Auto' },
+      ...levels.map(id => ({ id, label: id === 'xhigh' ? 'Extra high' : id.charAt(0).toUpperCase() + id.slice(1) })),
+    ]);
+    const preferred = saved(effortKey());
+    effortDD.setValue(levels.includes(preferred) ? preferred : '');
   }
 
-  let modelCatalogs = {};
-  let modelDefaults = {};
   const modelDD = makeDropdown({
-    placeholder: 'model',
+    label: 'Model',
+    boundary: host,
+    placeholder: 'Model',
     allowCustom: true,
-    onChange: (id) => {
-      try { localStorage.setItem('usher.newModel.' + backendDD.getValue(), id); } catch {/* private mode */}
+    onChange: id => {
+      remember(modelKey(), id);
+      renderEffort();
     },
   });
-  modelMount.appendChild(modelDD.el);
-  const backendDD = makeDropdown({
-    placeholder: 'agent',
-    onChange: () => {
-      try { localStorage.setItem('usher.newBackend', backendDD.getValue()); } catch {/* private mode */}
-      renderModels();
-      modelMount.parentElement.dataset.backend = backendDD.getValue();
-    },
-  });
-  backendMount.appendChild(backendDD.el);
+  host.querySelector('#new-model').append(modelDD.el);
 
-  // The default row names the backend's actual default model when the server
-  // knows it (codex config, opencode2's /api/model/default) — never a bare
-  // "default" when the real thing is knowable.
-  const defaultChoiceId = (backend, choices) => {
-    const def = modelDefaults[backend];
-    if (def) return def;
-    if (backend === 'codex' && choices.length && choices[0].id !== 'default') {
-      return choices[0].id;
-    }
-    return '';
-  };
-  const defaultRowLabel = (backend, choices) => {
-    const def = defaultChoiceId(backend, choices);
-    if (def) {
-      const hit = choices.find(m => m.id === def);
-      return (hit && (hit.display_name || hit.id)) || def;
-    }
-    return 'Default';
-  };
-
-  const renderModels = () => {
+  function renderModels() {
     const backend = backendDD.getValue();
-    const models = modelCatalogs[backend] || [];
-    const choices = models.length ? models : [{id: 'default', display_name: 'Default'}];
-    const defaultId = defaultChoiceId(backend, choices);
-    const opts = [
-      { id: 'default', label: defaultRowLabel(backend, choices) },
-      ...choices.filter(m => m.id !== 'default' && m.id !== defaultId)
+    const models = catalog.models[backend] || [];
+    const def = defaultModelId(backend, models, catalog.defaults);
+    const options = [
+      { id: 'default', label: models.find(m => m.id === def)?.display_name || def || 'Default' },
+      ...models.filter(m => m.id !== 'default' && m.id !== def)
         .map(m => ({ id: m.id, label: m.display_name || m.id })),
     ];
-    let saved = '';
-    try { saved = localStorage.getItem('usher.newModel.' + backend) || ''; } catch {/* private mode */}
-    modelDD.setOptions(opts);
-    if (saved && opts.some(o => o.id === saved)) {
-      modelDD.setValue(saved);
-    } else {
-      modelDD.setValue('default');
-    }
-    modelMount.parentElement.dataset.backend = backend || 'claude';
-  };
+    const preferred = saved(modelKey());
+    modelDD.setOptions(options);
+    modelDD.setValue(options.some(o => o.id === preferred) ? preferred : 'default');
+    renderEffort();
+  }
 
-  // The shared catalog cache (warmed at boot) feeds both pickers — no
-  // per-form round trips. Render the backend picker as soon as the cache
-  // lands; models fill in behind it from the same payload.
+  const backendDD = makeDropdown({
+    label: 'Agent',
+    boundary: host,
+    filterable: false,
+    placeholder: 'Agent',
+    icon: backendMark,
+    onChange: name => {
+      remember('usher.newBackend', name);
+      renderModels();
+    },
+  });
+  host.querySelector('#new-backend').append(backendDD.el);
+
+  function updateSubmit() {
+    sendBtn.disabled = !catalog || form.hasAttribute('aria-busy') || !cwdEl.value.trim() || !promptEl.value.trim();
+  }
+  form.addEventListener('input', updateSubmit);
   loadModelCatalogs().then(data => {
-    modelCatalogs = data.models;
-    modelDefaults = data.defaults;
+    if (!host.isConnected) return;
+    catalog = data;
     const backends = data.backends.length ? data.backends : ['claude'];
     backendDD.setOptions(backends.map(name => ({
       id: name,
-      label: name.charAt(0).toUpperCase() + name.slice(1),
+      label: backendName(name, name.charAt(0).toUpperCase() + name.slice(1)),
     })));
-    try {
-      const savedBackend = localStorage.getItem('usher.newBackend');
-      if (savedBackend && backends.includes(savedBackend)) {
-        backendDD.setValue(savedBackend);
-      }
-    } catch {/* private mode → keep first backend */}
+    const preferred = saved('usher.newBackend');
+    if (backends.includes(preferred)) backendDD.setValue(preferred);
     renderModels();
+    host.querySelector('.start-pickers').inert = false;
+    updateSubmit();
   });
 
-  const submit = async () => {
-    if (sendBtn.disabled) return; // re-entrancy guard during in-flight submit
-    errEl.style.display = 'none';
-    errEl.textContent = '';
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (sendBtn.disabled) return;
+    errEl.hidden = true;
+    form.setAttribute('aria-busy', 'true');
     sendBtn.disabled = true;
-    sendBtn.textContent = 'creating…';
+    sendBtn.setAttribute('aria-label', 'Starting session…');
+    const effort = effortDD.getValue();
     try {
       const res = await fetch('/api/sessions', {
         method: 'POST',
@@ -340,29 +490,25 @@ export async function showNewSession(prefillCwd) {
           cwd: cwdEl.value.trim(),
           initial_message: promptEl.value,
           backend: backendDD.getValue(),
-          model: modelDD.getValue(),
+          model: effort ? modelId + '#' + effort : modelDD.getValue(),
         }),
       });
       const body = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(body.error || ('HTTP ' + res.status));
-      // Refresh sidebar so the new session shows up while its first stream
-      // is still in flight; fsnotify normally surfaces it within ~1s but a
-      // proactive reload avoids the awkward "where did it go?" gap.
       loadSidebar();
-      location.hash = '#/s/' + encodeURIComponent(body.id);
+      if (host.isConnected) location.hash = '#/s/' + encodeURIComponent(body.id);
     } catch (ex) {
       errEl.textContent = String(ex.message || ex);
-      errEl.style.display = '';
-      sendBtn.disabled = false;
-      sendBtn.textContent = 'send';
+      errEl.hidden = false;
+      form.removeAttribute('aria-busy');
+      sendBtn.setAttribute('aria-label', 'Start session');
+      updateSubmit();
     }
-  };
-
-  sendBtn.addEventListener('click', submit);
-  promptEl.addEventListener('keydown', (e) => {
+  });
+  promptEl.addEventListener('keydown', e => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
-      submit();
+      form.requestSubmit();
     }
   });
 }
@@ -382,25 +528,29 @@ function composerMarkup(sess, readOnly) {
   return `
         <div class="composer">
           <div id="attach-chips" class="attach-chips" hidden></div>
-          <textarea id="prompt" rows="1" placeholder="message…"></textarea>
+          <textarea id="prompt" rows="1" aria-label="Message" placeholder="Message this session…"></textarea>
           <div class="composer-bar">
             <div class="composer-tools">
-              <button id="upload-btn" class="upload-btn" type="button" title="upload file" aria-label="upload file">+</button>
+              <button id="upload-btn" class="upload-btn" type="button" title="Attach a file" aria-label="Attach a file">
+                <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>
+              </button>
               <input id="upload-input" type="file" hidden>
               <button id="auto-approve-toggle" class="auto-approve-toggle" type="button"
                 aria-pressed="${sess.auto_approve ? 'true' : 'false'}"
-                title="ask: confirm each tool call · auto: run them automatically">
-                <span class="t-icon">ϟ</span><span class="t-full">approve:</span><span class="toggle-val">${sess.auto_approve ? 'auto' : 'ask'}</span>
+                aria-label="Auto-approve tool calls" title="Auto-approve tool calls">
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.7 13 4v4c0 2.5-2.5 4.5-5 6.1C5.5 12.5 3 10.5 3 8V4zM5.8 7.8l1.4 1.4 3-3"/></svg>
+                <span class="toggle-val">${sess.auto_approve ? 'Auto' : 'Ask'}</span>
               </button>
               <button id="term-toggle" class="term-toggle" type="button" aria-pressed="${sess.terminal_open ? 'mixed' : 'false'}"
                 ${sess.terminal_available ? '' : 'disabled'}
+                aria-label="Terminal"
                 title="${sess.terminal_available ? 'show or hide this session’s shell — hiding keeps it running; type exit in the shell to end it' : 'terminal unavailable: tmux is not installed'}">
-                <span class="t-icon">&gt;_</span><span class="t-full">terminal:</span><span class="toggle-val">${sess.terminal_open ? 'bg' : 'off'}</span>
+                <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.6" y="2.8" width="12.8" height="10.4" rx="2"/><path d="m4.5 5.8 2 2-2 2M8.5 9.8H11"/></svg>
               </button>
             </div>
             <div class="composer-send">
               <div class="model-select-wrap">
-                <button id="model-summary" class="model-summary" type="button" title="model &amp; effort settings" aria-expanded="false"></button>
+                <button id="model-summary" class="model-summary" type="button" title="Model and effort settings" aria-expanded="false" hidden></button>
                 <div id="settings-pop" class="settings-pop" hidden>
                   <div class="settings-row" id="settings-row-model"><span class="settings-label">model</span><span id="model-mount" class="model-mount"></span></div>
                   <div class="settings-row" id="settings-row-effort" hidden><span class="settings-label">effort</span><span id="effort-mount" class="model-mount"></span></div>
@@ -419,6 +569,18 @@ function composerMarkup(sess, readOnly) {
 
 // ---------- Detail view ----------
 
+function setupTranscript(sess) {
+  const chat = document.getElementById('chat-scroll');
+  chat.dataset.cwd = sess.cwd || '';
+  chat.tabIndex = -1;
+  hiddenChatPosition = null;
+  refreshOutline = setupOutline(chat);
+  setupChatWidth(chat.parentElement);
+  setupFilesPanel(sess.id, sess.cwd);
+  setupViewToggle();
+  applyViewMode();
+}
+
 export async function showDetail(id) {
   const epoch = ++detailEpoch;
   closeES();
@@ -429,6 +591,7 @@ export async function showDetail(id) {
   setCurrentDraftKey('s:' + id);
   lastTranscriptSig = '';
   renderedTurns = [];
+  stopThinkTimer();
   liveTurn = null;
   liveTurnDirty = false;
   sessionTurns = [];
@@ -451,7 +614,7 @@ export async function showDetail(id) {
     root.innerHTML = '<div class="err">' + esc(String(e)) + '</div>';
     return;
   }
-  if (epoch !== detailEpoch) return; // a newer mount superseded us mid-fetch
+  if (epoch !== detailEpoch || currentDetailId !== id) return;
 
   // Show title / cwd / short id in the page header subtitle so it stays
   // visible while transcript / response sections scroll. Mirrors how main
@@ -465,13 +628,11 @@ export async function showDetail(id) {
   if (sess.is_subagent) {
     root.innerHTML = `
       <div class="detail-row">
-      <div class="detail-col"><div id="chat-scroll" class="chat-area"></div><div id="traj-root" class="traj-root" hidden></div></div>
+      <div class="detail-col"><div id="chat-scroll" class="chat-area session-transcript" data-backend="${esc(sess.backend || '')}"></div><div id="traj-root" class="traj-root" hidden></div></div>
       <aside id="files-panel" class="files-panel" hidden></aside>
       </div>
     `;
-    setupFilesPanel(id, sess.cwd);
-    setupViewToggle();
-    applyViewMode();
+    setupTranscript(sess);
     openSubagentEventStream(id);
     await loadTranscript(id);
     return;
@@ -480,15 +641,26 @@ export async function showDetail(id) {
   root.innerHTML = `
     <div class="detail-row">
     <div class="detail-col">
-    <div id="chat-scroll" class="chat-area">
-      <section class="send-anchor">
-        <div id="session-bar" class="session-bar" hidden>
-          <span id="session-bar-stats" class="session-bar-stats"></span>
-          <div class="session-bar-usage-wrap">
-            <button id="session-bar-usage" class="session-bar-usage" type="button"
-              aria-expanded="false" aria-controls="session-bar-usage-detail"
-              title="session token usage; show cache breakdown"></button>
-            <div id="session-bar-usage-detail" class="session-bar-usage-detail" hidden></div>
+    <div id="chat-scroll" class="chat-area session-transcript" data-backend="${esc(sess.backend || '')}" tabindex="-1" role="region" aria-label="Conversation"></div>
+    <div id="traj-root" class="traj-root" hidden></div>
+      <section class="send-anchor session-dock">
+        <button class="jump-latest" type="button" hidden>
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v9m-4-4 4 4 4-4"/></svg>
+          Latest
+        </button>
+        <div class="composer-context">
+          ${readOnly ? '' : `<div id="session-activity" class="session-activity" data-running="${sess.status === 'running' || sess.status === 'awaiting_permission'}">
+            <span class="session-activity-running" role="status">Agent working</span>
+            <span class="session-activity-review" role="status">Approval required</span>
+          </div>`}
+          <div id="session-bar" class="session-bar" hidden>
+            <span id="session-bar-stats" class="session-bar-stats"></span>
+            <div class="session-bar-usage-wrap">
+              <button id="session-bar-usage" class="session-bar-usage" type="button"
+                aria-expanded="false" aria-controls="session-bar-usage-detail"
+                title="Session token usage and cache breakdown"></button>
+              <div id="session-bar-usage-detail" class="session-bar-usage-detail" hidden></div>
+            </div>
           </div>
         </div>
         ${composerMarkup(sess, readOnly)}
@@ -529,15 +701,11 @@ export async function showDetail(id) {
         </div>
       </section>
     </div>
-    <div id="traj-root" class="traj-root" hidden></div>
-    </div>
     <aside id="files-panel" class="files-panel" hidden></aside>
     </div>
   `;
 
-  setupFilesPanel(id, sess.cwd);
-  setupViewToggle();
-  applyViewMode();
+  setupTranscript(sess);
 
   await loadTranscript(id);
   if (epoch !== detailEpoch) return; // superseded before we wired the streams
@@ -583,7 +751,8 @@ export async function showDetail(id) {
         const label = sessionModel.getDisplayLabel ? sessionModel.getDisplayLabel() : '';
         const effort = effectiveEffort();
         const text = label + (effort ? ' · ' + effort : '');
-        summaryEl.textContent = text || 'model';
+        summaryEl.textContent = text || 'Model';
+        summaryEl.hidden = false;
       };
       let catalogChoices = [];
       let restingName = (sess.runtime && sess.runtime.model) || '';
@@ -663,9 +832,7 @@ export async function showDetail(id) {
         if (restingId) {
           restingName = displayNameOf(restingId) || restingName || restingId;
         } else if (!restingName) {
-          const def = (data.defaults || {})[sess.backend] || '';
-          restingId = def || ((sess.backend === 'codex' && catalogChoices.length && catalogChoices[0].id !== 'default')
-            ? catalogChoices[0].id : '');
+          restingId = defaultModelId(sess.backend, catalogChoices, data.defaults);
           restingName = displayNameOf(restingId) || restingId || '';
         }
         // The dropdown is an OVERRIDE control: its resting state follows the
@@ -707,6 +874,15 @@ export async function showDetail(id) {
   }
 
   const chatEl = document.getElementById('chat-scroll');
+  const column = chatEl.parentElement;
+  const latest = column.querySelector('.jump-latest');
+  chatEl.addEventListener('scroll', () => {
+    latest.hidden = chatEl.scrollHeight - chatEl.clientHeight - chatEl.scrollTop < 8;
+  }, { passive: true });
+  latest.addEventListener('click', () => {
+    chatEl.scrollTop = chatEl.scrollHeight;
+    chatEl.focus({ preventScroll: true });
+  });
   const promptEl = document.getElementById('prompt');
   const sendBtn = document.getElementById('send');
   const usageBtn = document.getElementById('session-usage');
@@ -758,7 +934,7 @@ export async function showDetail(id) {
         });
         if (!res.ok) throw new Error('HTTP ' + res.status);
         autoBtn.setAttribute('aria-pressed', next ? 'true' : 'false');
-        autoBtn.querySelector('.toggle-val').textContent = next ? 'auto' : 'ask';
+        autoBtn.querySelector('.toggle-val').textContent = next ? 'Auto' : 'Ask';
         loadSidebar(); // refresh sidebar marker immediately
       } catch (e) {
         appendChatMessage({ role: 'error', content: 'auto-approve toggle failed: ' + String(e), ts: new Date().toISOString() });
@@ -780,14 +956,14 @@ export async function showDetail(id) {
   const TERM_ROW_PX = 16.25; // .term-grid 13px × line-height 1.25 (keep in sync with CSS)
   // The screen takes a little under half the chat viewport; the command and
   // key rows bring the complete terminal panel to roughly half-height.
-  const onRows = () => Math.max(4, Math.floor(chatEl.clientHeight * 0.38 / TERM_ROW_PX));
+  const onRows = () => Math.max(4, Math.floor(column.clientHeight * 0.38 / TERM_ROW_PX));
   const paintTermToggle = () => {
     if (!termToggle) return;
     const state = panelShown ? 'on' : (shellAlive ? 'bg' : 'off');
     termToggle.setAttribute('aria-pressed', state === 'on' ? 'true' : (state === 'bg' ? 'mixed' : 'false'));
-    termToggle.querySelector('.toggle-val').textContent = state;
   };
   const renderTerminal = () => {
+    const stick = isNearBottom(chatEl);
     paintTermToggle();
     if (!panelShown) {
       if (termPanel) termPanel.hidden = true;
@@ -838,7 +1014,7 @@ export async function showDetail(id) {
       });
       termStream = stream;
     }
-    if (isNearBottom(chatEl)) chatEl.scrollTop = chatEl.scrollHeight;
+    if (stick) chatEl.scrollTop = chatEl.scrollHeight;
   };
   if (termToggle && termPanel) {
     termToggle.addEventListener('click', async () => {
@@ -1098,15 +1274,20 @@ export async function showDetail(id) {
   let actionPending = null; // null | send | cancel
   let sendAccepted = false;
   let sendLifecycleObserved = false;
+  const activity = document.getElementById('session-activity');
   const renderAction = () => {
+    if (activity) activity.dataset.running = String(detailStreaming);
     if (!promptEl || !sendBtn) return; // read-only: no composer to paint
     const hasText = promptEl.value.trim() !== '';
     const stop = (detailStreaming || actionPending) && !hasText;
-    sendBtn.classList.toggle('stop', stop);
-    sendBtn.innerHTML = stop ? STOP_ICON : SEND_ICON;
-    sendBtn.title = stop ? 'stop the current turn' : 'send';
-    sendBtn.setAttribute('aria-label', sendBtn.title);
-    sendBtn.disabled = actionPending !== null;
+    const label = stop ? 'Stop the current turn' : 'Send';
+    if (sendBtn.title !== label) {
+      sendBtn.classList.toggle('stop', stop);
+      sendBtn.innerHTML = stop ? STOP_ICON : SEND_ICON;
+      sendBtn.title = label;
+      sendBtn.setAttribute('aria-label', label);
+    }
+    sendBtn.disabled = actionPending !== null || (!hasText && !stop);
   };
 
   const confirmRunningAction = () => {
@@ -1217,8 +1398,7 @@ export async function showDetail(id) {
       }
     });
     setupPasteImage(promptEl, id);
-
-    promptEl.focus();
+    focusOnDesktop(promptEl);
   }
 }
 
@@ -1263,6 +1443,8 @@ function openEventStream(id, chatEl, renderAction, confirmRunningAction) {
   const setLoadEarlierDisabled = (v) => {
     const b = document.querySelector('#chat-scroll > .load-earlier');
     if (b) b.disabled = v;
+    const other = document.querySelector('.outline-earlier');
+    if (other) other.disabled = v;
   };
   const onIdle = () => {
     detailStreaming = false;
@@ -1284,14 +1466,8 @@ function openEventStream(id, chatEl, renderAction, confirmRunningAction) {
   // session flipping to running and subprocess.started being published).
   const beginTurn = () => {
     if (liveTurn) return; // already tracking a turn
-    const lt = ensureLiveTurn();
-    if (lt) setRoleText(lt.node, 'thinking…');
+    ensureLiveTurn();
     onRunning();
-  };
-
-  const setRoleText = (el, text) => {
-    const roleEl = el && el.querySelector('.role');
-    if (roleEl && roleEl.firstChild) roleEl.firstChild.textContent = text;
   };
 
   const handlers = {
@@ -1335,7 +1511,7 @@ function openEventStream(id, chatEl, renderAction, confirmRunningAction) {
     },
     'turn.status': (d) => {
       if (!liveTurn) beginTurn();
-      if (liveTurn && d && d.status === 'thinking') setRoleText(liveTurn.node, 'thinking…');
+      if (liveTurn && d && d.status === 'thinking') showThinking(liveTurn.node);
     },
     // The canonical user prompt hit the jsonl. Adopt our optimistic echo
     // (stamp the persisted ts, commit it). No echo means the prompt came
@@ -1402,7 +1578,8 @@ function openEventStream(id, chatEl, renderAction, confirmRunningAction) {
         // full fetch should clear it. Streamed parts stay visible above the
         // error text until then (they're canonical in the jsonl anyway).
         liveTurn.node.className = 'chat-message error optimistic';
-        setRoleText(liveTurn.node, 'error');
+        stopThinking(liveTurn.node);
+        liveTurn.node.querySelector('.role-label').textContent = 'Error';
         const div = document.createElement('div');
         div.className = 'content';
         div.dataset.raw = msg;
@@ -1590,7 +1767,7 @@ export async function showMainChat(id) {
     }
   });
   setupPasteImage(promptEl, id);
-  promptEl.focus();
+  focusOnDesktop(promptEl);
 }
 
 function renderSessionSubtitle(sess) {
@@ -1643,24 +1820,30 @@ registerRefreshSubtitle(refreshSubtitle);
 
 // ----- live turn (streamed parts) -----
 
-// thinking… elapsed-time ticker: updates the live bubble's role label every
-// second while the turn is still in its pre-output phase. Self-stops the
-// moment the role flips to 'assistant' (first part arrived) or the turn ends.
 let thinkTimer = null;
-function startThinkTimer(node) {
+function showThinking(node) {
+  const role = node.querySelector('.role');
+  if (role.querySelector('.turn-progress')) return;
+  const progress = document.createElement('span');
+  progress.className = 'turn-progress';
+  progress.textContent = 'Thinking';
+  role.append(progress);
   stopThinkTimer();
   const t0 = Date.now();
   thinkTimer = setInterval(() => {
-    const roleEl = node && node.querySelector('.role');
-    if (!roleEl || !roleEl.firstChild || !String(roleEl.firstChild.textContent).startsWith('thinking')) {
+    if (!progress.isConnected) {
       stopThinkTimer();
       return;
     }
-    roleEl.firstChild.textContent = `thinking… ${Math.floor((Date.now() - t0) / 1000)}s`;
+    progress.textContent = `Thinking · ${Math.floor((Date.now() - t0) / 1000)}s`;
   }, 1000);
 }
 function stopThinkTimer() {
   if (thinkTimer) { clearInterval(thinkTimer); thinkTimer = null; }
+}
+function stopThinking(node) {
+  node.querySelector('.turn-progress')?.remove();
+  stopThinkTimer();
 }
 
 // ensureLiveTurn stands up the optimistic assistant bubble the streamed parts
@@ -1668,11 +1851,11 @@ function stopThinkTimer() {
 // so it matches the structure of a committed turn.
 function ensureLiveTurn() {
   if (liveTurn) return liveTurn;
-  const node = appendChatMessage({ role: 'assistant', parts: [] });
+  const node = appendChatMessage({ role: 'assistant', parts: [], _live: true });
   if (!node) return null;
   node.classList.add('optimistic');
   liveTurn = { node, parts: [], partNodes: [], ts: '', preview: null, previewText: '', previewRAF: 0, acceptDeltas: true };
-  startThinkTimer(node);
+  showThinking(node);
   return liveTurn;
 }
 
@@ -1684,8 +1867,7 @@ function appendLiveDelta(d) {
   const lt = ensureLiveTurn();
   if (!lt) return;
   if (!lt.acceptDeltas) return;
-  const roleEl = lt.node.querySelector('.role');
-  if (roleEl && roleEl.firstChild) roleEl.firstChild.textContent = 'assistant';
+  stopThinking(lt.node);
   if (!lt.preview) {
     lt.preview = document.createElement('div');
     lt.preview.className = 'content stream-preview';
@@ -1696,10 +1878,11 @@ function appendLiveDelta(d) {
   lt.previewRAF = requestAnimationFrame(() => {
     lt.previewRAF = 0;
     if (!lt.preview) return;
+    const chat = document.getElementById('chat-scroll');
+    const stick = chat && isNearBottom(chat);
     lt.preview.dataset.raw = lt.previewText;
     lt.preview.innerHTML = renderMarkdown(lt.previewText);
-    const chat = document.getElementById('chat-scroll');
-    if (chat && isNearBottom(chat)) chat.scrollTop = chat.scrollHeight;
+    if (stick) chat.scrollTop = chat.scrollHeight;
   });
 }
 
@@ -1716,10 +1899,10 @@ function appendLivePart(d) {
   // Pi emits pending tool cards before results; enrich the matching card even
   // when parallel calls finish out of order instead of rendering a duplicate.
   let enrichIndex = -1;
-  if (p.type === 'tool' && p.content) {
+  if (p.type === 'tool' && (p.content || p.failed)) {
     for (let i = lt.parts.length - 1; i >= 0; i--) {
       const prev = lt.parts[i];
-      if (prev.type === 'tool' && !prev.content &&
+      if (prev.type === 'tool' && !prev.content && !prev.failed &&
           prev.toolName === p.toolName && prev.toolTarget === p.toolTarget) {
         enrichIndex = i;
         break;
@@ -1737,8 +1920,14 @@ function appendLivePart(d) {
     const roleEl = lt.node.querySelector('.role');
     if (roleEl) roleEl.title = d.model;
   }
-  const roleEl = lt.node.querySelector('.role');
-  if (roleEl && roleEl.firstChild) roleEl.firstChild.textContent = 'assistant';
+  stopThinking(lt.node);
+  if (p.type === 'thinking' && lt.preview) {
+    cancelAnimationFrame(lt.previewRAF);
+    lt.previewRAF = 0;
+    lt.preview.remove();
+    lt.preview = null;
+    lt.previewText = '';
+  }
   if (p.type !== 'tool' && lt.preview) {
     if (lt.previewRAF) cancelAnimationFrame(lt.previewRAF);
     lt.previewRAF = 0;
@@ -1749,6 +1938,7 @@ function appendLivePart(d) {
     lt.preview = null;
     lt.previewText = '';
     lt.acceptDeltas = false; // discard this item's protocol tail after JSONL lands
+    if (stick) chat.scrollTop = chat.scrollHeight;
     return;
   }
   if (p.type === 'tool') {
@@ -1759,19 +1949,21 @@ function appendLivePart(d) {
   }
   const tmpl = document.createElement('template');
   tmpl.innerHTML = p.type === 'tool'
-    ? renderToolPart(p)
+    ? renderToolPart(p, true)
     : p.type === 'thinking'
       ? renderThinkingPart(p, true)
-      : `<div class="content" data-raw="${esc(p.content || '')}">${renderMarkdown(p.content || '')}</div>`;
+      : renderTranscriptBody(p.content);
   const partNode = tmpl.content.firstElementChild;
   if (enrichTool && lt.partNodes.length) {
     const oldNode = lt.partNodes[enrichIndex];
+    if (oldNode.open && partNode.matches('details')) partNode.open = true;
     oldNode.replaceWith(partNode);
     lt.partNodes[enrichIndex] = partNode;
   } else {
     lt.node.appendChild(partNode);
     lt.partNodes.push(partNode);
   }
+  if (p.type === 'tool' || p.type === 'thinking') updateTurnActivity(lt.node, lt.parts, chat, true);
   if (stick && chat) chat.scrollTop = chat.scrollHeight;
 }
 
@@ -1807,13 +1999,14 @@ function finalizeTurn(id, d) {
   // from the jsonl, so the key matches a later transcript fetch exactly);
   // fall back to the first part's ts.
   const ts = (d && d.assistant_ts) || lt.ts;
+  const chat = lt.node.parentElement;
+  const stick = chat && isNearBottom(chat);
+  stopThinking(lt.node);
   updateMessageTs(lt.node, ts);
-  // The promote path renders no fork control of its own; arm it from the
-  // exit payload's fork point (a transcript refetch would deliver the same).
-  if (d && d.assistant_uuid && !lt.node.querySelector('.turn-fork')) {
-    lt.node.insertAdjacentHTML('beforeend', forkBtnHTML(d.assistant_uuid));
-  }
   lt.node.classList.remove('optimistic');
+  updateTurnActivity(lt.node, lt.parts, chat);
+  lt.node.insertAdjacentHTML('beforeend', turnFooterHTML({ uuid: d && d.assistant_uuid }));
+  if (stick) chat.scrollTop = chat.scrollHeight;
   renderedTurns.push({ key: turnKey({ role: 'assistant', ts, parts: lt.parts }), node: lt.node });
   transcriptTotal++;
   // The exit payload carries no usage, so the pill picks this turn's tokens
@@ -1890,8 +2083,7 @@ async function refreshTailUsage(id) {
 // fingerprint. Used to recognize a promoted turn whose ts (from the exit
 // payload) diverged from the canonical jsonl ts.
 function turnFingerprint(t) {
-  const key = turnKey(t);
-  return key.slice(0, key.indexOf('\x00')) + key.slice(key.indexOf('\x00', key.indexOf('\x00') + 1));
+  return turnKey({role: t.role, parts: t.parts, content: t.content});
 }
 
 // stampTurnMeta adds the tok/duration footer segment to an already-rendered
@@ -1900,20 +2092,21 @@ function turnFingerprint(t) {
 function stampTurnMeta(key, t) {
   const r = renderedTurns.find(rt => rt.key === key);
   if (!r || !r.node.isConnected) return;
-  const roleEl = r.node.querySelector('.role');
-  if (!roleEl || roleEl.querySelector('.turn-meta')) return;
+  const footer = r.node.querySelector('.turn-footer');
+  if (!footer || footer.querySelector('.turn-meta')) return;
   const meta = turnMetaHTML(t);
-  if (meta) roleEl.insertAdjacentHTML('beforeend', meta);
+  if (meta) footer.insertAdjacentHTML('beforeend', meta);
 }
 
-async function loadTranscript(id, opts) {
-  opts = opts || {};
+async function loadTranscript(id) {
+  const epoch = detailEpoch;
+  const limit = transcriptLimit;
   try {
     const res = await fetch('/api/sessions/' + encodeURIComponent(id) + '/transcript?limit=' + transcriptLimit);
     if (!res.ok) return;
     const turns = (await res.json()) || [];
     // A late re-fetch must not render into a view the user already left.
-    if (id !== currentDetailId) return;
+    if (id !== currentDetailId || epoch !== detailEpoch || limit !== transcriptLimit || detailStreaming) return;
     const total = parseInt(res.headers.get('X-Transcript-Total') || '', 10);
     transcriptTotal = Number.isFinite(total) ? total : turns.length;
     // Transcripts are append-only, so a change shows up as a longer list or a
@@ -1927,7 +2120,7 @@ async function loadTranscript(id, opts) {
     // so the next call retries this state instead of skipping it forever.
     if (!el) return;
     // Capture stick-to-bottom intent before any mutation changes the geometry.
-    const wasAtBottom = isNearBottom(el);
+    const position = readingPosition(el);
     // Drop the loading stub and any optimistic bubbles (the in-flight turn's
     // user/assistant placeholders) — they're about to be represented by their
     // canonical turns from this fetch.
@@ -1949,10 +2142,8 @@ async function loadTranscript(id, opts) {
       const empty = document.createElement('div');
       empty.className = 'chat-loading muted';
       empty.style.padding = '0.5rem';
-      empty.textContent = 'no past turns yet';
-      const sendAnchor = el.querySelector(':scope > .send-anchor');
-      if (sendAnchor) el.insertBefore(empty, sendAnchor);
-      else el.appendChild(empty);
+      empty.textContent = 'No messages yet';
+      el.appendChild(empty);
       lastTranscriptSig = sig;
       sessionTurns = turns;
       updateSessionBar();
@@ -1960,40 +2151,35 @@ async function loadTranscript(id, opts) {
       scheduleTrajRender();
       return;
     }
-    // Reconcile against what's already rendered. Transcripts are append-only,
-    // so the new list shares a prefix with the old; keep that prefix's DOM
-    // untouched and only append (or, if the tail diverged, replace the tail).
-    const newKeys = turns.map(turnKey);
-    let lcp = 0;
-    while (lcp < renderedTurns.length && lcp < newKeys.length && renderedTurns[lcp].key === newKeys[lcp]) lcp++;
-    // Drop the diverged tail (last turn finalized, or the window slid past the
-    // front), then append everything past the common prefix.
-    for (let i = lcp; i < renderedTurns.length; i++) renderedTurns[i].node.remove();
-    renderedTurns.length = lcp;
+    // Reuse a message even when its index shifts after loading history.
+    // Duplicate texts/timestamps occur in imports, so consume matches in order.
+    const existing = new Map();
+    for (const item of renderedTurns) {
+      if (!existing.has(item.key)) existing.set(item.key, []);
+      existing.get(item.key).push(item);
+    }
+    let cursor = el.querySelector(':scope > .chat-message');
     setSuppressAppendScroll(true);
     try {
-      for (let i = lcp; i < turns.length; i++) {
-        const node = appendChatMessage(turns[i]);
-        if (node) renderedTurns.push({ key: newKeys[i], node });
+      renderedTurns = turns.map(turn => {
+        const key = turnKey(turn);
+        const entry = existing.get(key)?.shift() || {key, node: appendChatMessage(turn)};
+        if (entry.node === cursor) cursor = cursor.nextElementSibling;
+        else if (cursor) el.insertBefore(entry.node, cursor);
+        return entry;
+      });
+      for (const remaining of existing.values()) {
+        for (const item of remaining) item.node.remove();
       }
     } finally {
-      setSuppressAppendScroll(false); // never leave it stuck, or future appends won't scroll
+      setSuppressAppendScroll(false);
     }
-    if (opts.anchorHeight != null) {
-      // "Load earlier" prepended older turns above the viewport: restore the
-      // prior position by the height the prepended content added, so the reader
-      // stays on what they were reading.
-      el.scrollTop = opts.anchorTop + (el.scrollHeight - opts.anchorHeight);
-    } else if (wasAtBottom) {
-      // Only follow new turns to the bottom if the reader was already there.
-      el.scrollTop = el.scrollHeight;
-    }
-    // Mark this state rendered only now — a successful render — so any earlier
-    // bail-out leaves the signature stale and the next call retries.
+    // Update the dock before measuring the remaining transcript viewport.
     lastTranscriptSig = sig;
     sessionTurns = turns;
     updateSessionBar();
     updateLoadEarlier(id);
+    restoreReadingPosition(el, position);
     scheduleTrajRender();
   } catch {/* ignore — lastTranscriptSig stays put, so the next call retries */}
 }
@@ -2033,6 +2219,7 @@ function formatTokenCount(n) {
 // waiting for the next transcript fetch.
 function noteLiveTurn(t) {
   sessionTurns.push(t);
+  if (t.role === 'user') refreshOutline();
   updateSessionBar();
   scheduleTrajRender();
 }
@@ -2078,7 +2265,7 @@ function updateSessionBar() {
   const total = input + output + cacheRead + cacheWrite;
   if (total <= 0) { bar.hidden = true; return; }
   bar.hidden = false;
-  let stats = turns + ' turns ' + steps + ' steps';
+  let stats = `${turns} ${turns === 1 ? 'turn' : 'turns'} · ${steps} ${steps === 1 ? 'step' : 'steps'}`;
   const secs = activeMs / 1000;
   if (secs > 0 && output > 0) stats += ' · ' + formatTokens(Math.round(output / secs)) + ' tok/s';
   document.getElementById('session-bar-stats').textContent = stats;
@@ -2104,11 +2291,16 @@ function updateSessionBar() {
 // when the server holds older turns beyond the current window, and removes it
 // once the whole history is loaded. Disabled mid-turn (the window is shifting).
 function updateLoadEarlier(id) {
+  scheduleTrajRender();
   const el = document.getElementById('chat-scroll');
   if (!el) return;
   let btn = el.querySelector(':scope > .load-earlier');
   const more = transcriptTotal > renderedTurns.length;
-  if (!more) { if (btn) btn.remove(); return; }
+  if (!more) {
+    btn?.remove();
+    refreshOutline();
+    return;
+  }
   if (!btn) {
     btn = document.createElement('button');
     btn.className = 'load-earlier';
@@ -2120,6 +2312,7 @@ function updateLoadEarlier(id) {
   }
   btn.disabled = detailStreaming;
   btn.textContent = '↑ load earlier (' + renderedTurns.length + '/' + transcriptTotal + ')';
+  refreshOutline();
 }
 
 // loadEarlier grows the window by a page and re-fetches, anchoring the scroll so
@@ -2129,21 +2322,20 @@ async function loadEarlier(id) {
   const el = document.getElementById('chat-scroll');
   if (!el) return;
   transcriptLimit += TRANSCRIPT_PAGE;
-  const anchorTop = el.scrollTop;
-  const anchorHeight = el.scrollHeight;
   lastTranscriptSig = ''; // window changed — force the reconcile past the gate
-  await loadTranscript(id, { anchorTop, anchorHeight });
+  await loadTranscript(id);
 }
 
 // turnKey identifies a transcript turn for incremental reconcile. For user turns
 // it uses content; for assistant turns it fingerprints the parts array.
 function turnKey(t) {
   if (t.parts && t.parts.length) {
-    const fp = t.parts.map(p => (p.type || '') + (p.toolName || '') + (p.content || '').length).join('|');
-    return (t.role || '') + '\x00' + (t.ts || '') + '\x00' + fp;
+    return JSON.stringify([t.role, t.ts, t.parts.map(p => [
+      p.type || '', p.toolName || '', p.toolTarget || '', p.content || '', !!p.failed,
+      p.toolEdits?.map(edit => edit.path),
+    ])]);
   }
-  const c = t.content || '';
-  return (t.role || '') + '\x00' + (t.ts || '') + '\x00' + c.length + '\x00' + c.slice(0, 48);
+  return JSON.stringify([t.role, t.ts, t.content || '']);
 }
 
 // chatMsgKeys tracks which persisted messages are rendered, across the two
@@ -2236,8 +2428,50 @@ document.addEventListener('click', async (e) => {
   }
 });
 
-// Turn copy delegate: copies the turn's thinking + reply text. Same delegate
-// pattern as fork — transcript nodes re-render, so listeners can't attach.
+// Selection is local to one reply block or one read-only preview. Quotes
+// become editable Markdown in the existing draft and never auto-submit.
+const quoteButton = document.createElement('button');
+quoteButton.type = 'button';
+quoteButton.className = 'quote-selection';
+quoteButton.textContent = 'Quote';
+quoteButton.addEventListener('mousedown', e => e.preventDefault());
+function dismissQuote() {
+  quoteButton.onclick = null;
+  quoteButton.remove();
+}
+function updateQuote() {
+  const prompt = document.querySelector('.session-dock #prompt');
+  const selection = window.getSelection();
+  if (!prompt || !selection?.rangeCount || selection.isCollapsed) return dismissQuote();
+  const range = selection.getRangeAt(0);
+  const parent = range.commonAncestorContainer;
+  const block = (parent.nodeType === Node.ELEMENT_NODE ? parent : parent.parentElement)
+    ?.closest('.session-transcript > .assistant > .content');
+  const quote = block ? {text: selection.toString()} : fileQuote(range);
+  if (!quote?.text.trim()) return dismissQuote();
+  const rect = range.getBoundingClientRect();
+  const row = prompt.closest('.detail-row');
+  if (quoteButton.parentElement !== row) row.append(quoteButton);
+  quoteButton.style.left = Math.max(8, Math.min(innerWidth - quoteButton.offsetWidth - 8,
+    rect.left + (rect.width - quoteButton.offsetWidth) / 2)) + 'px';
+  quoteButton.style.top = Math.max(8, rect.top - quoteButton.offsetHeight - 6) + 'px';
+  quoteButton.onclick = () => {
+    const quoted = quote.text.replace(/\r\n?/g, '\n').replace(/^/gm, '> ');
+    const start = prompt.value.length;
+    prompt.setRangeText((start ? '\n\n' : '') + quoted + '\n\n', start, start, 'end');
+    prompt.dispatchEvent(new Event('input', {bubbles: true}));
+    quote.onQuote?.();
+    selection.removeAllRanges();
+    dismissQuote();
+    prompt.focus({preventScroll: true});
+    prompt.scrollTop = prompt.scrollHeight;
+  };
+}
+document.addEventListener('selectionchange', updateQuote);
+document.addEventListener('scroll', dismissQuote, true);
+window.addEventListener('hashchange', dismissQuote);
+
+// The reply and process outputs have independent copy actions.
 document.addEventListener('click', (e) => {
   const btn = e.target.closest('.turn-copy');
   if (!btn) return;
@@ -2266,28 +2500,6 @@ document.addEventListener('click', (e) => {
     setTimeout(() => btn.classList.remove('copied'), 1200);
   });
 });
-
-// navigator.clipboard needs a secure context; plain-HTTP deployments (e.g. a
-// raw tailnet IP) fall back to execCommand. Both require a user gesture.
-function copyText(s) {
-  if (navigator.clipboard && window.isSecureContext) {
-    return navigator.clipboard.writeText(s).then(() => true, () => legacyCopy(s));
-  }
-  return Promise.resolve(legacyCopy(s));
-}
-
-function legacyCopy(s) {
-  const ta = document.createElement('textarea');
-  ta.value = s;
-  ta.style.position = 'fixed';
-  ta.style.opacity = '0';
-  document.body.appendChild(ta);
-  ta.select();
-  let ok = false;
-  try { ok = document.execCommand('copy'); } catch (_) {}
-  ta.remove();
-  return ok;
-}
 
 function setupPasteImage(el, sessionId) {
   if (!el || !sessionId) return;

@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"compress/gzip"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
@@ -12,6 +13,38 @@ import (
 	"testing"
 	"time"
 )
+
+func TestHandleConfigRequiresCompleteComponentBundle(t *testing.T) {
+	dir := t.TempDir()
+	s := &Server{uiDir: dir}
+	check := func(want bool) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		s.handleConfig(rec, httptest.NewRequest(http.MethodGet, "/api/config", nil))
+		var config struct {
+			ComponentUI bool `json:"component_ui"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &config); err != nil {
+			t.Fatal(err)
+		}
+		if config.ComponentUI != want {
+			t.Fatalf("component_ui = %v, want %v", config.ComponentUI, want)
+		}
+	}
+	check(false)
+	bundleDir := filepath.Join(dir, "components")
+	if err := os.Mkdir(bundleDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "workspace.js"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check(false)
+	if err := os.WriteFile(filepath.Join(bundleDir, "workspace.css"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+}
 
 func TestHandleTheme(t *testing.T) {
 	t.Run("configured file", func(t *testing.T) {
