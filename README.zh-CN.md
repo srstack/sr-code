@@ -25,8 +25,6 @@ make build
 
 从 `usher` 升级时，请更新已有服务的程序路径，保留原来的启动参数，尤其是 `--data-dir`。如果改用新服务，请先停止占用同一端口的旧服务。
 
-使用 Kimi Code 2.x 时，把最后一行换成 `./srcode serve --kimi kimi`。
-
 1. 打开 [SR Code](http://127.0.0.1:7777)，点击 **New session**，或在 **Workspaces** 里继续已有会话。
 2. 选择主机上的项目目录、Agent 和模型。模型支持时，还可以选择推理强度。
 3. 发送前检查授权模式。第一条消息可以试试“这个项目的入口在哪里？哪些测试覆盖了它？”
@@ -52,14 +50,16 @@ make build
 
 ## 支持的智能体
 
-SR Code 优先从 Agent 的原生会话记录发现对话。对于 OpenCode 2 和 Antigravity，SR Code 会在数据目录中维护本地对话副本。各个 Agent 提供的模型选择、权限交互、历史记录和额度信息有所不同。
+SR Code 启动时会在服务进程的 `PATH` 中查找各个 Agent。可以用启动参数指定程序路径（例如 `--kimi /opt/bin/kimi`），也可以传入空值禁用对应的 Agent（例如 `--kimi=""`）。运行 `srcode serve --help` 可查看全部参数。
+
+SR Code 优先从 Agent 的原生会话记录发现对话。对于 OpenCode 2 和 Antigravity，SR Code 会在数据目录中维护本地对话副本。找不到 Claude Code、Codex、pi 或 dsh 的可执行文件时，已有记录仍可只读查看，该 Agent 不会出现在 **New session** 中。各个 Agent 提供的模型选择、权限交互、历史记录和额度信息有所不同。
 
 | Agent | 接入方式 |
 | --- | --- |
 | Claude Code | 调用 `claude`，通过流式 JSON 接收输出。从 `~/.claude/projects` 发现会话。 |
 | Codex | 使用 `codex app-server`，读取 `~/.codex/sessions` 及其同级目录 `archived_sessions`。 |
-| Kimi Code 2.x | 通过 `--kimi kimi` 启用，使用 ACP 和 `$KIMI_CODE_HOME/sessions`，默认目录为 `~/.kimi-code/sessions`。 |
-| DeepSeek Harness | 通过 ACP 驱动 `dsh`，读取 `$DSH_HOME/sessions`，默认为 `~/.dsh/sessions`。缺少 CLI 时只读。若会话已在 dsh Web 中打开，请先在那里关闭该会话。 |
+| Kimi Code 2.x | 自动识别支持 `acp` 的 `kimi` 2.x，读取 `$KIMI_CODE_HOME/sessions`，默认目录为 `~/.kimi-code/sessions`。 |
+| DeepSeek Harness | 通过 ACP 驱动 `dsh`，读取 `$DSH_HOME/sessions`，默认为 `~/.dsh/sessions`。若会话已在 dsh Web 中打开，请先在那里关闭该会话。 |
 | OpenCode 2 | 在 PATH 中检测 `opencode2`，通过其后台服务 API 在统一会话界面中交互。 |
 | Antigravity | 在 PATH 中检测 `agy`，通过 ACP 加载和运行会话。 |
 | Kiro | 需要 `kiro-cli` 和 `~/.kiro/sessions`，也可以恢复其 `cli/` 子目录中的旧版会话。 |

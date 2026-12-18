@@ -1513,7 +1513,11 @@ func (r *Router) StartSessionWithApproval(backend, cwd, initialMsg, model string
 func (r *Router) resolveCreateBackend(ctx context.Context, backend, model string) (string, error) {
 	explicitBackend := backend != ""
 	if !explicitBackend {
-		backend = backendForModel(model)
+		if model == "" || model == "default" {
+			backend = r.defaultBackend
+		} else {
+			backend = backendForModel(model)
+		}
 	}
 	be, ok := r.backends[backend]
 	if !ok {

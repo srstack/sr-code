@@ -945,3 +945,16 @@ func TestAgySubscribeDuringDelta(t *testing.T) {
 		}
 	}
 }
+
+func TestNewSessionDefaultSkipsHistoryOnlyClaude(t *testing.T) {
+	r := &Router{
+		defaultBackend: "kimi",
+		backends:       map[string]backend.Backend{"claude": {}, "kimi": {Runtime: routerStubRuntime{}}},
+	}
+	for _, model := range []string{"", "default"} {
+		got, err := r.resolveCreateBackend(t.Context(), "", model)
+		if err != nil || got != "kimi" {
+			t.Fatalf("model %q: backend=%q, err=%v", model, got, err)
+		}
+	}
+}

@@ -34,8 +34,6 @@ Upgrading from `usher`? Update the executable path in your existing service
 and keep the same flags, especially `--data-dir`. Stop the old service before
 starting a new one on the same port.
 
-If you use Kimi Code 2.x, start with `./srcode serve --kimi kimi` in the last step.
-
 1. Open [SR Code](http://127.0.0.1:7777). Choose **New session** or resume a conversation in **Workspaces**.
 2. Select a folder on the host, an agent and a model. Choose reasoning effort when available.
 3. Check the approval mode before sending. Try asking *Which tests cover this project’s main entry point?*
@@ -65,16 +63,23 @@ in its working directory. Hiding it keeps the shell alive. Type `exit` to end it
 
 ## Supported agents
 
+At startup, SR Code looks for agent executables on the service's `PATH`.
+Use an agent flag to specify a different executable (for example,
+`--kimi /opt/bin/kimi`) or pass an empty value to disable that agent
+(`--kimi=""`). Run `srcode serve --help` for all flags.
+
 SR Code discovers native session logs where available. For OpenCode 2 and
 Antigravity it maintains local transcript copies under the data directory.
+If the Claude Code, Codex, pi or dsh executable is missing, existing
+session logs remain readable and the agent is omitted from **New session**.
 Model choices, permissions, history and quota reporting vary by agent.
 
 | Agent | How SR Code connects |
 | --- | --- |
 | Claude Code | `claude` with streaming JSON. Discovers `~/.claude/projects`. |
 | Codex | `codex app-server`. Reads `~/.codex/sessions` and the sibling `archived_sessions` directory. |
-| Kimi Code 2.x | Enable with `--kimi kimi`. Uses ACP and `$KIMI_CODE_HOME/sessions` (default `~/.kimi-code/sessions`). |
-| DeepSeek Harness | Uses `dsh` over ACP and `$DSH_HOME/sessions` (default `~/.dsh/sessions`). Logs are read-only without the CLI. Close the session in dsh Web before driving it here. |
+| Kimi Code 2.x | Detects `kimi` 2.x with the `acp` command. Reads `$KIMI_CODE_HOME/sessions` (default `~/.kimi-code/sessions`). |
+| DeepSeek Harness | Uses `dsh` over ACP and `$DSH_HOME/sessions` (default `~/.dsh/sessions`). Close the session in dsh Web before driving it here. |
 | OpenCode 2 | Detects `opencode2` on PATH and uses its background service API in the shared conversation view. |
 | Antigravity | Detects `agy` on PATH and uses ACP to load and run conversations. |
 | Kiro | Requires `kiro-cli` and `~/.kiro/sessions`. Also resumes legacy sessions under `cli/`. |

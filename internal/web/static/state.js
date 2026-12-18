@@ -107,7 +107,7 @@ export function loadModelCatalogs() {
       })
       .catch(() => {
         modelCatalogPromise = null; // allow a later retry
-        return { backends: [], models: {}, defaults: {} };
+        return { backends: [], models: {}, defaults: {}, unavailable: true };
       });
   }
   return modelCatalogPromise;

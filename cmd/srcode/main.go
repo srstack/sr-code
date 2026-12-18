@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strconv"
@@ -121,22 +120,18 @@ func serve(args []string) error {
 	addr := fs.String("addr", "127.0.0.1:7777", "listen address")
 	projectsDir := fs.String("projects-dir", defaultProjectsDir(), "Claude Code projects directory")
 	dataDir := fs.String("data-dir", defaultDataDir(), "SR Code data directory (XDG_DATA_HOME/usher)")
-	claudeCmd := fs.String("claude", "claude", "path to the claude binary")
-	codexCmd := fs.String("codex", "codex", "path to the codex binary (Codex backend)")
+	commands := agentFlags(fs)
 	codexSessionsDir := fs.String("codex-sessions-dir", defaultCodexSessionsDir(),
-		"Codex rollout sessions directory; the Codex backend auto-enables when it exists")
+		"Codex rollout sessions directory")
 	codexArgs := fs.String("codex-args", "",
 		"extra flags for spawned codex (space-separated). Empty uses codex's own approval "+
 			"policy (SR Code gates whatever codex natively escalates); e.g. \"-c approval_policy=untrusted\" "+
 			"to route most commands through SR Code like Claude.")
-	piCmd := fs.String("pi", defaultPiCmd(), "path to the pi binary (pi backend)")
 	piSessionsDir := fs.String("pi-sessions-dir", defaultPiSessionsDir(),
-		"pi coding-agent sessions directory; the pi backend auto-enables when it exists")
+		"pi coding-agent sessions directory")
 	piArgs := fs.String("pi-args", "", "extra flags for spawned pi RPC workers (space-separated)")
-	openCode2Cmd := fs.String("opencode2", "opencode2", "path to the opencode2 binary (OpenCode 2 backend)")
 	openCode2SessionsDir := fs.String("opencode2-sessions-dir", "",
 		"SR Code OpenCode 2 shadow transcript directory; empty uses <data-dir>/opencode2-sessions")
-	dshCmd := fs.String("dsh", "dsh", "path to the dsh binary (embedded DeepSeek Harness UI); empty disables")
 	dshPort := fs.Int("dsh-port", 7781, "SR Code port for the embedded dsh UI; 0 disables")
 	dshDir := fs.String("dsh-dir", "",
 		"working directory for the embedded dsh child (defaults to the working directory of srcode)")
@@ -145,13 +140,10 @@ func serve(args []string) error {
 	// Accept older service files without starting an OpenCode web child.
 	fs.Int("opencode-web-port", 0, "deprecated, ignored")
 	fs.String("opencode-dir", "", "deprecated, ignored")
-	kiroCmd := fs.String("kiro", "kiro-cli", "path to the kiro-cli binary (Kiro v3 backend)")
 	kiroSessionsDir := fs.String("kiro-sessions-dir", defaultKiroSessionsDir(),
-		"Kiro v3 sessions directory (~/.kiro/sessions); the kiro backend auto-enables when it exists")
-	agyCmd := fs.String("agy", "agy", "path to the agy binary (Antigravity CLI backend)")
+		"Kiro v3 sessions directory (~/.kiro/sessions)")
 	agySessionsDir := fs.String("agy-sessions-dir", "",
 		"SR Code Antigravity shadow transcript directory; empty uses <data-dir>/agy-sessions")
-	kimiCmd := fs.String("kimi", "", "path to Kimi Code 2.x (ACP sessions, quota and optional web UI). Empty disables Kimi Code")
 	kimiPort := fs.Int("kimi-port", 7783, "SR Code port for the embedded Kimi Code UI; 0 disables")
 	permissionMode := fs.String("permission-mode", "default",
 		"--permission-mode passed to claude (default|manual|acceptEdits|bypassPermissions|plan); "+
@@ -221,25 +213,28 @@ func serve(args []string) error {
 		)
 	}
 
-	// Each backend is enabled only when its session dir exists (created once that
-	// CLI has run). usher works with either or both; at least one is required.
-	// defaultBackend (new-session/fallback) prefers Claude.
+	// For existing native histories, a missing CLI leaves the transcript
+	// readable. An explicitly empty command disables the entire integration.
 	sources := []discovery.Source{}
 	backends := map[string]backend.Backend{}
 	quotas := map[string]quota.Provider{}
 	h := hook.New(filepath.Join(*dataDir, "auto-approve.json"))
-	defaultBackend := ""
 	var oc2Sync *opencode.Runtime
 	var agySync *agy.Runtime
 	var kimiRuntime *kimi.Runtime
 
-	if dir := *projectsDir; dir != "" && isDir(dir) {
+	if dir := *projectsDir; commands.claude != "" && isDir(dir) {
 		sources = append(sources, discovery.NewClaudeSource(dir))
-		backends["claude"] = backend.Backend{Runtime: sender.New(*claudeCmd, *permissionMode, dir, *tmuxSocket+"-claude", hookSockPath(*dataDir), *maxLiveSessions, !*disableUsherTools, h, logger), Transcript: transcript.Claude{}, Forker: transcript.ClaudeForker{}, Models: &modelcatalog.Claude{Cmd: *claudeCmd}}
-		defaultBackend = "claude"
-		logger.Info("claude backend enabled", "projects_dir", dir)
+		b := backend.Backend{Transcript: transcript.Claude{}}
+		if cmd := agentPath(commands.claude); cmd != "" {
+			b.Runtime = sender.New(cmd, *permissionMode, dir, *tmuxSocket+"-claude", hookSockPath(*dataDir), *maxLiveSessions, !*disableUsherTools, h, logger)
+			b.Forker = transcript.ClaudeForker{}
+			b.Models = &modelcatalog.Claude{Cmd: cmd}
+		}
+		backends["claude"] = b
+		logger.Info("claude backend enabled", "projects_dir", dir, "interactive", b.Runtime != nil)
 	}
-	if dir := *codexSessionsDir; dir != "" && isDir(dir) {
+	if dir := *codexSessionsDir; commands.codex != "" && isDir(dir) {
 		sources = append(sources, discovery.NewCodexSource(dir))
 		// Codex moves cold rollouts to a sibling archived_sessions tree (same
 		// YYYY/MM/DD layout); scan it as a second root of the same source so
@@ -249,74 +244,69 @@ func serve(args []string) error {
 			sources = append(sources, discovery.NewCodexSource(archived))
 			logger.Info("codex archived sessions enabled", "sessions_dir", archived)
 		}
-		modelsPath := filepath.Join(filepath.Dir(dir), "models_cache.json")
-		codexCfgPath := filepath.Join(filepath.Dir(dir), "config.toml")
-		backends["codex"] = backend.Backend{Runtime: sender.NewCodex(*codexCmd, dir, *tmuxSocket+"-codex", hookSockPath(*dataDir), strings.Fields(*codexArgs), *maxLiveSessions, !*disableUsherTools, h, logger), Transcript: transcript.Codex{}, Forker: transcript.CodexForker{}, Models: &modelcatalog.Codex{Path: modelsPath, ConfigPath: codexCfgPath, Cmd: *codexCmd}}
-		if *codexCmd != "" && commandExists(*codexCmd) {
-			quotas["codex"] = quota.NewCodex(*codexCmd, codexCfgPath)
+		b := backend.Backend{Transcript: transcript.Codex{}}
+		if cmd := agentPath(commands.codex); cmd != "" {
+			modelsPath := filepath.Join(filepath.Dir(dir), "models_cache.json")
+			codexCfgPath := filepath.Join(filepath.Dir(dir), "config.toml")
+			b.Runtime = sender.NewCodex(cmd, dir, *tmuxSocket+"-codex", hookSockPath(*dataDir), strings.Fields(*codexArgs), *maxLiveSessions, !*disableUsherTools, h, logger)
+			b.Forker = transcript.CodexForker{}
+			b.Models = &modelcatalog.Codex{Path: modelsPath, ConfigPath: codexCfgPath, Cmd: cmd}
+			quotas["codex"] = quota.NewCodex(cmd, codexCfgPath)
 		}
-		// codex's per-account model catalog sits next to the sessions dir.
-		if defaultBackend == "" {
-			defaultBackend = "codex"
-		}
-		logger.Info("codex backend enabled", "sessions_dir", dir)
+		backends["codex"] = b
+		logger.Info("codex backend enabled", "sessions_dir", dir, "interactive", b.Runtime != nil)
 	}
-	if dir := *piSessionsDir; dir != "" && isDir(dir) {
+	if dir := *piSessionsDir; commands.pi != "" && isDir(dir) {
 		sources = append(sources, discovery.NewPiSource(dir))
-		extra := strings.Fields(*piArgs)
-		if !*disableUsherTools {
-			if extensionPath, extensionErr := piagent.PrepareUsherExtension(*dataDir); extensionErr != nil {
-				logger.Warn("pi extension: write failed; show_image disabled", "err", extensionErr)
-			} else {
-				extra = append(extra, "--extension", extensionPath)
+		b := backend.Backend{Transcript: piagent.Transcript{}}
+		if cmd := agentPath(commands.pi); cmd != "" {
+			extra := strings.Fields(*piArgs)
+			if !*disableUsherTools {
+				if extensionPath, extensionErr := piagent.PrepareUsherExtension(*dataDir); extensionErr != nil {
+					logger.Warn("pi extension: write failed; show_image disabled", "err", extensionErr)
+				} else {
+					extra = append(extra, "--extension", extensionPath)
+				}
 			}
+			piModels := piagent.Models{Path: filepath.Join(*dataDir, "pi-models.json"), Bin: cmd, SessionsDir: dir, Extra: extra}
+			piRuntime := piagent.NewRuntime(cmd, dir, extra, *maxLiveSessions, piModels, h, logger)
+			b.Runtime, b.Forker, b.Models = piRuntime, piRuntime, piModels
 		}
-		piModels := piagent.Models{Path: filepath.Join(*dataDir, "pi-models.json"), Bin: *piCmd, SessionsDir: dir, Extra: extra}
-		piRuntime := piagent.NewRuntime(*piCmd, dir, extra, *maxLiveSessions, piModels, h, logger)
-		backends["pi"] = backend.Backend{Runtime: piRuntime, Transcript: piagent.Transcript{}, Forker: piRuntime, Models: piModels}
-		if defaultBackend == "" {
-			defaultBackend = "pi"
-		}
-		logger.Info("pi backend enabled", "sessions_dir", dir)
+		backends["pi"] = b
+		logger.Info("pi backend enabled", "sessions_dir", dir, "interactive", b.Runtime != nil)
 	}
 	if *openCode2SessionsDir == "" {
 		*openCode2SessionsDir = filepath.Join(*dataDir, "opencode2-sessions")
 	}
-	if *openCode2Cmd != "" && commandExists(*openCode2Cmd) {
+	if cmd := agentPath(commands.openCode2); cmd != "" {
 		if err := os.MkdirAll(*openCode2SessionsDir, 0o755); err != nil {
 			return fmt.Errorf("create opencode2 sessions dir: %w", err)
 		}
 		sources = append(sources, discovery.NewOpenCode2Source(*openCode2SessionsDir))
-		oc2Runtime := opencode.NewRuntimeV2(*openCode2Cmd, *openCode2SessionsDir, logger)
+		oc2Runtime := opencode.NewRuntimeV2(cmd, *openCode2SessionsDir, logger)
 		// v2 sessions are driven through the background service's HTTP API
 		// rather than `opencode2 run`: the headless run CLI auto-dismisses
 		// question forms and permission requests, while the API keeps them
 		// pending for usher's interaction UI to answer. The run-based runtime
 		// stays for the background sync loop's store helpers.
 		backends["opencode2"] = backend.Backend{
-			Runtime:    opencode.NewAPIRuntime(*openCode2Cmd, *openCode2SessionsDir, oc2Runtime, h, logger),
+			Runtime:    opencode.NewAPIRuntime(cmd, *openCode2SessionsDir, oc2Runtime, h, logger),
 			Transcript: transcript.Claude{},
-			Models:     &modelcatalog.OpenCode{Cmd: *openCode2Cmd},
+			Models:     &modelcatalog.OpenCode{Cmd: cmd},
 		}
 		oc2Sync = oc2Runtime
-		if defaultBackend == "" {
-			defaultBackend = "opencode2"
-		}
 		logger.Info("opencode2 backend enabled", "sessions_dir", *openCode2SessionsDir)
 	}
 
-	if dir := *kiroSessionsDir; dir != "" && isDir(dir) && commandExists(*kiroCmd) {
+	if cmd, dir := agentPath(commands.kiro), *kiroSessionsDir; cmd != "" && isDir(dir) {
 		sources = append(sources, discovery.NewKiroSource(dir))
-		kiroRuntime := kiro.NewRuntime(*kiroCmd, dir, *maxLiveSessions, h, logger)
+		kiroRuntime := kiro.NewRuntime(cmd, dir, *maxLiveSessions, h, logger)
 		backends["kiro"] = backend.Backend{
 			Runtime:    kiroRuntime,
 			Transcript: kiro.Transcript{},
 			Models:     kiroRuntime.Models(),
 		}
-		quotas["kiro"] = quota.NewKiro(*kiroCmd, dir)
-		if defaultBackend == "" {
-			defaultBackend = "kiro"
-		}
+		quotas["kiro"] = quota.NewKiro(cmd, dir)
 		logger.Info("kiro backend enabled", "sessions_dir", dir)
 		// Legacy (v1/v2 engine) sessions live in the flat cli/ store. The CLI
 		// resumes them headlessly without an engine flag (it negotiates v2
@@ -337,26 +327,33 @@ func serve(args []string) error {
 	if *agySessionsDir == "" {
 		*agySessionsDir = filepath.Join(*dataDir, "agy-sessions")
 	}
-	if *agyCmd != "" && commandExists(*agyCmd) {
+	if cmd := agentPath(commands.agy); cmd != "" {
 		if err := os.MkdirAll(*agySessionsDir, 0o755); err != nil {
 			return fmt.Errorf("create agy sessions dir: %w", err)
 		}
 		sources = append(sources, discovery.NewAgySource(*agySessionsDir))
-		agyRuntime := agy.NewRuntime(*agyCmd, *agySessionsDir, *maxLiveSessions, h, logger)
+		agyRuntime := agy.NewRuntime(cmd, *agySessionsDir, *maxLiveSessions, h, logger)
 		agySync = agyRuntime
 		backends["agy"] = backend.Backend{
 			Runtime:    agyRuntime,
 			Transcript: transcript.Claude{},
 			Models:     agyRuntime.Models(),
 		}
-		quotas["agy"] = quota.NewAgy(*agyCmd)
-		if defaultBackend == "" {
-			defaultBackend = "agy"
-		}
+		quotas["agy"] = quota.NewAgy(cmd)
 		logger.Info("agy backend enabled", "sessions_dir", *agySessionsDir)
 	}
 
-	if *kimiCmd != "" && commandExists(*kimiCmd) {
+	kimiPath := agentPath(commands.kimi)
+	if kimiPath != "" {
+		hasWeb, err := probeKimi(context.Background(), kimiPath)
+		if err != nil {
+			logger.Warn("Kimi Code disabled", "path", kimiPath, "err", err)
+			kimiPath = ""
+		} else if !hasWeb {
+			*kimiPort = 0
+		}
+	}
+	if kimiPath != "" {
 		home, err := kimi.Home()
 		if err != nil {
 			return err
@@ -366,35 +363,25 @@ func serve(args []string) error {
 			return fmt.Errorf("create Kimi Code sessions dir: %w", err)
 		}
 		sources = append(sources, discovery.NewKimiSource(dir))
-		kimiRuntime = kimi.NewRuntime(*kimiCmd, h, *maxLiveSessions, logger)
+		kimiRuntime = kimi.NewRuntime(kimiPath, h, *maxLiveSessions, logger)
 		backends["kimi"] = backend.Backend{
 			Runtime:    kimiRuntime,
 			Transcript: kimi.Transcript{},
-			Models:     &modelcatalog.Kimi{Cmd: *kimiCmd, ConfigPath: filepath.Join(home, "config.toml")},
+			Models:     &modelcatalog.Kimi{Cmd: kimiPath, ConfigPath: filepath.Join(home, "config.toml")},
 		}
-		quotas["kimi"] = quota.NewKimi(*kimiCmd)
-		if defaultBackend == "" {
-			defaultBackend = "kimi"
-		}
+		quotas["kimi"] = quota.NewKimi(kimiPath)
 		logger.Info("Kimi Code backend enabled", "sessions_dir", dir)
 	}
 
-	// dsh sessions are driven over ACP (dsh --profile acp) when the dsh binary
-	// is configured; without it the backend stays transcript-only (read-only,
-	// interaction via the embedded DeepSeek Harness UI at #/ui/dsh). Note dsh
-	// sessions are single-writer: one open in the embedded UI can't be driven
-	// here until closed there.
-	if dir := *dshSessionsDir; dir != "" && isDir(dir) {
+	dshPath := agentPath(commands.dsh)
+	if dir := *dshSessionsDir; commands.dsh != "" && isDir(dir) {
 		sources = append(sources, discovery.NewDshSource(dir))
 		b := backend.Backend{Transcript: dsh.Transcript{}}
-		if *dshCmd != "" && commandExists(*dshCmd) {
-			b.Runtime = dsh.NewRuntimeWithMaxLive(*dshCmd, h, *maxLiveSessions, logger)
-			b.Models = &dsh.ModelCatalog{Cmd: *dshCmd}
+		if dshPath != "" {
+			b.Runtime = dsh.NewRuntimeWithMaxLive(dshPath, h, *maxLiveSessions, logger)
+			b.Models = &dsh.ModelCatalog{Cmd: dshPath}
 		}
 		backends["dsh"] = b
-		if defaultBackend == "" {
-			defaultBackend = "dsh"
-		}
 		quotas["dsh"] = quota.NewDeepSeek(*dshDir)
 		logger.Info("dsh sessions enabled", "sessions_dir", dir, "interactive", b.Runtime != nil)
 	}
@@ -428,7 +415,7 @@ func serve(args []string) error {
 		time.Duration(*autoArchiveDays)*24*time.Hour,
 	)
 	term := terminal.New("tmux", *tmuxSocket+"-terminal", *terminalShell, logger)
-	r := router.New(d, backends, defaultBackend, b, h, meta, term)
+	r := router.New(d, backends, preferredBackend(backends), b, h, meta, term)
 
 	mainStore, err := mainchat.NewStore(filepath.Join(*dataDir, "mainchats"))
 	if err != nil {
@@ -481,7 +468,7 @@ func serve(args []string) error {
 	// Their lifetimes are bound to ctx (CommandContext kills them on
 	// shutdown); a missing binary or failed start just skips that embed.
 	var embedMounts []web.EmbedMount
-	specs, mounts := embedSpecs(*dshCmd, *dshPort, *dshDir, *kimiCmd, *kimiPort)
+	specs, mounts := embedSpecs(dshPath, *dshPort, *dshDir, kimiPath, *kimiPort)
 	for i, spec := range specs {
 		proc, err := embed.Start(ctx, spec, logger)
 		if err != nil {
@@ -727,13 +714,16 @@ func defaultDshSessionsDir() string {
 }
 
 func defaultPiCmd() string {
+	if agentPath("pi") != "" {
+		return "pi"
+	}
 	home, err := os.UserHomeDir()
 	if err == nil {
 		// pi's official installer keeps a matching Node runtime beside the CLI.
-		// Prefer it when present so services that do not source ~/.bashrc still
+		// Fall back to it so services that do not source ~/.bashrc still
 		// work, and runtime.go can prepend that bin directory to PATH.
 		installed := filepath.Join(home, ".local", "share", "pi-node", "current", "bin", "pi")
-		if info, statErr := os.Stat(installed); statErr == nil && !info.IsDir() {
+		if agentPath(installed) != "" {
 			return installed
 		}
 	}
@@ -743,15 +733,6 @@ func defaultPiCmd() string {
 func isDir(path string) bool {
 	fi, err := os.Stat(path)
 	return err == nil && fi.IsDir()
-}
-
-func commandExists(cmd string) bool {
-	if strings.ContainsRune(cmd, os.PathSeparator) {
-		info, err := os.Stat(cmd)
-		return err == nil && !info.IsDir() && info.Mode().Perm()&0o111 != 0
-	}
-	_, err := exec.LookPath(cmd)
-	return err == nil
 }
 
 func defaultDataDir() string { return pluginapi.DefaultDataDir() }

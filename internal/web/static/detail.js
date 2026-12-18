@@ -606,8 +606,15 @@ export function mountSessionComposer(host, { prefillCwd, focus = false } = {}) {
   form.addEventListener('input', updateSubmit);
   loadModelCatalogs().then(data => {
     if (!host.isConnected) return;
+    const {backends} = data;
+    if (!backends.length) {
+      errEl.textContent = data.unavailable
+        ? 'Could not load agents. Refresh the page to retry.'
+        : 'No agents are available to start a session. Check the service PATH and session directories.';
+      errEl.hidden = false;
+      return;
+    }
     catalog = data;
-    const backends = data.backends.length ? data.backends : ['claude'];
     backendDD.setOptions(backends.map(name => ({
       id: name,
       label: backendName(name, name.charAt(0).toUpperCase() + name.slice(1)),
@@ -672,17 +679,9 @@ export function mountSessionComposer(host, { prefillCwd, focus = false } = {}) {
   });
 }
 
-// composerMarkup renders the message composer, or — for a transcript-only
-// session (`read_only`, e.g. dsh) — a subtle note in its place. Such a session
-// is rendered from disk, so sending and interrupting belong to the agent's own
-// embedded UI and the composer is never rendered.
 function composerMarkup(sess, readOnly) {
   if (readOnly) {
-    const notes = {
-      dsh: 'Read-only: dsh sessions are rendered from disk; use the embedded DeepSeek Harness interface to interact.',
-      'kiro-legacy': 'Read-only: a legacy kiro (v1/v2 engine) session rendered from disk; the v3 engine cannot resume it.',
-    };
-    return `<div class="read-only-note">${esc(notes[sess.backend] || `Read-only: ${sess.backend} sessions are rendered from disk.`)}</div>`;
+    return `<div class="read-only-note">This ${esc(backendName(sess.backend))} session is available as read-only history.</div>`;
   }
   return `
         <section id="send-queue" class="send-queue" aria-label="Queued messages" hidden></section>
