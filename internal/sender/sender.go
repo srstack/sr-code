@@ -380,11 +380,12 @@ func (s *Sender) claudeTurn(ctx context.Context, id, prompt, cwd, model string, 
 }
 
 func emitClaudeRuntime(ctx context.Context, out chan<- StreamEvent, result claudestream.Result) bool {
-	if result.ContextWindow <= 0 {
+	if result.ContextWindow <= 0 && result.Model == "" {
 		return true
 	}
 	raw, _ := json.Marshal(map[string]any{
 		"model":          result.Model,
+		"effort":         result.Effort,
 		"context_window": result.ContextWindow,
 	})
 	return sendEvent(ctx, out, StreamEvent{Type: backend.EventRuntime, Raw: raw})

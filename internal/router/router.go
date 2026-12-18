@@ -199,6 +199,13 @@ func (r *Router) ValidateModel(ctx context.Context, backendName, model string) e
 	if b.Models == nil {
 		return fmt.Errorf("%w: backend %q has no model catalog", ErrBackendUnavailable, backendName)
 	}
+	base, effort, specified := strings.Cut(model, "#")
+	if specified && (base == "" || (base == "default" && backendName != "claude") || effort == "" || strings.Contains(effort, "#")) {
+		return fmt.Errorf("invalid model and effort %q", model)
+	}
+	if specified && backendName == "kiro-legacy" {
+		return errors.New("legacy Kiro sessions do not support thinking levels")
+	}
 	if err := b.Models.ValidateModel(ctx, model); err != nil {
 		return fmt.Errorf("invalid model %q for backend %q: %w", model, backendName, err)
 	}
@@ -626,7 +633,7 @@ func (r *Router) runSend(ctx context.Context, sessionID, prompt, cwd, model stri
 		name = r.backendOf(sessionID)
 	}
 	fail := func(err error) {
-		// A queued web prompt that the runtime never accepted must remain
+		// A web prompt that the runtime never accepted must remain
 		// available for an explicit retry. Never replay a started turn.
 		if tok.restoreOnFailure {
 			r.sendMu.Lock()
@@ -660,6 +667,8 @@ func (r *Router) runSend(ctx context.Context, sessionID, prompt, cwd, model stri
 		SendWithModel(context.Context, string, string, string, string) (<-chan sender.StreamEvent, error)
 	}); model != "" && ok {
 		ch, err = ms.SendWithModel(ctx, sessionID, prompt, cwd, model)
+	} else if model != "" {
+		err = fmt.Errorf("%s does not support switching models", name)
 	} else {
 		ch, err = rt.Send(ctx, sessionID, prompt, cwd)
 	}

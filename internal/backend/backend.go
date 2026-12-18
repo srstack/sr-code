@@ -5,6 +5,8 @@ package backend
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"slices"
 
 	"github.com/nexustar/usher/internal/core"
 )
@@ -122,6 +124,14 @@ type Model struct {
 	DefaultEffort  string   `json:"default_effort,omitempty"`
 	// CurrentOnly marks a configured default unavailable as a switch target.
 	CurrentOnly bool `json:"current_only,omitempty"`
+}
+
+// ValidateEffort checks an explicit selection against this model's capabilities.
+func (m Model) ValidateEffort(effort string) error {
+	if effort != "" && !slices.Contains(m.ThinkingLevels, effort) {
+		return fmt.Errorf("unsupported thinking level %q for model %q", effort, m.ID)
+	}
+	return nil
 }
 
 // ModelProvider is an optional account-aware model catalog.

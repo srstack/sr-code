@@ -15,9 +15,10 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -73,13 +74,13 @@ func NewAPIRuntime(cmd, root string, store *Runtime, hooks *hook.Manager, logger
 
 // v2APIBody performs one service request with a JSON body.
 func v2APIBody(ctx context.Context, cmd, method, path string, payload any) ([]byte, error) {
-	var body io.Reader
+	var body string
 	if payload != nil {
 		raw, err := json.Marshal(payload)
 		if err != nil {
 			return nil, err
 		}
-		body = strings.NewReader(string(raw))
+		body = string(raw)
 	}
 	var last error
 	for attempt := 0; attempt < 3; attempt++ {
@@ -92,17 +93,23 @@ func v2APIBody(ctx context.Context, cmd, method, path string, payload any) ([]by
 		}
 		svc, err := v2ReadService()
 		if err == nil {
-			req, rerr := http.NewRequestWithContext(ctx, method, strings.TrimSuffix(svc.URL, "/")+path, body)
+			req, rerr := http.NewRequestWithContext(ctx, method, strings.TrimSuffix(svc.URL, "/")+path, strings.NewReader(body))
 			if rerr == nil {
 				req.SetBasicAuth("opencode", svc.Password)
 				if payload != nil {
 					req.Header.Set("Content-Type", "application/json")
 				}
-				if raw, herr := v2Do(req); herr == nil {
+				raw, herr := v2Do(req)
+				if herr == nil {
 					return raw, nil
-				} else {
-					last = herr
 				}
+				// A failed dial never reached the service. Otherwise only
+				// model updates are safe to replay after losing a response.
+				var op *net.OpError
+				if !strings.HasSuffix(path, "/model") && !(errors.As(herr, &op) && op.Op == "dial") {
+					return nil, herr
+				}
+				last = herr
 			} else {
 				last = rerr
 			}
@@ -281,6 +288,9 @@ func (r *APIRuntime) Start(ctx context.Context, req backend.StartRequest) (strin
 		return "", nil, fmt.Errorf("opencode2 create session: unexpected response: %.200s", raw)
 	}
 	id := resp.Data.ID
+	if err := r.confirmModel(ctx, id, req.Model); err != nil {
+		return "", nil, err
+	}
 	ch, err := r.prompt(ctx, id, req.Prompt, req.Cwd, true)
 	if err != nil {
 		return "", nil, err
@@ -292,11 +302,27 @@ func (r *APIRuntime) Send(ctx context.Context, id, prompt, cwd string) (<-chan b
 	return r.SendWithModel(ctx, id, prompt, cwd, "")
 }
 
+// A successful mutation returns no body. Read back the effective model
+// before posting a prompt, including the variant when explicitly selected.
+func (r *APIRuntime) confirmModel(ctx context.Context, id, model string) error {
+	if model == "" || model == "default" {
+		return nil
+	}
+	current := v2SessionModel(ctx, r.cmd, id)
+	if current != model && (strings.Contains(model, "#") || !strings.HasPrefix(current, model+"#")) {
+		return fmt.Errorf("opencode2 requested %q but session reports %q", model, current)
+	}
+	return nil
+}
+
 func (r *APIRuntime) SendWithModel(ctx context.Context, id, prompt, cwd, model string) (<-chan backend.Event, error) {
 	if model != "" && model != "default" {
 		if cur := v2SessionModel(ctx, r.cmd, id); cur != model {
 			if _, err := v2APIBody(ctx, r.cmd, http.MethodPost, "/api/session/"+id+"/model", map[string]any{"model": v2ModelPayload(model)}); err != nil {
-				r.logger.Warn("opencode2 switch model failed; sending with current", "session", id, "err", err)
+				return nil, fmt.Errorf("opencode2 switch model to %q: %w", model, err)
+			}
+			if err := r.confirmModel(ctx, id, model); err != nil {
+				return nil, err
 			}
 		}
 	}

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/nexustar/usher/internal/backend"
+	"github.com/nexustar/usher/internal/core"
 	"github.com/nexustar/usher/internal/hook"
 )
 
@@ -189,7 +190,8 @@ func (c *client) send(v map[string]any) error {
 // Models reads the last account-aware catalog captured from a real pi worker.
 // IDs include the provider because model ids are not globally unique in pi.
 type Models struct {
-	Path string
+	Path, Bin, SessionsDir string
+	Extra                  []string
 }
 
 type modelsDocument struct {
@@ -201,6 +203,7 @@ func modelsFromRPC(data json.RawMessage) ([]backend.Model, error) {
 		Models []struct {
 			ID, Name, Provider string
 			Reasoning          bool
+			ThinkingLevelMap   map[string]any
 		} `json:"models"`
 	}
 	if err := json.Unmarshal(data, &payload); err != nil {
@@ -213,7 +216,14 @@ func modelsFromRPC(data json.RawMessage) ([]backend.Model, error) {
 		}
 		levels := []string(nil)
 		if model.Reasoning {
-			levels = []string{"off", "minimal", "low", "medium", "high", "xhigh"}
+			// Pi disables null entries and opts models into xhigh/max.
+			for _, level := range []string{"off", "minimal", "low", "medium", "high", "xhigh", "max"} {
+				value, mapped := model.ThinkingLevelMap[level]
+				if (mapped && value == nil) || (!mapped && (level == "xhigh" || level == "max")) {
+					continue
+				}
+				levels = append(levels, level)
+			}
 		}
 		name := model.Name
 		if name == "" {
@@ -224,8 +234,23 @@ func modelsFromRPC(data json.RawMessage) ([]backend.Model, error) {
 	return out, nil
 }
 
-func (m Models) Models(context.Context) ([]backend.Model, error) {
+func (m Models) Models(ctx context.Context) ([]backend.Model, error) {
 	raw, err := os.ReadFile(m.Path)
+	if errors.Is(err, os.ErrNotExist) && m.Bin != "" {
+		// A first-time user must be able to choose a model before starting
+		// a session. Probe without creating a transcript or sending a prompt.
+		probe, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		c, err := startClient(m.Bin, "", "", m.SessionsDir, "", append(slices.Clone(m.Extra), "--no-session"))
+		if err != nil {
+			return nil, err
+		}
+		defer c.stop()
+		if err := m.refresh(probe, c); err != nil {
+			return nil, err
+		}
+		return (Models{Path: m.Path}).Models(ctx)
+	}
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -426,6 +451,53 @@ func (r *Runtime) handleExtensionUI(ctx context.Context, sessionID string, w *wo
 	respond(map[string]any{"value": value})
 }
 
+type rpcState struct {
+	SessionID     string                        `json:"sessionId"`
+	SessionFile   string                        `json:"sessionFile"`
+	Model         struct{ Provider, ID string } `json:"model"`
+	ThinkingLevel string                        `json:"thinkingLevel"`
+}
+
+func (s rpcState) runtime() core.SessionRuntime {
+	return core.SessionRuntime{Model: modelRef(s.Model.Provider, s.Model.ID), Effort: s.ThinkingLevel}
+}
+
+// Pi may clamp an unsupported level even when set_thinking_level succeeds.
+func (c *client) state(ctx context.Context, selection string) (rpcState, error) {
+	var state rpcState
+	data, err := c.request(ctx, "get_state", nil)
+	if err != nil {
+		return state, err
+	}
+	if err := json.Unmarshal(data, &state); err != nil {
+		return state, err
+	}
+	base, effort, _ := strings.Cut(selection, "#")
+	actual := state.runtime()
+	if base != "" && (actual.Model != base || (effort != "" && effort != actual.Effort)) {
+		return state, fmt.Errorf("pi requested %q, got model %q and effort %q", selection, actual.Model, actual.Effort)
+	}
+	return state, nil
+}
+
+func (c *client) selectModel(ctx context.Context, selection string) (core.SessionRuntime, error) {
+	base, effort, _ := strings.Cut(selection, "#")
+	provider, id, _ := strings.Cut(base, "/")
+	if provider == "" || id == "" {
+		return core.SessionRuntime{}, fmt.Errorf("pi expected provider/model, got %q", base)
+	}
+	if _, err := c.request(ctx, "set_model", map[string]any{"provider": provider, "modelId": id}); err != nil {
+		return core.SessionRuntime{}, err
+	}
+	if effort != "" {
+		if _, err := c.request(ctx, "set_thinking_level", map[string]any{"level": effort}); err != nil {
+			return core.SessionRuntime{}, err
+		}
+	}
+	state, err := c.state(ctx, selection)
+	return state.runtime(), err
+}
+
 func (r *Runtime) Start(ctx context.Context, req backend.StartRequest) (string, <-chan backend.Event, error) {
 	model := req.Model
 	if model == "default" {
@@ -435,16 +507,12 @@ func (r *Runtime) Start(ctx context.Context, req backend.StartRequest) (string, 
 	if err != nil {
 		return "", nil, err
 	}
-	data, err := c.request(ctx, "get_state", nil)
+	state, err := c.state(ctx, model)
 	if err != nil {
 		c.stop()
 		return "", nil, err
 	}
-	var state struct {
-		SessionID   string `json:"sessionId"`
-		SessionFile string `json:"sessionFile"`
-	}
-	if json.Unmarshal(data, &state) != nil || state.SessionID == "" {
+	if state.SessionID == "" {
 		c.stop()
 		return "", nil, errors.New("pi get_state returned no session id")
 	}
@@ -454,7 +522,7 @@ func (r *Runtime) Start(ctx context.Context, req backend.StartRequest) (string, 
 		c.stop()
 		return "", nil, err
 	}
-	ch, err := r.prompt(ctx, state.SessionID, w, req.Prompt, true)
+	ch, err := r.prompt(ctx, state.SessionID, w, req.Prompt, true, "", state.runtime())
 	if err != nil {
 		r.mu.Lock()
 		if r.workers[state.SessionID] == w {
@@ -468,6 +536,10 @@ func (r *Runtime) Start(ctx context.Context, req backend.StartRequest) (string, 
 }
 
 func (r *Runtime) Send(ctx context.Context, id, prompt, cwd string) (<-chan backend.Event, error) {
+	return r.SendWithModel(ctx, id, prompt, cwd, "")
+}
+
+func (r *Runtime) SendWithModel(ctx context.Context, id, prompt, cwd, model string) (<-chan backend.Event, error) {
 	r.mu.Lock()
 	w := r.workers[id]
 	r.mu.Unlock()
@@ -487,10 +559,10 @@ func (r *Runtime) Send(ctx context.Context, id, prompt, cwd string) (<-chan back
 			return nil, err
 		}
 	}
-	return r.prompt(ctx, id, w, prompt, false)
+	return r.prompt(ctx, id, w, prompt, false, model, core.SessionRuntime{})
 }
 
-func (r *Runtime) prompt(ctx context.Context, id string, w *worker, text string, fresh bool) (<-chan backend.Event, error) {
+func (r *Runtime) prompt(ctx context.Context, id string, w *worker, text string, fresh bool, selection string, runtime core.SessionRuntime) (<-chan backend.Event, error) {
 	r.mu.Lock()
 	if w.busy {
 		r.mu.Unlock()
@@ -499,6 +571,16 @@ func (r *Runtime) prompt(ctx context.Context, id string, w *worker, text string,
 	w.busy = true
 	w.last = time.Now()
 	r.mu.Unlock()
+	if selection != "" && selection != "default" {
+		var err error
+		runtime, err = w.c.selectModel(ctx, selection)
+		if err != nil {
+			r.mu.Lock()
+			w.busy = false
+			r.mu.Unlock()
+			return nil, err
+		}
+	}
 	var offset int64
 	if info, err := os.Stat(w.path); err == nil {
 		offset = info.Size()
@@ -522,6 +604,10 @@ func (r *Runtime) prompt(ctx context.Context, id string, w *worker, text string,
 		}()
 		started, _ := json.Marshal(backend.ProcessStartedPayload{Cwd: w.cwd, Fresh: fresh})
 		out <- backend.Event{Type: backend.EventProcessStarted, Raw: started}
+		if runtime.Model != "" {
+			raw, _ := json.Marshal(runtime)
+			out <- backend.Event{Type: backend.EventRuntime, Raw: raw}
+		}
 		ticker := time.NewTicker(100 * time.Millisecond)
 		defer ticker.Stop()
 		emitTail := func() bool {

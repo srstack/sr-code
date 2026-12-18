@@ -3,12 +3,15 @@
 package modelcatalog
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -28,19 +31,46 @@ const catalogTTL = 24 * time.Hour
 // Claude resolves its model list dynamically from the Anthropic-compatible
 // /v1/models endpoint when ANTHROPIC_BASE_URL / ANTHROPIC_API_KEY are set
 // (gateways like right.codes expose exactly what the account can run), and
-// falls back to the stock aliases otherwise. Results are cached briefly.
+// otherwise asking the installed CLI for its aliases and capabilities.
 type Claude struct {
+	Cmd      string
 	mu       sync.Mutex
 	cached   []backend.Model
 	cachedAt time.Time
 }
 
+// The gateway's /v1/models exposes IDs but no effort metadata. Restrict
+// --effort to supported model families, including dated and [1m] IDs.
+// https://code.claude.com/docs/en/model-config#adjust-effort-level
+func claudeModel(id, name string) backend.Model {
+	m := backend.Model{ID: id, DisplayName: name}
+	base, _, _ := strings.Cut(strings.ToLower(id), "[")
+	base = strings.TrimPrefix(base, "claude-")
+	base = strings.ReplaceAll(base, ".", "-")
+	for _, family := range []string{"opus-4-6", "sonnet-4-6", "opus-4-7", "opus-4-8", "opus-5", "sonnet-5", "haiku-5-5", "fable"} {
+		if base == family || strings.HasPrefix(base, family+"-") {
+			m.ThinkingLevels = []string{"low", "medium", "high", "max"}
+			if !strings.HasSuffix(family, "-4-6") {
+				m.ThinkingLevels = []string{"low", "medium", "high", "xhigh", "max"}
+			}
+			return m
+		}
+	}
+	if base == "opus" || base == "sonnet" {
+		m.ThinkingLevels = []string{"low", "medium", "high", "max"}
+		if base == "opus" {
+			m.ThinkingLevels = []string{"low", "medium", "high", "xhigh", "max"}
+		}
+	}
+	return m
+}
+
 var claudeStaticModels = []backend.Model{
-	{ID: "opus", DisplayName: "Opus"},
-	{ID: "sonnet", DisplayName: "Sonnet"},
-	{ID: "haiku", DisplayName: "Haiku"},
-	{ID: "fable", DisplayName: "Fable"},
-	{ID: "opusplan", DisplayName: "Opus Plan"},
+	claudeModel("opus", "Opus"),
+	claudeModel("sonnet", "Sonnet"),
+	claudeModel("haiku", "Haiku"),
+	claudeModel("fable", "Fable"),
+	claudeModel("opusplan", "Opus Plan"),
 }
 
 func (c *Claude) Models(ctx context.Context) ([]backend.Model, error) {
@@ -49,14 +79,68 @@ func (c *Claude) Models(ctx context.Context) ([]backend.Model, error) {
 	if c.cached != nil && time.Since(c.cachedAt) < catalogTTL {
 		return c.cached, nil
 	}
-	if models := claudeRemoteModels(ctx); len(models) > 0 {
-		// The gateway's exact ids are the only trustworthy list — the stock
-		// aliases (opus/sonnet/…) may not exist on a custom gateway at all.
-		c.cached = models
-		c.cachedAt = time.Now()
-		return models, nil
+	models := claudeRemoteModels(ctx)
+	cli := c.probe(ctx)
+	if len(models) == 0 {
+		models = cli
+	} else {
+		// The gateway may not accept the CLI's aliases. Keep its exact IDs
+		// and use only the CLI's implicit default (no --model argument).
+		for _, m := range cli {
+			if m.ID == "default" {
+				m.CurrentOnly = true
+				models = append(models, m)
+				break
+			}
+		}
 	}
-	return claudeStaticModels, nil
+	if len(models) == 0 {
+		models = claudeStaticModels
+	}
+	c.cached, c.cachedAt = models, time.Now()
+	return models, nil
+}
+
+// initialize is a control request, not a model prompt. Claude reports the
+// effort levels available to this account for each alias, including default.
+func (c *Claude) probe(ctx context.Context) []backend.Model {
+	if c.Cmd == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, c.Cmd, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--no-session-persistence")
+	cmd.Stdin = strings.NewReader(`{"type":"control_request","request_id":"models","request":{"subtype":"initialize"}}` + "\n")
+	cmd.WaitDelay = time.Second
+	raw, err := cmd.Output()
+	if err != nil {
+		return nil
+	}
+	for _, line := range bytes.Split(raw, []byte{'\n'}) {
+		var msg struct {
+			Response struct {
+				RequestID string `json:"request_id"`
+				Response  struct {
+					Models []struct {
+						Value, DisplayName    string
+						SupportedEffortLevels []string
+					} `json:"models"`
+				} `json:"response"`
+			} `json:"response"`
+		}
+		if json.Unmarshal(line, &msg) != nil || msg.Response.RequestID != "models" {
+			continue
+		}
+		var models []backend.Model
+		for _, m := range msg.Response.Response.Models {
+			if m.Value == "" {
+				continue
+			}
+			models = append(models, backend.Model{ID: m.Value, DisplayName: m.DisplayName, ThinkingLevels: m.SupportedEffortLevels})
+		}
+		return models
+	}
+	return nil
 }
 
 // claudeRemoteModels queries the Anthropic-compatible model list. Best-effort:
@@ -96,7 +180,7 @@ func claudeRemoteModels(ctx context.Context) []backend.Model {
 	var out []backend.Model
 	for _, m := range doc.Data {
 		if m.ID != "" {
-			out = append(out, backend.Model{ID: m.ID, DisplayName: m.ID})
+			out = append(out, claudeModel(m.ID, m.ID))
 		}
 	}
 	return out
@@ -104,17 +188,31 @@ func claudeRemoteModels(ctx context.Context) []backend.Model {
 
 func (*Claude) DefaultEffort(context.Context, string) (string, error) { return "", nil }
 
-// ValidateModel accepts the stock aliases, any claude-* id, and (permissively)
-// whatever a gateway might offer — a wrong id fails at spawn with a visible
-// error in the session rather than blocking creation here.
-func (*Claude) ValidateModel(ctx context.Context, model string) error {
-	for _, candidate := range claudeStaticModels {
-		if candidate.ID == model {
-			return nil
+func (c *Claude) DefaultModel(ctx context.Context) (string, error) {
+	if id := os.Getenv("ANTHROPIC_MODEL"); id != "" {
+		return id, nil
+	}
+	models, _ := c.Models(ctx)
+	for _, m := range models {
+		if m.ID == "default" {
+			return m.ID, nil
 		}
 	}
-	if strings.HasPrefix(model, "claude-") {
-		return nil
+	return "", nil
+}
+
+func (c *Claude) ValidateModel(ctx context.Context, model string) error {
+	base, effort, _ := strings.Cut(model, "#")
+	models, _ := c.Models(ctx)
+	for _, candidates := range [][]backend.Model{models, claudeStaticModels} {
+		for _, candidate := range candidates {
+			if candidate.ID == base {
+				return candidate.ValidateEffort(effort)
+			}
+		}
+	}
+	if strings.HasPrefix(base, "claude-") {
+		return claudeModel(base, base).ValidateEffort(effort)
 	}
 	return fmt.Errorf("unknown Claude model %q", model)
 }
@@ -512,6 +610,13 @@ func (c *Codex) Models(ctx context.Context) ([]backend.Model, error) {
 	if defModel == "" && len(out) > 0 {
 		defModel = out[0].ID
 	}
+	for i, m := range out {
+		if slices.Contains(m.ThinkingLevels, cfg.ReasoningEffort) {
+			out[i].DefaultEffort = cfg.ReasoningEffort
+		} else if slices.Contains(m.ThinkingLevels, efforts[m.ID]) {
+			out[i].DefaultEffort = efforts[m.ID]
+		}
+	}
 	c.cached = out
 	c.cachedAt = time.Now()
 	c.cachedKey = key
@@ -545,7 +650,18 @@ func (c *Codex) DefaultModel(ctx context.Context) (string, error) {
 // account cache cannot enumerate what the provider accepts, so a wrong guess
 // surfaces as a spawn-time error in the session instead of a creation-time
 // refusal here.
-func (*Codex) ValidateModel(context.Context, string) error { return nil }
+func (c *Codex) ValidateModel(ctx context.Context, model string) error {
+	base, effort, _ := strings.Cut(model, "#")
+	if effort != "" {
+		models, _ := c.Models(ctx)
+		for _, candidate := range models {
+			if candidate.ID == base && len(candidate.ThinkingLevels) != 0 {
+				return candidate.ValidateEffort(effort)
+			}
+		}
+	}
+	return nil
+}
 
 // DefaultEffort reports config.toml's model_reasoning_effort override when
 // set, else the model's defaultReasoningEffort from app-server model/list (or
@@ -683,16 +799,14 @@ func v2ConfiguredProviders(ctx context.Context, cmd string) map[string]bool {
 }
 
 func (c *OpenCode) ValidateModel(ctx context.Context, model string) error {
-	// A reasoning-effort variant rides the id as provider/model#variant;
-	// validate the base id, the variant is the CLI's to reject.
-	base, _, _ := strings.Cut(model, "#")
+	base, effort, _ := strings.Cut(model, "#")
 	models, _ := c.Models(ctx)
 	if len(models) == 0 {
 		return nil // catalog unavailable: let opencode validate at spawn
 	}
 	for _, m := range models {
 		if m.ID == base {
-			return nil
+			return m.ValidateEffort(effort)
 		}
 	}
 	return fmt.Errorf("unknown OpenCode model %q", model)

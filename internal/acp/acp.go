@@ -287,19 +287,20 @@ func (c *Conn) Initialize(ctx context.Context) error {
 
 // SessionNew creates a session and returns its id.
 func (c *Conn) SessionNew(ctx context.Context, cwd string) (string, error) {
-	return c.SessionNewWithMeta(ctx, cwd, nil)
+	id, _, err := c.SessionNewWithMeta(ctx, cwd, nil)
+	return id, err
 }
 
 // SessionNewWithMeta creates a session with an optional _meta payload (e.g.
 // kiro's _meta.kiro model/effort initial selection).
-func (c *Conn) SessionNewWithMeta(ctx context.Context, cwd string, meta map[string]any) (string, error) {
+func (c *Conn) SessionNewWithMeta(ctx context.Context, cwd string, meta map[string]any) (string, map[string]string, error) {
 	params := map[string]any{"cwd": cwd, "mcpServers": []any{}}
 	if len(meta) > 0 {
 		params["_meta"] = meta
 	}
 	raw, err := c.Call(ctx, "session/new", params)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	var r struct {
 		SessionID string `json:"sessionId"`
@@ -308,12 +309,31 @@ func (c *Conn) SessionNewWithMeta(ctx context.Context, cwd string, meta map[stri
 		} `json:"_meta"`
 	}
 	if json.Unmarshal(raw, &r) != nil {
-		return "", fmt.Errorf("acp: bad session/new response: %.200s", raw)
+		return "", nil, fmt.Errorf("acp: bad session/new response: %.200s", raw)
 	}
-	if r.SessionID != "" {
-		return r.SessionID, nil
+	if r.SessionID == "" {
+		r.SessionID = r.Meta.ID // kiro answers in _meta
 	}
-	return r.Meta.ID, nil // kiro answers in _meta
+	return r.SessionID, configValues(raw), nil
+}
+
+// Some agents also advertise boolean and numeric options.
+func configValues(raw json.RawMessage) map[string]string {
+	var doc struct {
+		Options []struct {
+			ID    string `json:"id"`
+			Value any    `json:"currentValue"`
+		} `json:"configOptions"`
+	}
+	values := make(map[string]string)
+	if json.Unmarshal(raw, &doc) == nil {
+		for _, option := range doc.Options {
+			if value, ok := option.Value.(string); ok {
+				values[option.ID] = value
+			}
+		}
+	}
+	return values
 }
 
 // SessionLoad attaches to an existing session (ACP session/load).
@@ -342,13 +362,20 @@ func (c *Conn) SessionClose(ctx context.Context, id string) error {
 
 // SessionSetConfigOption sets an ACP session configuration option (e.g.
 // kiro v3's "model" or "effortLevel").
-func (c *Conn) SessionSetConfigOption(ctx context.Context, id, configID, value string) error {
-	_, err := c.Call(ctx, "session/set_config_option", map[string]any{
+func (c *Conn) SessionSetConfigOption(ctx context.Context, id, configID, value string) (map[string]string, error) {
+	raw, err := c.Call(ctx, "session/set_config_option", map[string]any{
 		"sessionId": id,
 		"configId":  configID,
 		"value":     value,
 	})
-	return err
+	if err != nil {
+		return nil, err
+	}
+	values := configValues(raw)
+	if actual, ok := values[configID]; ok && actual != value {
+		return nil, fmt.Errorf("acp: requested %s %q, agent returned %q", configID, value, actual)
+	}
+	return values, nil
 }
 
 // SessionSetModel sets the legacy v2 ACP session model.

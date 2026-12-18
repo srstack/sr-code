@@ -1,6 +1,12 @@
 package kiro
 
-import "testing"
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/nexustar/usher/internal/acp"
+)
 
 func TestParseModelCatalog(t *testing.T) {
 	models, def, ok := parseModelCatalog([]byte(`{"models":[
@@ -34,5 +40,31 @@ func TestParseACPModelOptions(t *testing.T) {
 	}
 	if _, _, ok := parseACPModelOptions([]byte(`{"configOptions":[]}`)); ok {
 		t.Error("empty configOptions should be rejected")
+	}
+}
+
+func TestRejectUnconfirmedEffortBeforeKiroPrompt(t *testing.T) {
+	const script = `IFS= read -r line
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"configOptions":[{"id":"model","currentValue":"grok-4.7"},{"id":"effortLevel","currentValue":"low"}]}}'
+IFS= read -r line
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"configOptions":[{"id":"effortLevel","currentValue":"low"}]}}'
+IFS= read -r line
+`
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	conn, err := acp.Start(ctx, "sh", []string{"-c", script}, dir, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	rt := NewRuntime("", dir, 1, nil, nil)
+	w := &worker{conn: conn, id: "sess_test", cwd: dir}
+	rt.workers[w.id] = w
+	if events, err := rt.SendWithModel(ctx, w.id, "blocked", dir, "grok-4.7#high"); err == nil || events != nil || w.busy {
+		t.Fatalf("unconfirmed effort accepted: err=%v, busy=%v", err, w.busy)
+	}
+	if err := rt.applyModel(ctx, &worker{id: "legacy"}, "grok-4.7#low", nil); err == nil {
+		t.Fatal("legacy session accepted an effort")
 	}
 }

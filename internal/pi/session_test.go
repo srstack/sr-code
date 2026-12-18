@@ -134,7 +134,7 @@ func TestReadSessionMeta(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if meta.ID != "sess-1" || meta.Cwd != "/work" || meta.Prompt != "hello pi" || meta.Runtime.Model != "claude-x" {
+	if meta.ID != "sess-1" || meta.Cwd != "/work" || meta.Prompt != "hello pi" || meta.Runtime.Model != "anthropic/claude-x" {
 		t.Fatalf("meta = %+v", meta)
 	}
 }
@@ -260,7 +260,7 @@ IFS= read -r line
 	defer cancel()
 	w := &worker{c: c, cwd: dir}
 	r := &Runtime{workers: map[string]*worker{"id": w}}
-	events, err := r.prompt(ctx, "id", w, "hello", false)
+	events, err := r.Send(ctx, "id", "hello", dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -276,5 +276,68 @@ IFS= read -r line
 	want := `subprocess.started {"status":"retrying"} {"status":"waiting"} {"status":"compacting"} {"status":"waiting"} {"status":"thinking"} {"delta":"answer"} subprocess.exit`
 	if strings.Join(got, " ") != want {
 		t.Fatalf("events=%v", got)
+	}
+}
+
+func TestReadSessionSettingsAfterLastMessage(t *testing.T) {
+	path := writeFixture(t, `{"type":"session","id":"s"}
+{"type":"model_change","provider":"provider","modelId":"other/model"}
+{"type":"thinking_level_change","thinkingLevel":"high"}
+`)
+	meta, err := ReadSessionMeta(path)
+	if err != nil || meta.Runtime.Model != "provider/other/model" || meta.Runtime.Effort != "high" {
+		t.Fatalf("runtime = %+v, err=%v", meta.Runtime, err)
+	}
+}
+
+func TestSendWithModelConfirmsSettingsBeforePrompt(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "fake-pi")
+	const script = `#!/bin/sh
+i=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> calls
+  i=$((i+1))
+  data='{}'
+  case "$line" in
+    *get_state*) data='{"model":{"id":"model","provider":"provider"},"thinkingLevel":"high"}' ;;
+  esac
+  printf '{"type":"response","id":"%s","success":true,"data":%s}\n' "$i" "$data"
+  case "$line" in
+    *prompt*) printf '%s\n' '{"type":"agent_settled"}' ;;
+  esac
+done
+`
+	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	c, err := startClient(bin, dir, "", dir, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.stop()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	w := &worker{c: c, cwd: dir}
+	r := &Runtime{workers: map[string]*worker{"s": w}}
+	if _, err := r.SendWithModel(ctx, "s", "blocked", dir, "provider/model#max"); err == nil || w.busy {
+		t.Fatalf("unconfirmed setting: busy=%v, err=%v", w.busy, err)
+	}
+	events, err := r.SendWithModel(ctx, "s", "accepted", dir, "provider/model#high")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var runtime string
+	for e := range events {
+		if e.Type == backend.EventRuntime {
+			runtime = string(e.Raw)
+		}
+	}
+	log, err := os.ReadFile(filepath.Join(dir, "calls"))
+	if err != nil || strings.Contains(string(log), "blocked") || !strings.Contains(string(log), `"message":"accepted"`) ||
+		!strings.Contains(string(log), `"modelId":"model","provider":"provider","type":"set_model"`) ||
+		!strings.Contains(string(log), `"level":"high","type":"set_thinking_level"`) ||
+		!strings.Contains(runtime, `"model":"provider/model","effort":"high"`) {
+		t.Fatalf("calls=%s runtime=%s err=%v", log, runtime, err)
 	}
 }

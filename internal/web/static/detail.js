@@ -342,6 +342,20 @@ function defaultModelId(backend, models, defaults) {
   return backend === 'codex' && first && first !== 'default' ? first : '';
 }
 
+// Only the two CLI backends accept free-form model identifiers. Other
+// runtimes require an exact ID and capability set from their catalog.
+const acceptsCustomModel = backend => backend === 'codex' || backend === 'claude';
+const effortLabel = id => id === 'xhigh' ? 'Extra high' : id.charAt(0).toUpperCase() + id.slice(1);
+
+function setEffortOptions(dropdown, mount, entry, preferred, current = '') {
+  const levels = entry?.thinking_levels || [];
+  mount.hidden = !levels.length;
+  const options = levels.map(id => ({id, label: effortLabel(id)}));
+  if (!levels.includes(current)) options.unshift({id: '', label: 'Auto'});
+  dropdown.setOptions(options);
+  dropdown.setValue([preferred, current].find(id => levels.includes(id)) || '');
+}
+
 export function mountSessionComposer(host, { prefillCwd, focus = false } = {}) {
   host.innerHTML = `
     <div class="start-panel">
@@ -408,21 +422,14 @@ export function mountSessionComposer(host, { prefillCwd, focus = false } = {}) {
     const models = catalog.models[backend] || [];
     const selected = modelDD.getValue();
     modelId = selected === 'default' ? defaultModelId(backend, models, catalog.defaults) : selected;
-    const levels = models.find(m => m.id === modelId)?.thinking_levels || [];
-    effortMount.hidden = !levels.length;
-    effortDD.setOptions([
-      { id: '', label: 'Auto' },
-      ...levels.map(id => ({ id, label: id === 'xhigh' ? 'Extra high' : id.charAt(0).toUpperCase() + id.slice(1) })),
-    ]);
-    const preferred = saved(effortKey());
-    effortDD.setValue(levels.includes(preferred) ? preferred : '');
+    setEffortOptions(effortDD, effortMount, models.find(m => m.id === modelId), saved(effortKey()));
   }
 
   const modelDD = makeDropdown({
     label: 'Model',
     boundary: host,
     placeholder: 'Model',
-    allowCustom: () => backendDD.getValue() !== 'dsh',
+    allowCustom: () => acceptsCustomModel(backendDD.getValue()),
     onChange: id => {
       remember(modelKey(), id);
       renderEffort();
@@ -436,7 +443,7 @@ export function mountSessionComposer(host, { prefillCwd, focus = false } = {}) {
     const def = defaultModelId(backend, models, catalog.defaults);
     const options = [
       { id: 'default', label: models.find(m => m.id === def)?.display_name || def || 'Default' },
-      ...models.filter(m => m.id !== 'default' && m.id !== def)
+      ...models.filter(m => m.id !== 'default' && m.id !== def && !m.current_only)
         .map(m => ({ id: m.id, label: m.display_name || m.id })),
     ];
     const preferred = saved(modelKey());
@@ -486,6 +493,8 @@ export function mountSessionComposer(host, { prefillCwd, focus = false } = {}) {
     sendBtn.disabled = true;
     sendBtn.setAttribute('aria-label', 'Starting session…');
     const effort = effortDD.getValue();
+    const backend = backendDD.getValue();
+    const model = effort ? modelId + '#' + effort : modelDD.getValue();
     try {
       const res = await fetch('/api/sessions', {
         method: 'POST',
@@ -493,12 +502,17 @@ export function mountSessionComposer(host, { prefillCwd, focus = false } = {}) {
         body: JSON.stringify({
           cwd: cwdEl.value.trim(),
           initial_message: promptEl.value,
-          backend: backendDD.getValue(),
-          model: effort ? modelId + '#' + effort : modelDD.getValue(),
+          backend, model,
         }),
       });
       const body = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(body.error || ('HTTP ' + res.status));
+      // Claude's transcript records the resolved model, but not the CLI
+      // alias or --effort. Keep both for a cold resume in this browser.
+      if (backend === 'claude' && model !== 'default') {
+        remember('usher.sessionModel.' + body.id, model.split('#')[0]);
+        if (effort) remember('usher.sessionEffort.' + body.id + '.' + model.split('#')[0], effort);
+      }
       loadSidebar();
       if (host.isConnected) location.hash = '#/s/' + encodeURIComponent(body.id);
     } catch (ex) {
@@ -719,171 +733,109 @@ export async function showDetail(id) {
   await loadTranscript(id);
   if (epoch !== detailEpoch) return; // superseded before we wired the streams
 
-  // Per-turn model override. Codex re-resumes its thread on a model change;
-  // claude/opencode2 pass it per invocation. Choice persists per session.
-  let sessionModel = null;
   let followSessionModel = null;
-  let sessionEffort = null;
-  let effectiveModelId = () => '';
-  let effectiveEffort = () => '';
-  const isDsh = sess.backend === 'dsh';
-  // DSH saves confirmed choices in the session itself. Only keep a pending
-  // override until ACP acknowledges it, including while a send is queued.
-  let dshPending = false;
-  if (['claude', 'opencode2', 'codex', 'kiro', 'agy', 'dsh'].includes(sess.backend)) {
-    const mount = document.getElementById('model-mount');
-    if (mount) {
-      const saveChoice = (field, value) => {
-        try { localStorage.setItem('usher.' + field + '.' + id, value); } catch {/* private mode */}
-      };
-      const savedChoice = field => {
-        if (isDsh) return '';
-        try { return localStorage.getItem('usher.' + field + '.' + id) || ''; } catch { return ''; }
-      };
-      sessionModel = makeDropdown({
-        label: 'Model',
-        placeholder: 'model',
-        allowCustom: !isDsh,
-        onChange: (v) => {
-          if (isDsh) dshPending = true;
-          else saveChoice('sessionModel', v);
-          renderEffort();
-          updateSummary();
-        },
-      });
-      sessionModel.el.classList.add('model-dd');
-      mount.appendChild(sessionModel.el);
-      // Reasoning-effort row (ChatGPT-style settings popover) — only shown
-      // when the effective model exposes variants; the choice rides the
-      // model id as #variant.
-      const effortMount = document.getElementById('effort-mount');
-      const effortRow = document.getElementById('settings-row-effort');
-      sessionEffort = makeDropdown({
-        label: 'Thinking level',
-        placeholder: 'effort',
-        onChange: (v) => {
-          if (isDsh) dshPending = true;
-          else saveChoice('sessionEffort', v);
-          updateSummary();
-        },
-      });
-      sessionEffort.el.classList.add('model-dd', 'effort-dd');
-      if (effortMount) effortMount.appendChild(sessionEffort.el);
-      const summaryEl = document.getElementById('model-summary');
-      const updateSummary = () => {
-        if (!summaryEl) return;
-        const label = sessionModel.getDisplayLabel ? sessionModel.getDisplayLabel() : '';
-        const effort = effectiveEffort();
-        const shortName = isDsh ? label.replace(/^DeepSeek-/i, '') : label;
-        summaryEl.textContent = (shortName || 'Model') + (effort ? ' · ' + effort : '');
-        summaryEl.title = [label, effort, 'Model and effort settings'].filter(Boolean).join(' · ');
-        summaryEl.hidden = false;
-      };
-      let catalogChoices = [];
-      let restingName = (sess.runtime && sess.runtime.model) || '';
-      let restingId = (sess.runtime && sess.runtime.model) || '';
-      let restingEffort = (sess.runtime && sess.runtime.effort) || '';
-      const baseOf = (m) => { const i = String(m || '').indexOf('#'); return i < 0 ? String(m || '') : String(m).slice(0, i); };
-      const variantOf = (m) => { const i = String(m || '').indexOf('#'); return i < 0 ? '' : String(m).slice(i + 1); };
-      const displayNameOf = (mid) => {
-        const base = baseOf(mid);
-        const hit = catalogChoices.find(m => m.id === base);
-        return (hit && (hit.display_name || hit.id)) || '';
-      };
-      // The id the next send would run as: explicit override wins, else the
-      // session's live/default model.
-      effectiveModelId = () => {
-        const override = sessionModel.getValue() || '';
-        if (override) return override;
-        return restingId;
-      };
-      // The effort the next send would use; hidden (empty) when the effective
-      // model exposes no effort levels.
-      effectiveEffort = () => (sessionEffort && effortRow && !effortRow.hidden)
-        ? (sessionEffort.getValue() || '') : '';
-      const renderEffort = () => {
-        if (!sessionEffort) return;
-        const base = baseOf(effectiveModelId());
-        const entry = catalogChoices.find(m => m.id === base);
-        const levels = (entry && entry.thinking_levels) || [];
-        if (!levels.length) {
-          if (effortRow) effortRow.hidden = true;
-          return;
-        }
-        if (effortRow) effortRow.hidden = false;
-        if (isDsh) {
-          const level = base === restingId && levels.includes(restingEffort) ? restingEffort : entry.default_effort;
-          const options = levels.map(id => ({ id, label: id.charAt(0).toUpperCase() + id.slice(1) }));
-          if (!levels.includes(level)) options.unshift({ id: '', label: 'Auto' });
-          sessionEffort.setOptions(options);
-          sessionEffort.setValue(levels.includes(level) ? level : '');
-          return;
-        }
-        const current = variantOf(effectiveModelId()) || savedChoice('sessionEffort') || restingEffort;
-        sessionEffort.setOptions([
-          { id: '', label: 'auto' },
-          ...levels.map(l => ({ id: l, label: l })),
-        ]);
-        sessionEffort.setValue(levels.includes(current) ? current : '');
-      };
-      const buildOpts = () => {
-        const restingBase = baseOf(restingId);
-        const opts = [
-          { id: '', label: restingName || 'Default' },
-          ...catalogChoices.filter(m => m.id !== 'default' && m.id !== restingBase && !m.current_only)
-            .map(m => ({ id: m.id, label: m.display_name || m.id })),
-        ];
-        const current = savedChoice('sessionModel');
-        if (current && current !== restingBase && !opts.some(o => o.id === current)) {
-          opts.push({ id: current, label: displayNameOf(current) || current });
-        }
-        return opts;
-      };
-      // Live-follow the session's model/effort at resting state: after a turn
-      // the runtime event names what actually ran.
-      followSessionModel = (model, effort) => {
-        if (isDsh) {
-          if (!model || (dshPending && (model !== effectiveModelId() ||
-              (effectiveEffort() && effort !== effectiveEffort())))) return;
-          dshPending = false;
-          if (restingId === model && restingEffort === effort && !sessionModel.getValue()) return;
-          restingEffort = effort || '';
-        } else {
-          if (sessionModel.getValue()) return;
-          if (effort) restingEffort = effort;
-        }
-        if (model) {
-          restingId = model;
-          restingName = displayNameOf(model) || model;
-        }
-        if (!model && !effort) return;
-        sessionModel.setOptions(buildOpts());
-        sessionModel.setValue('');
+  let sendModel = () => '';
+  if (!readOnly) {
+    const summaryEl = document.getElementById('model-summary');
+    const effortRow = document.getElementById('settings-row-effort');
+    const backend = sess.backend;
+    const persist = acceptsCustomModel(backend);
+    // For sessions that persist their own configuration, only override it
+    // until a runtime event confirms this pick. Older queued turns may still
+    // report the previous model in the meantime.
+    let pending = false;
+    let choices = [];
+    let [restingId, variant] = (sess.runtime?.model || '').split('#');
+    let restingEffort = variant || sess.runtime?.effort || '';
+    const saved = key => {
+      if (!persist) return '';
+      try { return localStorage.getItem(key) || ''; } catch { return ''; }
+    };
+    const save = (key, value) => {
+      if (!persist) return;
+      try { localStorage.setItem(key, value); } catch { /* Private mode */ }
+    };
+    const modelKey = 'usher.sessionModel.' + id;
+    const effortKey = base => 'usher.sessionEffort.' + id + '.' + base;
+    const modelDD = makeDropdown({
+      label: 'Model',
+      placeholder: 'Model',
+      allowCustom: acceptsCustomModel(backend),
+      onChange: value => {
+        pending = true;
+        save(modelKey, value);
         renderEffort();
         updateSummary();
-      };
-      loadModelCatalogs().then(data => {
-        catalogChoices = (data.models || {})[sess.backend] || [];
-        // The resting (non-override) state shows the model the session is
-        // actually running — named by the catalog when known, falling back to
-        // the backend's default — instead of a bare "Default".
-        if (restingId) {
-          restingName = displayNameOf(restingId) || restingName || restingId;
-        } else if (!restingName) {
-          restingId = defaultModelId(sess.backend, catalogChoices, data.defaults);
-          restingName = displayNameOf(restingId) || restingId || '';
-        }
-        // The dropdown is an OVERRIDE control: its resting state follows the
-        // session's live model (above); only an explicit user pick
-        // (persisted) changes what's sent.
-        let current = savedChoice('sessionModel');
-        if (current && current === baseOf(restingId)) current = '';
-        sessionModel.setOptions(buildOpts());
-        sessionModel.setValue(current);
-        renderEffort();
+      },
+    });
+    const effortDD = makeDropdown({
+      label: 'Thinking level',
+      placeholder: 'Auto',
+      filterable: false,
+      onChange: value => {
+        pending = true;
+        save(effortKey(baseId()), value);
         updateSummary();
-      });
+      },
+    });
+    modelDD.el.classList.add('model-dd');
+    effortDD.el.classList.add('model-dd', 'effort-dd');
+    document.getElementById('model-mount').appendChild(modelDD.el);
+    document.getElementById('effort-mount').appendChild(effortDD.el);
+
+    const baseId = () => modelDD.getValue() || restingId;
+    const effort = () => effortRow.hidden ? '' : effortDD.getValue();
+    function updateSummary() {
+      const label = modelDD.getDisplayLabel();
+      const shortName = backend === 'dsh' ? label.replace(/^DeepSeek-/i, '') : label;
+      summaryEl.textContent = [shortName || 'Model', effort()].filter(Boolean).join(' · ');
+      summaryEl.title = [label, effort(), 'Model and effort settings'].filter(Boolean).join(' · ');
+      summaryEl.hidden = !choices.length && !acceptsCustomModel(backend);
     }
+    function renderEffort() {
+      const base = baseId();
+      const entry = choices.find(m => m.id === base);
+      const current = base === restingId ? restingEffort : '';
+      setEffortOptions(effortDD, effortRow, entry, saved(effortKey(base)), current || entry?.default_effort);
+    }
+    function renderModels() {
+      const label = choices.find(m => m.id === restingId)?.display_name || restingId || 'Default';
+      const options = [
+        {id: '', label},
+        ...choices.filter(m => m.id !== 'default' && m.id !== restingId && !m.current_only)
+          .map(m => ({id: m.id, label: m.display_name || m.id})),
+      ];
+      const override = saved(modelKey);
+      if (override && override !== restingId && !options.some(o => o.id === override)) {
+        options.push({id: override, label: choices.find(m => m.id === override)?.display_name || override});
+      }
+      modelDD.setOptions(options);
+      modelDD.setValue(override === restingId ? '' : override);
+      renderEffort();
+      updateSummary();
+    }
+    followSessionModel = (model, level) => {
+      if (!model && !level) return;
+      const [base, variant] = (model || restingId).split('#');
+      level = variant || level || '';
+      if (pending && (base !== baseId() || (effort() && effort() !== level))) return;
+      pending = false;
+      if (restingId === base && (!level || restingEffort === level) && !modelDD.getValue()) return;
+      restingEffort = level || (base === restingId ? restingEffort : '');
+      restingId = base;
+      renderModels();
+    };
+    loadModelCatalogs().then(data => {
+      if (!summaryEl.isConnected) return;
+      choices = data.models[backend] || [];
+      restingId ||= defaultModelId(backend, choices, data.defaults);
+      renderModels();
+    });
+    sendModel = () => {
+      if (!persist && !pending) return '';
+      const base = baseId();
+      return effort() && base ? base + '#' + effort() : modelDD.getValue() || '';
+    };
   }
 
   // Model name doubles as the settings trigger: click it to open the
@@ -1304,12 +1256,7 @@ export async function showDetail(id) {
     });
   }
 
-  const queue = setupSendQueue(id, chatEl, () => {
-    if (isDsh && !dshPending) return '';
-    const effort = effectiveEffort();
-    const base = effectiveModelId();
-    return effort && base ? base.split('#')[0] + '#' + effort : sessionModel?.getValue() || '';
-  });
+  const queue = setupSendQueue(id, chatEl, sendModel);
   openEventStream(id, chatEl, queue, followSessionModel);
   if (promptEl && sendBtn) {
     promptEl.addEventListener('keydown', (e) => {

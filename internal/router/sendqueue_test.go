@@ -260,3 +260,26 @@ func TestStopDuringStartup(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestImmediateModelFailureKeepsWebMessage(t *testing.T) {
+	const id = "abc12345"
+	r, rt := newHeldRouter(t)
+	events, unsub := r.SubscribeSession(id)
+	defer unsub()
+	rt.start = func(string) error { return errors.New("model change rejected") }
+	if queued, err := r.Submit(id, "preserve this", "model#high", ""); err != nil || queued {
+		t.Fatalf("submit: %v %v", queued, err)
+	}
+	timeout := time.After(3 * time.Second)
+	for r.SendState(id).Active != "" {
+		select {
+		case <-events:
+		case <-timeout:
+			t.Fatal("send did not settle")
+		}
+	}
+	s := r.SendState(id)
+	if !s.Paused || len(s.Queue) != 1 || s.Queue[0].Text != "preserve this" || s.Queue[0].Model != "model#high" {
+		t.Fatalf("failed send lost: %+v", s)
+	}
+}

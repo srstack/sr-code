@@ -110,7 +110,9 @@ func v2Do(req *http.Request) ([]byte, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+	// Session mutations (including model changes) acknowledge success
+	// with 204. Retrying a successful POST can duplicate a prompt.
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("opencode2 service: %s %s → %s", req.Method, req.URL.Path, resp.Status)
 	}
 	return io.ReadAll(resp.Body)

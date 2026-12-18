@@ -216,7 +216,7 @@ func (c *ModelCatalog) Models(ctx context.Context) ([]backend.Model, error) {
 	var out []backend.Model
 	for _, m := range c.list(ctx) {
 		if m.ID != "" {
-			bm := backend.Model{ID: m.ID, DisplayName: m.Name}
+			bm := backend.Model{ID: m.ID, DisplayName: m.Name, DefaultEffort: m.DefaultEffort}
 			if len(m.EffortLevels) > 0 {
 				bm.ThinkingLevels = append([]string(nil), m.EffortLevels...)
 			}
@@ -229,9 +229,10 @@ func (c *ModelCatalog) Models(ctx context.Context) ([]backend.Model, error) {
 // ValidateModel is permissive: the catalog probe can fail offline, and a wrong
 // id fails at spawn with a visible error in the session.
 func (c *ModelCatalog) ValidateModel(ctx context.Context, model string) error {
+	base, effort, _ := strings.Cut(model, "#")
 	for _, m := range c.list(ctx) {
-		if m.ID == model {
-			return nil
+		if m.ID == base {
+			return (backend.Model{ID: base, ThinkingLevels: m.EffortLevels}).ValidateEffort(effort)
 		}
 	}
 	return nil

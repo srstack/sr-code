@@ -105,3 +105,22 @@ func TestModelsFromRPC(t *testing.T) {
 		t.Fatalf("fallback name model = %#v", got[1])
 	}
 }
+
+func TestColdCatalogUsesPiCapabilities(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "pi")
+	const script = `#!/bin/sh
+case "$*" in *--no-session*) ;; *) exit 1 ;; esac
+IFS= read -r line
+printf '%s\n' '{"type":"response","id":"1","success":true,"data":{"models":[{"provider":"p","id":"m","reasoning":true,"thinkingLevelMap":{"minimal":null,"max":"max"}}]}}'
+IFS= read -r line
+`
+	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	c := Models{Path: filepath.Join(dir, "models.json"), Bin: bin, SessionsDir: dir}
+	models, err := c.Models(t.Context())
+	if err != nil || len(models) != 1 || !slices.Equal(models[0].ThinkingLevels, []string{"off", "low", "medium", "high", "max"}) {
+		t.Fatalf("models=%+v, err=%v", models, err)
+	}
+}

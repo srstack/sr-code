@@ -21,14 +21,13 @@ const catalogTTL = 24 * time.Hour
 type ModelCatalog struct {
 	Cmd string
 
-	mu            sync.Mutex
-	cached        []backend.Model
-	defaultModel  string
-	defaultEffort string
-	cachedAt      time.Time
+	mu           sync.Mutex
+	cached       []backend.Model
+	defaultModel string
+	cachedAt     time.Time
 }
 
-var agyVariantRE = regexp.MustCompile(`^(.*)-(low|medium|high|xhigh)$`)
+var agyVariantRE = regexp.MustCompile(`^(.*)-(none|low|medium|high|xhigh|max)$`)
 
 func parseModelCatalog(out string) ([]backend.Model, string, string, bool) {
 	type entry struct {
@@ -103,6 +102,7 @@ func parseModelCatalog(out string) ([]backend.Model, string, string, bool) {
 	} else if len(models[0].ThinkingLevels) > 0 {
 		defaultEffort = models[0].ThinkingLevels[len(models[0].ThinkingLevels)-1]
 	}
+	models[0].DefaultEffort = defaultEffort
 	return models, defaultModel, defaultEffort, true
 }
 
@@ -118,13 +118,12 @@ func (c *ModelCatalog) list(ctx context.Context) []backend.Model {
 	if err != nil {
 		return c.cached
 	}
-	models, def, effort, ok := parseModelCatalog(string(out))
+	models, def, _, ok := parseModelCatalog(string(out))
 	if !ok {
 		return c.cached
 	}
 	c.cached = models
 	c.defaultModel = def
-	c.defaultEffort = effort
 	c.cachedAt = time.Now()
 	return c.cached
 }
@@ -136,6 +135,7 @@ func (c *ModelCatalog) Models(ctx context.Context) ([]backend.Model, error) {
 			out = append(out, backend.Model{
 				ID:             m.ID,
 				DisplayName:    m.DisplayName,
+				DefaultEffort:  m.DefaultEffort,
 				ThinkingLevels: append([]string(nil), m.ThinkingLevels...),
 			})
 		}
@@ -144,10 +144,10 @@ func (c *ModelCatalog) Models(ctx context.Context) ([]backend.Model, error) {
 }
 
 func (c *ModelCatalog) ValidateModel(ctx context.Context, model string) error {
-	base, _, _ := strings.Cut(model, "#")
+	base, effort := splitAgyModel(model)
 	for _, m := range c.list(ctx) {
 		if m.ID == base {
-			return nil
+			return m.ValidateEffort(effort)
 		}
 	}
 	return nil // permissive when offline/custom model
@@ -170,15 +170,10 @@ func (c *ModelCatalog) DefaultEffort(ctx context.Context, model string) (string,
 	}
 	for _, m := range c.cached {
 		if m.ID == base {
-			if c.defaultEffort != "" {
-				return c.defaultEffort, nil
-			}
-			if len(m.ThinkingLevels) > 0 {
-				return m.ThinkingLevels[len(m.ThinkingLevels)-1], nil
-			}
+			return m.DefaultEffort, nil
 		}
 	}
-	return c.defaultEffort, nil
+	return "", nil
 }
 
 func (c *ModelCatalog) ContextWindow(context.Context, string) int64 { return 0 }

@@ -173,7 +173,7 @@ func (r *Runtime) Start(ctx context.Context, req backend.StartRequest) (string, 
 		return "", nil, err
 	}
 	meta := kiroSessionMeta(req.Model)
-	id, err := w.conn.SessionNewWithMeta(ctx, req.Cwd, meta)
+	id, settings, err := w.conn.SessionNewWithMeta(ctx, req.Cwd, meta)
 	if err != nil || id == "" {
 		w.conn.Close()
 		if err == nil {
@@ -182,6 +182,12 @@ func (r *Runtime) Start(ctx context.Context, req backend.StartRequest) (string, 
 		return "", nil, err
 	}
 	w.id = id
+	// Some versions ignore session/new metadata. Apply any unconfirmed
+	// selection through the same configuration path as a resumed session.
+	if err := r.applyModel(ctx, w, req.Model, settings); err != nil {
+		w.conn.Close()
+		return "", nil, err
+	}
 	r.mu.Lock()
 	r.workers[id] = w
 	r.evictIdleLocked()
@@ -211,32 +217,30 @@ func kiroSessionMeta(model string) map[string]any {
 
 // applyModel selects a per-turn model/effort through the ACP generation's
 // supported config channel.
-func (r *Runtime) applyModel(ctx context.Context, w *worker, model string) {
+func (r *Runtime) applyModel(ctx context.Context, w *worker, model string, settings map[string]string) error {
 	if model == "" || model == "default" {
-		return
+		return nil
 	}
-	modelName, effort, _ := strings.Cut(model, "#")
-	if modelName == "default" {
-		modelName = ""
-	}
-	if isV3(w.id) {
-		if modelName != "" {
-			if err := w.conn.SessionSetConfigOption(ctx, w.id, "model", modelName); err != nil {
-				r.logger.Warn("kiro set model failed; sending with current", "session", w.id, "model", modelName, "err", err)
-			}
-		}
+	name, effort, _ := strings.Cut(model, "#")
+	if !isV3(w.id) {
 		if effort != "" {
-			if err := w.conn.SessionSetConfigOption(ctx, w.id, "effortLevel", effort); err != nil {
-				r.logger.Warn("kiro set effort failed; sending with current", "session", w.id, "effort", effort, "err", err)
-			}
+			return errors.New("legacy Kiro sessions do not support thinking levels")
 		}
-		return
+		return w.conn.SessionSetModel(ctx, w.id, name)
 	}
-	if modelName != "" {
-		if err := w.conn.SessionSetModel(ctx, w.id, modelName); err != nil {
-			r.logger.Warn("kiro set model failed; sending with current", "session", w.id, "model", modelName, "err", err)
+	if name != settings["model"] {
+		var err error
+		settings, err = w.conn.SessionSetConfigOption(ctx, w.id, "model", name)
+		if err != nil {
+			return fmt.Errorf("kiro set model %q: %w", name, err)
 		}
 	}
+	if effort != "" && effort != settings["effortLevel"] {
+		if _, err := w.conn.SessionSetConfigOption(ctx, w.id, "effortLevel", effort); err != nil {
+			return fmt.Errorf("kiro set effort %q: %w", effort, err)
+		}
+	}
+	return nil
 }
 
 func (r *Runtime) Send(ctx context.Context, id, prompt, cwd string) (<-chan backend.Event, error) {
@@ -248,7 +252,9 @@ func (r *Runtime) SendWithModel(ctx context.Context, id, prompt, cwd, model stri
 	if err != nil {
 		return nil, err
 	}
-	r.applyModel(ctx, w, model)
+	if err := r.applyModel(ctx, w, model, nil); err != nil {
+		return nil, err
+	}
 	return r.runTurn(ctx, w, prompt, false), nil
 }
 

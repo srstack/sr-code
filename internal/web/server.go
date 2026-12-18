@@ -181,6 +181,13 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		}(name)
 	}
 	wg.Wait()
+	// Legacy Kiro can switch models in existing sessions via session/set_model,
+	// but does not accept the v3 effort option or support new sessions.
+	if b, ok := s.router.Backend("kiro-legacy"); ok && b.Runtime != nil {
+		for _, m := range models["kiro"] {
+			models["kiro-legacy"] = append(models["kiro-legacy"], backend.Model{ID: m.ID, DisplayName: m.DisplayName})
+		}
+	}
 	writeJSON(w, http.StatusOK, struct {
 		Backends []string                   `json:"backends"`
 		Models   map[string][]backend.Model `json:"models"`

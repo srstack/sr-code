@@ -179,25 +179,25 @@ func (r *Runtime) defaultModelEffort(ctx context.Context) (string, string) {
 	return m, e
 }
 
-func (r *Runtime) applyModel(ctx context.Context, w *worker, model string) {
+func (r *Runtime) applyModel(ctx context.Context, w *worker, model string) error {
 	if model == "" || model == "default" {
-		return
+		return nil
 	}
 	base, effort := splitAgyModel(model)
-	if base != "" && base != "default" {
-		if err := w.conn.SessionSetConfigOption(ctx, w.id, "model", base); err != nil {
-			r.logger.Warn("agy set model failed; sending with current", "session", w.id, "model", base, "err", err)
-		} else {
-			w.model = base
+	if base != "" && base != "default" && base != w.model {
+		settings, err := w.conn.SessionSetConfigOption(ctx, w.id, "model", base)
+		if err != nil {
+			return fmt.Errorf("agy set model %q: %w", base, err)
 		}
+		w.model, w.effort = base, settings["thought_level"]
 	}
-	if effort != "" {
-		if err := w.conn.SessionSetConfigOption(ctx, w.id, "thought_level", effort); err != nil {
-			r.logger.Warn("agy set effort failed; sending with current", "session", w.id, "effort", effort, "err", err)
-		} else {
-			w.effort = effort
+	if effort != "" && effort != w.effort {
+		if _, err := w.conn.SessionSetConfigOption(ctx, w.id, "thought_level", effort); err != nil {
+			return fmt.Errorf("agy set effort %q: %w", effort, err)
 		}
+		w.effort = effort
 	}
+	return nil
 }
 
 func (r *Runtime) workerFor(ctx context.Context, id, cwd string) (*worker, error) {
@@ -281,7 +281,7 @@ func (r *Runtime) Start(ctx context.Context, req backend.StartRequest) (string, 
 		r.releaseStart()
 		return "", nil, err
 	}
-	id, err := w.conn.SessionNew(ctx, req.Cwd)
+	id, settings, err := w.conn.SessionNewWithMeta(ctx, req.Cwd, nil)
 	if err != nil || id == "" {
 		r.releaseStart()
 		w.conn.Close()
@@ -291,8 +291,15 @@ func (r *Runtime) Start(ctx context.Context, req backend.StartRequest) (string, 
 		return "", nil, err
 	}
 	w.id = id
-	w.model, w.effort = r.defaultModelEffort(ctx)
-	r.applyModel(ctx, w, req.Model)
+	w.model, w.effort = settings["model"], settings["thought_level"]
+	if err := r.applyModel(ctx, w, req.Model); err != nil {
+		r.releaseStart()
+		w.conn.Close()
+		return "", nil, err
+	}
+	if w.model == "" {
+		w.model, w.effort = r.defaultModelEffort(ctx)
+	}
 	r.mu.Lock()
 	r.starting--
 	w.busy = true
@@ -310,7 +317,12 @@ func (r *Runtime) SendWithModel(ctx context.Context, id, prompt, cwd, model stri
 	if err != nil {
 		return nil, err
 	}
-	r.applyModel(ctx, w, model)
+	if err := r.applyModel(ctx, w, model); err != nil {
+		r.mu.Lock()
+		w.busy = false
+		r.mu.Unlock()
+		return nil, err
+	}
 	return r.runTurn(ctx, w, prompt, false), nil
 }
 

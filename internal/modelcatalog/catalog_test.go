@@ -147,6 +147,7 @@ done
 }
 
 func TestClaudeValidateModel(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "")
 	catalog := Claude{}
 	for _, model := range []string{"sonnet", "claude-sonnet-4-5-20250929"} {
 		if err := catalog.ValidateModel(context.Background(), model); err != nil {
@@ -155,5 +156,47 @@ func TestClaudeValidateModel(t *testing.T) {
 	}
 	if err := catalog.ValidateModel(context.Background(), "arbitrary"); err == nil {
 		t.Error("unknown Claude model accepted")
+	}
+}
+
+func TestClaudeModelEffort(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	c := &Claude{}
+	for _, m := range []string{"opus#xhigh", "claude-sonnet-4-6#high", "claude-opus-4-7[1m]#max", "claude-fable-5-2#xhigh"} {
+		if err := c.ValidateModel(t.Context(), m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, m := range []string{"haiku#high", "claude-sonnet-4-6#xhigh", "claude-sonnet-4-5#high", "opus#bad"} {
+		if c.ValidateModel(t.Context(), m) == nil {
+			t.Errorf("accepted %q", m)
+		}
+	}
+}
+
+func TestClaudeUsesCLICapabilitiesIncludingDefault(t *testing.T) {
+	t.Setenv("ANTHROPIC_MODEL", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	bin := filepath.Join(t.TempDir(), "claude")
+	const script = `#!/bin/sh
+case "$*" in *--no-session-persistence*) ;; *) exit 1 ;; esac
+IFS= read -r line
+printf '%s\n' '{"type":"control_response","response":{"request_id":"models","response":{"models":[{"value":"default","displayName":"Default","supportedEffortLevels":["low","high"]},{"value":"haiku","supportedEffortLevels":["low","medium"]}]}}}'
+`
+	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	c := &Claude{Cmd: bin}
+	ctx := t.Context()
+	if def, err := c.DefaultModel(ctx); err != nil || def != "default" {
+		t.Fatalf("default=%q err=%v", def, err)
+	}
+	for _, ref := range []string{"default#high", "haiku#medium"} {
+		if err := c.ValidateModel(ctx, ref); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if c.ValidateModel(ctx, "haiku#high") == nil {
+		t.Fatal("accepted unavailable level")
 	}
 }

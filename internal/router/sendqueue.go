@@ -66,7 +66,7 @@ func (r *Router) sendChangedLocked(id string) {
 // between a terminal event and its successor, even during an interrupt RPC.
 func (r *Router) reserveLocked(id string, sess core.Session, p pendingSend) func() {
 	ctx, cancel := context.WithCancel(context.Background())
-	tok := &sendToken{id: p.ID, backend: sess.Backend, cancel: cancel}
+	tok := &sendToken{id: p.ID, backend: sess.Backend, cancel: cancel, restoreOnFailure: p.web}
 	if r.runTurn == nil {
 		tok.starting = make(chan struct{})
 	}
@@ -102,9 +102,7 @@ func (r *Router) promoteLocked(id string) (func(), error) {
 	} else {
 		r.sendQueue[id] = q[1:]
 	}
-	start := r.reserveLocked(id, sess, p)
-	r.activeSend[id].restoreOnFailure = p.web
-	return start, nil
+	return r.reserveLocked(id, sess, p), nil
 }
 
 func (r *Router) ResumeQueue(id, head string) error {
@@ -167,6 +165,11 @@ func (r *Router) submit(id, after string, p pendingSend) (bool, error) {
 	}
 	if b, ok := r.backends[sess.Backend]; ok && b.Runtime == nil {
 		return false, readOnlyError(sess.Backend)
+	}
+	if b := r.backends[sess.Backend]; p.Model != "" && b.Models != nil {
+		if err := r.ValidateModel(context.Background(), sess.Backend, p.Model); err != nil {
+			return false, err
+		}
 	}
 	p.ID = rand.Text()
 	r.sendMu.Lock()

@@ -38,16 +38,20 @@ type header struct {
 }
 
 type entry struct {
-	Type      string          `json:"type"`
-	ID        string          `json:"id"`
-	ParentID  *string         `json:"parentId"`
-	Timestamp time.Time       `json:"timestamp"`
-	Message   json.RawMessage `json:"message"`
+	Type          string          `json:"type"`
+	ID            string          `json:"id"`
+	Provider      string          `json:"provider"`
+	ModelID       string          `json:"modelId"`
+	ThinkingLevel string          `json:"thinkingLevel"`
+	ParentID      *string         `json:"parentId"`
+	Timestamp     time.Time       `json:"timestamp"`
+	Message       json.RawMessage `json:"message"`
 }
 
 type message struct {
 	Role       string          `json:"role"`
 	Content    json.RawMessage `json:"content"`
+	Provider   string          `json:"provider"`
 	Model      string          `json:"model"`
 	ToolCallID string          `json:"toolCallId"`
 	ToolName   string          `json:"toolName"`
@@ -62,6 +66,13 @@ type block struct {
 	ID        string          `json:"id"`
 	Name      string          `json:"name"`
 	Arguments json.RawMessage `json:"arguments"`
+}
+
+func modelRef(provider, id string) string {
+	if provider == "" || id == "" {
+		return id
+	}
+	return provider + "/" + id
 }
 
 func ReadSessionMeta(path string) (core.SessionMeta, error) {
@@ -89,6 +100,12 @@ func ReadSessionMeta(path string) (core.SessionMeta, error) {
 		if !e.Timestamp.IsZero() {
 			meta.LastEventAt = e.Timestamp
 		}
+		switch e.Type {
+		case "model_change":
+			meta.Runtime.Model = modelRef(e.Provider, e.ModelID)
+		case "thinking_level_change":
+			meta.Runtime.Effort = e.ThinkingLevel
+		}
 		if e.Type != "message" {
 			continue
 		}
@@ -104,7 +121,7 @@ func ReadSessionMeta(path string) (core.SessionMeta, error) {
 			meta.LastInputAt = entryTime(e, m)
 		}
 		if m.Role == "assistant" && m.Model != "" {
-			meta.Runtime.Model = m.Model
+			meta.Runtime.Model = modelRef(m.Provider, m.Model)
 		}
 	}
 	return meta, sc.Err()

@@ -405,3 +405,34 @@ func TestStreamOnlyPreviewsAnswerText(t *testing.T) {
 		t.Fatal("expected a single thought status and the answer")
 	}
 }
+
+func TestChangedSelectionResumesIdleProcess(t *testing.T) {
+	bin, log := fakeClaude(t)
+	t.Setenv("FAKE_CLAUDE_LOG", log)
+	m := New(bin, "", "", nil, 1, nil, nil)
+	defer m.Shutdown()
+	for i, selection := range []string{"opus#low", "opus#low", "opus#high", "sonnet#low", ""} {
+		done, _, fresh, _, err := m.Send(t.Context(), "s", "hello", t.TempDir(), selection, i > 0)
+		if err != nil || fresh != (i == 0 || i == 2 || i == 3) {
+			t.Fatalf("turn %d: fresh=%v err=%v", i, fresh, err)
+		}
+		select {
+		case res := <-done:
+			if res.IsError || res.Effort == "" {
+				t.Fatalf("turn %d result=%+v", i, res)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timeout")
+		}
+	}
+	raw, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 3 || !strings.Contains(lines[0], "--session-id s --model opus --effort low") ||
+		!strings.Contains(lines[1], "--resume s --model opus --effort high") ||
+		!strings.Contains(lines[2], "--resume s --model sonnet --effort low") {
+		t.Fatalf("launches: %s", raw)
+	}
+}

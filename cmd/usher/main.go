@@ -238,7 +238,7 @@ func serve(args []string) error {
 
 	if dir := *projectsDir; dir != "" && isDir(dir) {
 		sources = append(sources, discovery.NewClaudeSource(dir))
-		backends["claude"] = backend.Backend{Runtime: sender.New(*claudeCmd, *permissionMode, dir, *tmuxSocket+"-claude", hookSockPath(*dataDir), *maxLiveSessions, !*disableUsherTools, h, logger), Transcript: transcript.Claude{}, Forker: transcript.ClaudeForker{}, Models: &modelcatalog.Claude{}}
+		backends["claude"] = backend.Backend{Runtime: sender.New(*claudeCmd, *permissionMode, dir, *tmuxSocket+"-claude", hookSockPath(*dataDir), *maxLiveSessions, !*disableUsherTools, h, logger), Transcript: transcript.Claude{}, Forker: transcript.ClaudeForker{}, Models: &modelcatalog.Claude{Cmd: *claudeCmd}}
 		defaultBackend = "claude"
 		logger.Info("claude backend enabled", "projects_dir", dir)
 	}
@@ -274,7 +274,7 @@ func serve(args []string) error {
 				extra = append(extra, "--extension", extensionPath)
 			}
 		}
-		piModels := piagent.Models{Path: filepath.Join(*dataDir, "pi-models.json")}
+		piModels := piagent.Models{Path: filepath.Join(*dataDir, "pi-models.json"), Bin: *piCmd, SessionsDir: dir, Extra: extra}
 		piRuntime := piagent.NewRuntime(*piCmd, dir, extra, *maxLiveSessions, piModels, h, logger)
 		backends["pi"] = backend.Backend{Runtime: piRuntime, Transcript: piagent.Transcript{}, Forker: piRuntime, Models: piModels}
 		if defaultBackend == "" {

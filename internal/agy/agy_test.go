@@ -151,3 +151,24 @@ func TestCommitShadowKeepsLiveAppend(t *testing.T) {
 		t.Fatalf("live shadow = %q, err=%v", raw, err)
 	}
 }
+
+func TestRejectedEffortReleasesAntigravityWorker(t *testing.T) {
+	const script = `IFS= read -r line
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid level"}}'
+IFS= read -r line
+`
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	conn, err := acp.Start(ctx, "sh", []string{"-c", script}, dir, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	rt := NewRuntime("", dir, 1, nil, nil)
+	w := &worker{conn: conn, id: "test", cwd: dir, model: "gemini", effort: "high"}
+	rt.workers[w.id] = w
+	if events, err := rt.SendWithModel(ctx, w.id, "blocked", dir, "gemini#low"); err == nil || events != nil || w.busy || w.effort != "high" {
+		t.Fatalf("failed effort: err=%v, busy=%v, effort=%q", err, w.busy, w.effort)
+	}
+}

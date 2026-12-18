@@ -23,6 +23,7 @@ type Result struct {
 	IsError       bool
 	Subtype       string
 	Model         string
+	Effort        string
 	ContextWindow int64
 }
 
@@ -48,16 +49,17 @@ func (r *turnRequest) finish(res Result) {
 }
 
 type process struct {
-	id       string
-	cmd      *exec.Cmd
-	in       io.WriteCloser
-	cwd      string
-	mu       sync.Mutex
-	turns    []*turnRequest // nil entry represents a spontaneous turn
-	controls map[string]context.CancelFunc
-	lastUsed time.Time
-	stopping bool
-	done     chan struct{}
+	id        string
+	cmd       *exec.Cmd
+	in        io.WriteCloser
+	cwd       string
+	selection string // CLI flags are fixed for the lifetime of this process.
+	mu        sync.Mutex
+	turns     []*turnRequest // nil entry represents a spontaneous turn
+	controls  map[string]context.CancelFunc
+	lastUsed  time.Time
+	stopping  bool
+	done      chan struct{}
 }
 
 type Manager struct {
@@ -85,18 +87,53 @@ func New(bin, settings, hookSock string, mcpArgs []string, maxLive int, hooks *h
 func (m *Manager) ensure(ctx context.Context, id, cwd, model string, resume bool) (*process, bool, error) {
 	m.mu.Lock()
 	if p := m.processes[id]; p != nil {
-		p.lastUsed = time.Now()
+		p.mu.Lock()
+		if p.stopping {
+			p.mu.Unlock()
+			m.mu.Unlock()
+			return nil, false, fmt.Errorf("Claude session %s is stopping", id)
+		}
+		if model == "" || model == p.selection {
+			p.lastUsed = time.Now()
+			p.mu.Unlock()
+			m.mu.Unlock()
+			return p, false, nil
+		}
+		// Model and effort are launch flags. Resume only after the previous
+		// writer has exited, without interrupting an ongoing turn.
+		if len(p.turns) != 0 {
+			p.mu.Unlock()
+			m.mu.Unlock()
+			return nil, false, fmt.Errorf("Claude session %s is busy", id)
+		}
+		p.stopping = true
+		p.mu.Unlock()
 		m.mu.Unlock()
-		return p, false, nil
+		stop(p)
+		select {
+		case <-p.done:
+		default:
+			return nil, false, fmt.Errorf("Claude session %s did not stop", id)
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		m.mu.Lock()
+		if m.processes[id] == p {
+			delete(m.processes, id)
+		}
+		m.mu.Unlock()
+		return m.ensure(ctx, id, cwd, model, true)
 	}
 	if len(m.processes) >= m.maxLive {
 		var victim *process
+		var oldest time.Time
 		for _, p := range m.processes {
 			p.mu.Lock()
-			busy := len(p.turns) > 0
+			busy, used := len(p.turns) > 0 || p.stopping, p.lastUsed
 			p.mu.Unlock()
-			if !busy && (victim == nil || p.lastUsed.Before(victim.lastUsed)) {
-				victim = p
+			if !busy && (victim == nil || used.Before(oldest)) {
+				victim, oldest = p, used
 			}
 		}
 		if victim != nil {
@@ -117,7 +154,13 @@ func (m *Manager) ensure(ctx context.Context, id, cwd, model string, resume bool
 		args = append(args, "--session-id", id)
 	}
 	if model != "" {
-		args = append(args, "--model", model)
+		base, effort, _ := strings.Cut(model, "#")
+		if base != "default" {
+			args = append(args, "--model", base)
+		}
+		if effort != "" {
+			args = append(args, "--effort", effort)
+		}
 	}
 	if m.settings != "" {
 		args = append(args, "--settings", m.settings)
@@ -142,7 +185,7 @@ func (m *Manager) ensure(ctx context.Context, id, cwd, model string, resume bool
 		m.mu.Unlock()
 		return nil, false, err
 	}
-	p := &process{id: id, cmd: cmd, in: in, cwd: cwd, controls: map[string]context.CancelFunc{}, lastUsed: time.Now(), done: make(chan struct{})}
+	p := &process{id: id, selection: model, cmd: cmd, in: in, cwd: cwd, controls: map[string]context.CancelFunc{}, lastUsed: time.Now(), done: make(chan struct{})}
 	m.processes[id] = p
 	m.mu.Unlock()
 	go m.readLoop(p, out)
@@ -178,6 +221,10 @@ func (m *Manager) Send(ctx context.Context, id, prompt, cwd, model string, resum
 	}
 	req := &turnRequest{done: make(chan Result, 1), deltas: make(chan Delta, 256)}
 	p.mu.Lock()
+	if p.stopping {
+		p.mu.Unlock()
+		return nil, nil, false, 0, fmt.Errorf("Claude session %s is stopping", id)
+	}
 	queuedAhead := len(p.turns)
 	p.turns = append(p.turns, req)
 	p.lastUsed = time.Now()
@@ -185,7 +232,12 @@ func (m *Manager) Send(ctx context.Context, id, prompt, cwd, model string, resum
 	msg := map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": []map[string]string{{"type": "text", "text": prompt}}}}
 	if err := write(p, msg); err != nil {
 		p.mu.Lock()
-		p.turns = p.turns[:len(p.turns)-1]
+		for i, pending := range p.turns {
+			if pending == req {
+				p.turns = append(p.turns[:i], p.turns[i+1:]...)
+				break
+			}
+		}
 		p.mu.Unlock()
 		return nil, nil, fresh, 0, err
 	}
@@ -316,7 +368,8 @@ func (m *Manager) handleLine(p *process, line []byte) {
 				usage = fallbackUsage
 			}
 		}
-		req.finish(Result{IsError: e.IsError, Subtype: e.Subtype, Model: model, ContextWindow: usage.ContextWindow})
+		_, effort, _ := strings.Cut(p.selection, "#")
+		req.finish(Result{IsError: e.IsError, Subtype: e.Subtype, Model: model, Effort: effort, ContextWindow: usage.ContextWindow})
 	}
 }
 
