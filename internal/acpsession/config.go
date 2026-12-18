@@ -95,8 +95,8 @@ func (w *worker) configure(ctx context.Context, method string, params map[string
 	return nil
 }
 
-func (w *worker) newSession(ctx context.Context) error {
-	return w.configure(ctx, "session/new", map[string]any{"cwd": w.cwd, "mcpServers": []any{}})
+func (w *worker) newSession(ctx context.Context, servers ...acp.MCPServer) error {
+	return w.configure(ctx, "session/new", acp.SessionParams(w.cwd, "", servers...))
 }
 
 func (w *worker) setOption(ctx context.Context, id, value string) error {

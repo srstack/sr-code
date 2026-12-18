@@ -559,7 +559,7 @@ details[open] > .interfaces-toggle::after { transform: rotate(45deg); }
   font-style: italic;
 }
 
-.sidebar-section :is(#sidebar-review, #sidebar-running, #sidebar-pinned):not(:empty) {
+.sidebar-section :is(#sidebar-review, #sidebar-running, #sidebar-unread, #sidebar-pinned):not(:empty) {
   margin-bottom: var(--space-2);
   padding-bottom: var(--space-2);
   border-bottom: 1px solid var(--border);
@@ -568,6 +568,7 @@ details[open] > .interfaces-toggle::after { transform: rotate(45deg); }
 .sidebar-group-count { font-variant-numeric: tabular-nums; }
 #sidebar-review .sidebar-group-count { color: var(--warning-text); }
 #sidebar-running .sidebar-group-count { color: var(--accent); }
+#sidebar-unread .sidebar-group-count { color: var(--unread); }
 
 /* Sidebar width resizer: a 2px visual line with a wider invisible hit area.
  * No color at rest; a faint accent line only while hovering/dragging. */
@@ -4311,3 +4312,60 @@ pre.raw-markdown {
   .start-pickers .dropdown { width: fit-content; }
   #new-backend { max-width: 42cqi; }
 }
+
+/* Inline Mermaid diagrams and fullscreen pan/zoom. */
+sr-diagram:empty { display: none; }
+sr-diagram:not(:empty) { display: block; cursor: zoom-in; background: var(--bg-base); padding: 0.5rem; overflow: auto; }
+sr-diagram svg { display: block; margin: auto; max-width: 100%; height: auto; }
+.code-block pre[hidden] { display: none; }
+.pele {
+  --pele-bg: var(--bg-canvas);
+  --pele-fg: var(--text);
+  --pele-muted: var(--text-muted);
+  --pele-line: var(--text-muted);
+  --pele-surface: var(--bg-subtle);
+  --pele-surface-alt: var(--bg-sidebar);
+  --pele-border: var(--border-strong);
+  --pele-accent: var(--accent);
+  --pele-critical: var(--danger);
+  --pele-error: var(--danger);
+}
+#diagram-viewer {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 2vh;
+  border: 0;
+  outline: none; /* showModal() focuses the dialog itself */
+  background: rgba(0, 0, 0, 0.85);
+  overflow: hidden;
+  --pele-zoom-top: calc(24px + 2.5rem);
+  overscroll-behavior: contain;
+  cursor: zoom-out;
+}
+/* Scoped to [open]: an unconditional display would beat the UA's dialog:not([open]). */
+#diagram-viewer[open] { display: flex; align-items: flex-start; justify-content: center; }
+#diagram-viewer > svg { margin: auto; cursor: auto; background: var(--bg-canvas); border-radius: var(--radius-md); }
+/* pele's buttons are a fixed 24px (a 30px column); scale it to the 40px of ×. */
+#diagram-viewer .pele-zoom { transform: scale(1.3333); transform-origin: top right; }
+#diagram-viewer .diagram-close {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 2.5rem;
+  height: 2.5rem;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: rgba(0, 0, 0, 0.4);
+  color: #fff;
+  font: inherit;
+  font-size: 1.5rem;
+  line-height: 1;
+  cursor: pointer;
+}
+#diagram-viewer .diagram-close:hover { background: rgba(255, 255, 255, 0.2); }

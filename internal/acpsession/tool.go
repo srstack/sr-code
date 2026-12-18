@@ -3,14 +3,20 @@ package acpsession
 import (
 	"encoding/json"
 	"strings"
+
+	"github.com/nexustar/usher/internal/core"
 )
 
 // ToolTarget picks the most informative argument to show beside a tool name.
 // Keys are tried per tool; unknown tools fall back to the first string value in
-// document order. The result is capped at 120 runes.
+// document order. Only display previews are capped at 120 runes.
 func ToolTarget(name, argsRaw string) string {
 	if strings.TrimSpace(argsRaw) == "" {
 		return ""
+	}
+	if core.IsImageTool(name) {
+		// Used verbatim by the image endpoint, not just as a label.
+		return pickArg(argsRaw, []string{"file_path", "path"})
 	}
 	return truncateRunes(pickArg(argsRaw, toolTargetKeys(name)), 120)
 }

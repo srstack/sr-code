@@ -36,9 +36,9 @@ func TestMCPConfigArgs(t *testing.T) {
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		t.Fatalf("config is not valid JSON: %v", err)
 	}
-	srv, ok := cfg.MCPServers["usher"]
+	srv, ok := cfg.MCPServers["srcode"]
 	if !ok {
-		t.Fatalf("config missing usher server: %s", raw)
+		t.Fatalf("config missing srcode server: %s", raw)
 	}
 	if len(srv.Args) != 1 || srv.Args[0] != "mcp-stdio" {
 		t.Fatalf("expected args [mcp-stdio], got %v", srv.Args)

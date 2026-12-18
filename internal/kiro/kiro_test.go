@@ -67,3 +67,19 @@ IFS= read -r line`
 		})
 	}
 }
+
+func TestImageToolCalls(t *testing.T) {
+	u := acp.Update{ToolCallID: "i", Title: "Show image", Name: "@srcode/show_image", RawInput: json.RawMessage(`{"file_path":"plot.png"}`)}
+	for _, legacy := range []bool{false, true} {
+		var asm backend.Assembler = NewAssembler()
+		line := kiroToolCallLine("sess_test", u)
+		if legacy {
+			asm = NewLegacyAssembler()
+			line = legacyToolCallLine(u)
+		}
+		_, part := asm.FeedLine(line)
+		if part == nil || !core.IsImageTool(part.ToolName) || part.ToolTarget != "plot.png" {
+			t.Fatalf("legacy %t: %+v", legacy, part)
+		}
+	}
+}

@@ -4,7 +4,7 @@ import {
   esc, splitPrompt, renderMode, setRenderModeValue, renderPillMd, renderPillRaw,
   isNearBottom, suppressAppendScroll, currentDetailId, currentDraftKey,
 } from './state.js';
-import { readingPosition, restoreReadingPosition, toolKind, updateTurnActivity } from './conversation.js';
+import { isImageTool, readingPosition, restoreReadingPosition, toolKind, updateTurnActivity } from './conversation.js';
 
 // renderMarkdown turns assistant/user content into safe HTML using the
 // vendored marked (GFM: tables, task lists, nested lists, strikethrough,
@@ -27,15 +27,28 @@ window.marked.use({
   gfm: true,
   breaks: true,
   silent: true,
+  tokenizer: {
+    // GFM autolinks only trim ASCII punctuation at the very end, so prose
+    // glued to a URL became part of it: `https://x.com/a，然后` and
+    // `https://x.com/a,然后`. End a bare URL at full-width or general
+    // punctuation, or at ASCII punctuation followed by a non-ASCII char.
+    url(src) {
+      const i = src.search(/[\u2000-\u206f\u3000-\u303f\uff00-\uffef]|[,.;:!?)'"](?=[^\x00-\x7f])/);
+      if (i <= 0) return false;
+      return window.marked.Tokenizer.prototype.url.call(this, src.slice(0, i)) || false;
+    },
+  },
   renderer: {
     html(token) { return esc(typeof token === 'string' ? token : token.text); },
-    code({lang, text}) {
+    code({lang, text, raw}) {
       const language = (lang || '').trim().split(/\s+/, 1)[0];
       if (/^diff$/i.test(language)) return renderSideDiff(text);
+      const diagram = /^mermaid$/i.test(language) && closedFence(raw);
       return `<div class="code-block">
         <div class="code-head"><span>${esc(language)}</span>
           <button class="code-copy" type="button" aria-label="Copy code">Copy</button></div>
         <pre tabindex="0"><code>${escapeSource(text)}</code></pre>
+        ${diagram ? '<sr-diagram></sr-diagram>' : ''}
       </div>`;
     },
     table(token) {
@@ -75,6 +88,13 @@ function safeURL(href, protocols) {
   if (!href) return false;
   try { return protocols.test(new URL(href, document.baseURI).protocol); }
   catch { return false; }
+}
+
+// Marked returns code tokens even while a block is still streaming.
+function closedFence(raw) {
+  const open = /^ {0,3}(`{3,}|~{3,})/.exec(raw)?.[1];
+  const close = /\n {0,3}(`{3,}|~{3,})[ \t]*\n*$/.exec(raw)?.[1];
+  return open && close?.startsWith(open);
 }
 
 // ---------- side-by-side diff rendering ----------
@@ -410,7 +430,7 @@ export function renderToolPart(p, live = false) {
   // show_image renders as an inline image (not a collapsible tool block). The
   // path travels only as an encodeURIComponent'd query param, so it can't break
   // out of the attribute; /image resolves+validates it against the session cwd.
-  if (!p.failed && target && currentDetailId && /(^|__)show_image$/.test(name)) {
+  if (!p.failed && target && currentDetailId && isImageTool(name)) {
     const src = '/api/sessions/' + encodeURIComponent(currentDetailId) +
       '/image?path=' + encodeURIComponent(target);
     const fname = target.split('/').pop() || 'image';
@@ -708,3 +728,75 @@ document.addEventListener('keydown', (e) => {
   const ov = document.getElementById('img-lightbox');
   if (ov) ov.classList.remove('open');
 });
+
+// Only connected, complete Mermaid blocks need the renderer. Keep their
+// original code for Copy, Raw mode and unsupported syntax.
+let peleImport, pele;
+let diagramID = 0;
+customElements.define('sr-diagram', class extends HTMLElement {
+  async connectedCallback() {
+    if (this.firstChild) return;
+    const source = this.previousElementSibling;
+    if (!source?.matches('pre')) return;
+    try {
+      peleImport ??= import('./vendor/pele.js');
+      pele = await peleImport;
+      if (!this.isConnected || this.firstChild) return;
+      const prefix = 'sr-diagram-' + (++diagramID) + '-';
+      const {svg} = pele.render(source.textContent, {
+        idPrefix: prefix, fontFamily: getComputedStyle(this).fontFamily,
+        fontSize: 14, links: false, images: false,
+      });
+      const chat = this.closest('#chat-scroll');
+      const position = readingPosition(chat);
+      this.dataset.prefix = prefix;
+      this.innerHTML = svg;
+      this.tabIndex = 0;
+      this.setAttribute('role', 'button');
+      this.setAttribute('aria-label', 'Open diagram');
+      source.hidden = true;
+      this.onclick = () => { if (!getSelection()?.toString()) openDiagram(this); };
+      this.onkeydown = e => {
+        if (e.key !== 'Enter' && e.key !== ' ') return;
+        e.preventDefault();
+        openDiagram(this);
+      };
+      restoreReadingPosition(chat, position);
+    } catch {
+      if (!pele) peleImport = null;
+    }
+  }
+});
+
+function openDiagram(box) {
+  const svg = box.querySelector('svg');
+  if (!svg || !pele) return;
+  let ov = document.getElementById('diagram-viewer');
+  if (!ov) {
+    ov = document.createElement('dialog');
+    ov.id = 'diagram-viewer';
+    ov.setAttribute('aria-label', 'Diagram viewer');
+    ov.addEventListener('click', (e) => {
+      if (!e.target.closest('svg, .pele-zoom')) ov.close();
+    });
+    ov.addEventListener('close', () => {
+      ov.zoom?.destroy();
+      ov.zoom = null;
+      ov.replaceChildren();
+    });
+    document.body.appendChild(ov);
+  }
+  // A second copy of the ids would resolve marker/gradient refs to the inline one.
+  const prefix = box.dataset.prefix;
+  // pele wants the svg first; the close button is for touch, which has no Esc.
+  ov.innerHTML = (prefix ? svg.outerHTML.replaceAll(prefix, 'v' + prefix) : svg.outerHTML) +
+    '<button class="diagram-close" type="button" aria-label="Close diagram">×</button>';
+  const big = ov.firstElementChild;
+  const w = Number(big.getAttribute('width')) || 1;
+  const h = Number(big.getAttribute('height')) || 1;
+  // Fit the screen, upscaling a small diagram at most 2x.
+  big.style.width = `min(100%, calc((100dvh - 4vh) * ${w} / ${h}), ${w * 2}px)`;
+  if (!ov.open) ov.showModal();
+  ov.focus(); // not the close button, which would show a focus ring unasked
+  ov.zoom = pele.enableZoom(ov, { always: true, maxScale: 8 });
+}

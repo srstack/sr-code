@@ -14,11 +14,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/nexustar/usher/internal/acp"
 	"github.com/nexustar/usher/internal/agent/usheragent"
 	"github.com/nexustar/usher/internal/agy"
 	"github.com/nexustar/usher/internal/auth"
 	"github.com/nexustar/usher/internal/backend"
 	"github.com/nexustar/usher/internal/broker"
+	"github.com/nexustar/usher/internal/cli"
 	"github.com/nexustar/usher/internal/discovery"
 	"github.com/nexustar/usher/internal/dsh"
 	"github.com/nexustar/usher/internal/embed"
@@ -176,14 +178,13 @@ func serve(args []string) error {
 		"turn off Web Push browser notifications (turn-done + permission prompts). On by default, but "+
 			"inert until a browser opts in (which needs the user's notification-permission grant) — nothing "+
 			"is sent, and no push service is contacted, until then.")
-	disableUsherTools := fs.Bool("disable-usher-tools", false,
-		"do not register SR Code's own MCP tools (currently just show_image, which renders an image inline "+
-			"in the web UI) on spawned claude sessions. On by default; the tools self-gate to SR Code-managed "+
-			"sessions and don't touch the user's own MCP servers.")
+	disableSRCodeTools := fs.Bool("disable-srcode-tools", false,
+		"disable the built-in show_image tool across all agents (including OpenCode workspace registration)")
 	tgGroupID := fs.Int64("telegram-group-id", 0,
 		"forum supergroup chat id to mirror sessions into; set the bot token in $TELEGRAM_BOT_TOKEN to enable")
 	tgAllowedUsers := fs.String("telegram-allowed-user-ids", "",
 		"comma-separated Telegram user ids allowed to drive sessions; empty = any member of the group")
+	cli.LegacyAlias(fs, "disable-usher-tools", "disable-srcode-tools")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -223,11 +224,24 @@ func serve(args []string) error {
 	var agySync *agy.Runtime
 	var kimiRuntime *kimi.Runtime
 
+	// Only managed turns receive the tool. Native UIs, history sync and
+	// model catalog probes must not start extra MCP processes.
+	var servers []acp.MCPServer
+	var toolExe string
+	if !*disableSRCodeTools {
+		if exe, err := os.Executable(); err == nil {
+			toolExe = exe
+			servers = acp.SRCodeTools(exe, hookSockPath(*dataDir))
+		} else {
+			logger.Warn("cannot resolve srcode executable; image MCP disabled", "err", err)
+		}
+	}
+
 	if dir := *projectsDir; commands.claude != "" && isDir(dir) {
 		sources = append(sources, discovery.NewClaudeSource(dir))
 		b := backend.Backend{Transcript: transcript.Claude{}}
 		if cmd := agentPath(commands.claude); cmd != "" {
-			b.Runtime = sender.New(cmd, *permissionMode, dir, *tmuxSocket+"-claude", hookSockPath(*dataDir), *maxLiveSessions, !*disableUsherTools, h, logger)
+			b.Runtime = sender.New(cmd, *permissionMode, dir, *tmuxSocket+"-claude", hookSockPath(*dataDir), *maxLiveSessions, !*disableSRCodeTools, h, logger)
 			b.Forker = transcript.ClaudeForker{}
 			b.Models = &modelcatalog.Claude{Cmd: cmd}
 		}
@@ -248,7 +262,7 @@ func serve(args []string) error {
 		if cmd := agentPath(commands.codex); cmd != "" {
 			modelsPath := filepath.Join(filepath.Dir(dir), "models_cache.json")
 			codexCfgPath := filepath.Join(filepath.Dir(dir), "config.toml")
-			b.Runtime = sender.NewCodex(cmd, dir, *tmuxSocket+"-codex", hookSockPath(*dataDir), strings.Fields(*codexArgs), *maxLiveSessions, !*disableUsherTools, h, logger)
+			b.Runtime = sender.NewCodex(cmd, dir, *tmuxSocket+"-codex", hookSockPath(*dataDir), strings.Fields(*codexArgs), *maxLiveSessions, !*disableSRCodeTools, h, logger)
 			b.Forker = transcript.CodexForker{}
 			b.Models = &modelcatalog.Codex{Path: modelsPath, ConfigPath: codexCfgPath, Cmd: cmd}
 			quotas["codex"] = quota.NewCodex(cmd, codexCfgPath)
@@ -261,7 +275,7 @@ func serve(args []string) error {
 		b := backend.Backend{Transcript: piagent.Transcript{}}
 		if cmd := agentPath(commands.pi); cmd != "" {
 			extra := strings.Fields(*piArgs)
-			if !*disableUsherTools {
+			if !*disableSRCodeTools {
 				if extensionPath, extensionErr := piagent.PrepareUsherExtension(*dataDir); extensionErr != nil {
 					logger.Warn("pi extension: write failed; show_image disabled", "err", extensionErr)
 				} else {
@@ -289,8 +303,13 @@ func serve(args []string) error {
 		// question forms and permission requests, while the API keeps them
 		// pending for usher's interaction UI to answer. The run-based runtime
 		// stays for the background sync loop's store helpers.
+		api := opencode.NewAPIRuntime(cmd, *openCode2SessionsDir, oc2Runtime, h, logger)
+		defer api.Shutdown()
+		if toolExe != "" {
+			api.SetSRCodeTools(toolExe, hookSockPath(*dataDir))
+		}
 		backends["opencode2"] = backend.Backend{
-			Runtime:    opencode.NewAPIRuntime(cmd, *openCode2SessionsDir, oc2Runtime, h, logger),
+			Runtime:    api,
 			Transcript: transcript.Claude{},
 			Models:     &modelcatalog.OpenCode{Cmd: cmd},
 		}
@@ -301,6 +320,7 @@ func serve(args []string) error {
 	if cmd, dir := agentPath(commands.kiro), *kiroSessionsDir; cmd != "" && isDir(dir) {
 		sources = append(sources, discovery.NewKiroSource(dir))
 		kiroRuntime := kiro.NewRuntime(cmd, dir, *maxLiveSessions, h, logger)
+		kiroRuntime.MCPServers = servers
 		backends["kiro"] = backend.Backend{
 			Runtime:    kiroRuntime,
 			Transcript: kiro.Transcript{},
@@ -333,6 +353,7 @@ func serve(args []string) error {
 		}
 		sources = append(sources, discovery.NewAgySource(*agySessionsDir))
 		agyRuntime := agy.NewRuntime(cmd, *agySessionsDir, *maxLiveSessions, h, logger)
+		agyRuntime.MCPServers = servers
 		agySync = agyRuntime
 		backends["agy"] = backend.Backend{
 			Runtime:    agyRuntime,
@@ -364,6 +385,7 @@ func serve(args []string) error {
 		}
 		sources = append(sources, discovery.NewKimiSource(dir))
 		kimiRuntime = kimi.NewRuntime(kimiPath, h, *maxLiveSessions, logger)
+		kimiRuntime.MCPServers = servers
 		backends["kimi"] = backend.Backend{
 			Runtime:    kimiRuntime,
 			Transcript: kimi.Transcript{},
@@ -378,7 +400,9 @@ func serve(args []string) error {
 		sources = append(sources, discovery.NewDshSource(dir))
 		b := backend.Backend{Transcript: dsh.Transcript{}}
 		if dshPath != "" {
-			b.Runtime = dsh.NewRuntimeWithMaxLive(dshPath, h, *maxLiveSessions, logger)
+			runtime := dsh.NewRuntimeWithMaxLive(dshPath, h, *maxLiveSessions, logger)
+			runtime.MCPServers = servers
+			b.Runtime = runtime
 			b.Models = &dsh.ModelCatalog{Cmd: dshPath}
 		}
 		backends["dsh"] = b

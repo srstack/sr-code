@@ -1,5 +1,5 @@
 // Quick navigation uses the same discovered sessions as the sidebar.
-import { esc, fetchSessions, getLastSessions } from './state.js';
+import { imeKey, esc, fetchSessions, getLastSessions } from './state.js';
 import { backendMark, backendName } from './render.js';
 
 export function initSessionSwitcher() {
@@ -62,7 +62,7 @@ export function initSessionSwitcher() {
     if (e.target === dialog || e.target.closest('#switcher-close, #switcher-results a')) dialog.close();
   });
   dialog.addEventListener('keydown', e => {
-    if (e.isComposing) return;
+    if (imeKey(e)) return;
     const links = [...results.querySelectorAll('a')];
     if (!links.length) return;
     if (e.key === 'Enter' && e.target === input) {
@@ -77,7 +77,7 @@ export function initSessionSwitcher() {
     }
   });
   document.addEventListener('keydown', e => {
-    if (e.isComposing || e.altKey || e.shiftKey || !(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== 'k') return;
+    if (imeKey(e) || e.altKey || e.shiftKey || !(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== 'k') return;
     // Preserve Ctrl-K as terminal input while typing into the session shell.
     if (e.target.id === 'term-input') return;
     e.preventDefault();

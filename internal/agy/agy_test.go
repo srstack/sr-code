@@ -172,3 +172,67 @@ IFS= read -r line
 		t.Fatalf("failed effort: err=%v, busy=%v, effort=%q", err, w.busy, w.effort)
 	}
 }
+
+func TestImageToolRegistration(t *testing.T) {
+	const script = `for id in 1 2 3; do
+	IFS= read -r line || exit 1
+	printf '%s\n' "$line" >> requests
+	printf '{"jsonrpc":"2.0","id":%d,"result":{"sessionId":"test"}}\n' "$id"
+done
+IFS= read -r line
+`
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	conn, err := acp.Start(ctx, "sh", []string{"-c", script}, dir, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	rt := NewRuntime("", dir, 1, nil, nil)
+	if _, err := conn.SessionLoadResult(ctx, "test", dir, rt.MCPServers...); err != nil {
+		t.Fatal(err)
+	}
+	rt.MCPServers = acp.SRCodeTools("/bin/srcode", "/tmp/hook.sock")
+	if _, _, err := conn.SessionNewWithMeta(ctx, dir, nil, rt.MCPServers...); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.SessionLoadResult(ctx, "test", dir, rt.MCPServers...); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "requests"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 3 || !strings.Contains(lines[0], `"mcpServers":[]`) {
+		t.Fatalf("unexpected requests: %s", raw)
+	}
+	for _, line := range lines[1:] {
+		for _, want := range []string{`"name":"srcode"`, `"command":"/bin/srcode"`, `"args":["mcp-stdio"]`, `"name":"USHER_HOOK_SOCK"`, `"value":"/tmp/hook.sock"`} {
+			if !strings.Contains(line, want) {
+				t.Errorf("missing %s in %s", want, line)
+			}
+		}
+	}
+}
+
+func TestImageToolReplay(t *testing.T) {
+	for _, name := range []string{"mcp_srcode_show_image", "mcp_usher_show_image"} {
+		data := buildShadowFromReplay("conv", "/work", "plot", "gemini", time.Now(), []acp.Update{
+			{SessionID: "conv", SessionUpdate: "tool_call", Title: name, ToolCallID: "call", Status: "completed", RawInput: []byte(`{"file_path":"plot.png"}`)},
+		})
+		path := filepath.Join(t.TempDir(), "conv.jsonl")
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		turns, _, err := jsonl.ReadTurns(path, 0)
+		if err != nil || len(turns) == 0 {
+			t.Fatalf("replay: %v, %s", err, data)
+		}
+		parts := turns[len(turns)-1].Parts
+		if len(parts) != 1 || parts[0].ToolName != "show_image" || parts[0].ToolTarget != "plot.png" {
+			t.Fatalf("parts: %+v", parts)
+		}
+	}
+}

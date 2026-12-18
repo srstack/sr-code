@@ -12,6 +12,8 @@ the Lark SDK's dependency tree (websocket, protobuf) never enters SR Code's
 connection — no public HTTPS endpoint is needed, matching SR Code's
 loopback/Tailscale deployment model.
 
+If SR Code uses a custom data directory, pass `--srcode-socket <data-dir>/plugin.sock` to `srcode-lark`.
+
 ## Build
 
 ```sh

@@ -7,6 +7,8 @@
 // 'Use "<filter>"' row when the filter text matches no option, so gateways
 // with unlisted models stay usable.
 
+import { imeKey } from './state.js';
+
 export function makeDropdown(opts) {
   const state = {
     options: opts.options || [],
@@ -131,7 +133,7 @@ export function makeDropdown(opts) {
   };
 
   const onPopKey = (e) => {
-    if (!state.open || e.isComposing) return;
+    if (!state.open || imeKey(e)) return;
     if (e.target.closest('.dropdown-refresh') && (e.key === 'Enter' || e.key === ' ')) return;
     const items = filtered();
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -239,6 +241,7 @@ export function makeDropdown(opts) {
     else api.open();
   });
   el.addEventListener('keydown', (e) => {
+    if (imeKey(e)) return;
     if (state.open) return onPopKey(e);
     if (e.key === 'Enter' || e.key === ' ' || e.key === 'ArrowDown') {
       e.preventDefault();

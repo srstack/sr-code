@@ -124,6 +124,9 @@ func (r *Router) checkForeignTurn(id string) {
 	// just-parsed region (no re-read, no race with newer prompts).
 	payload := map[string]any{}
 	applyTurnTimestamps(payload, turns)
+	if !sess.IsSubagent && payload["assistant_ts"] != nil && r.meta != nil {
+		payload["unread_at"] = r.meta.MarkUnread(id)
+	}
 	exitRaw, err := json.Marshal(payload)
 	if err != nil {
 		exitRaw = json.RawMessage(`{}`)

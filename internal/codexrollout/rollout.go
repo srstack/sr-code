@@ -382,9 +382,8 @@ func (a *Assembler) feedEvent(l line) (completed []core.Turn, part *core.TurnPar
 		a.cur.Parts = append(a.cur.Parts, tp)
 		return nil, &tp
 	case "mcp_tool_call_end":
-		// app-server records MCP calls as lifecycle events rather than the
-		// function_call/function_call_output pair emitted by the old TUI path.
-		// Normalize both wires into the same tool TurnPart consumed by web/IM.
+		// The same call can also have item_completed and function_call_output
+		// records. Keep a single result regardless of arrival order.
 		return nil, a.mcpToolPart(l)
 	case "item_completed":
 		return a.completedItemPart(l)
@@ -454,13 +453,21 @@ func (a *Assembler) addUsage(payload json.RawMessage) {
 
 func (a *Assembler) appendTool(ts time.Time, name, target, body string) *core.TurnPart {
 	a.ensureTurn(ts)
-	tp := core.TurnPart{Type: "tool", ToolName: name, ToolTarget: target, Time: ts, Content: "(no output)"}
-	if body != "" {
-		tp.Content = fence(core.ToolOutput(body))
-		tp.ToolFenced = true
-	}
+	tp := core.TurnPart{Type: "tool", ToolName: name, ToolTarget: target, Time: ts}
+	setToolBody(&tp, body)
 	a.cur.Parts = append(a.cur.Parts, tp)
 	return &a.cur.Parts[len(a.cur.Parts)-1]
+}
+
+func (a *Assembler) runningTool(id string, stash toolStash) *core.TurnPart {
+	if a.cur == nil || stash.partIndex < 0 || stash.partIndex >= len(a.cur.Parts) {
+		return nil
+	}
+	part := &a.cur.Parts[stash.partIndex]
+	if part.Type != "tool" || part.ToolUseID != id {
+		return nil
+	}
+	return part
 }
 
 func (a *Assembler) patchApplyPart(l line) *core.TurnPart {
@@ -667,7 +674,7 @@ func (a *Assembler) mcpToolPart(l line) *core.TurnPart {
 			texts = append(texts, msg)
 		}
 	}
-	part := a.appendMCPPart(l.Timestamp, p.Invocation.Server, p.Invocation.Tool, p.Invocation.Arguments, texts)
+	part := a.appendMCPPart(l.Timestamp, p.CallID, p.Invocation.Server, p.Invocation.Tool, p.Invocation.Arguments, texts)
 	part.Failed = failed || p.Result.OK != nil && p.Result.OK.IsError
 	return part
 }
@@ -793,7 +800,7 @@ func (a *Assembler) completedMCPToolPart(l line) *core.TurnPart {
 	if p.Item.Error != nil && p.Item.Error.Message != "" {
 		texts = append(texts, p.Item.Error.Message)
 	}
-	part := a.appendMCPPart(l.Timestamp, p.Item.Server, p.Item.Tool, p.Item.Arguments, texts)
+	part := a.appendMCPPart(l.Timestamp, p.Item.ID, p.Item.Server, p.Item.Tool, p.Item.Arguments, texts)
 	part.Failed = p.Item.Error != nil || p.Item.Result != nil && p.Item.Result.IsError
 	return part
 }
@@ -809,12 +816,27 @@ func (a *Assembler) markMCP(callID string) bool {
 	return true
 }
 
-func (a *Assembler) appendMCPPart(ts time.Time, server, tool string, arguments map[string]json.RawMessage, texts []string) *core.TurnPart {
+func (a *Assembler) appendMCPPart(ts time.Time, id, server, tool string, arguments map[string]json.RawMessage, texts []string) *core.TurnPart {
 	name := tool
 	if server != "" {
 		name = "mcp__" + server + "__" + tool
 	}
-	return a.appendTool(ts, name, toolTargetMap(arguments), strings.Join(texts, "\n"))
+	target := toolTargetMap(arguments)
+	body := strings.Join(texts, "\n")
+	if stash, ok := a.pending[id]; ok {
+		if target == "" {
+			target = stash.target
+		}
+		if part := a.runningTool(id, stash); part != nil {
+			a.cur.Touch(ts)
+			part.ToolName, part.ToolTarget = name, target
+			setToolBody(part, body)
+			return part
+		}
+	}
+	part := a.appendTool(ts, name, target, body)
+	part.ToolUseID = id
+	return part
 }
 
 // feedResponseItem handles the model-item stream. Only tool calls/outputs are
@@ -823,6 +845,7 @@ func (a *Assembler) feedResponseItem(l line) (part *core.TurnPart) {
 	var p struct {
 		Type      string          `json:"type"`
 		Name      string          `json:"name"`
+		Namespace string          `json:"namespace"`
 		Arguments string          `json:"arguments"`
 		Input     string          `json:"input"`
 		CallID    string          `json:"call_id"`
@@ -862,10 +885,22 @@ func (a *Assembler) feedResponseItem(l line) (part *core.TurnPart) {
 			a.pending[p.CallID] = toolStash{skip: true, partIndex: -1}
 			return nil
 		}
+		if _, done := a.seenMCP[p.CallID]; done {
+			return nil
+		}
 		// Stand up an empty card immediately — long-running commands stay
 		// visible for their whole run instead of appearing at completion.
 		name := prettyToolName(p.Name)
+		if p.Namespace != "" {
+			name = p.Namespace + "__" + p.Name
+		}
 		target := toolTarget(p.Arguments)
+		// A running image placeholder would fetch an unfinished file and
+		// could send the same image twice to a messaging frontend.
+		if core.IsImageTool(name) {
+			a.pending[p.CallID] = toolStash{name: name, target: target, partIndex: -1}
+			return nil
+		}
 		a.ensureTurn(l.Timestamp)
 		tp := core.TurnPart{Type: "tool", ToolName: name, ToolTarget: target, ToolUseID: p.CallID}
 		tp.RecordToolInput([]byte(p.Arguments))
@@ -893,14 +928,24 @@ func (a *Assembler) feedResponseItem(l line) (part *core.TurnPart) {
 		if stash.skip || (!known && p.Type == "custom_tool_call_output") {
 			return nil
 		}
-		if strings.HasPrefix(stash.name, "mcp__") && !a.markMCP(p.CallID) {
+		if _, done := a.seenMCP[p.CallID]; done {
 			return nil
 		}
+		if strings.HasPrefix(stash.name, "mcp__") || core.IsImageTool(stash.name) {
+			a.markMCP(p.CallID)
+			// Some rollouts encode the MCP content array as a JSON string.
+			var encoded string
+			var blocks []outputBlock
+			if json.Unmarshal(p.Output, &encoded) == nil && json.Unmarshal([]byte(encoded), &blocks) == nil && len(blocks) > 0 {
+				p.Output = json.RawMessage(encoded)
+			}
+		}
 		a.ensureTurn(l.Timestamp)
-		if known && stash.partIndex >= 0 && stash.partIndex < len(a.cur.Parts) {
-			part := &a.cur.Parts[stash.partIndex]
-			recordOutput(part, p.Output)
-			return part
+		if known {
+			if part := a.runningTool(p.CallID, stash); part != nil {
+				recordOutput(part, p.Output)
+				return part
+			}
 		}
 		tp := core.TurnPart{Type: "tool", ToolUseID: p.CallID, ToolName: stash.name, ToolTarget: stash.target}
 		recordOutput(&tp, p.Output)
@@ -1015,6 +1060,10 @@ func recordOutput(part *core.TurnPart, output json.RawMessage) {
 		}
 		body = rest
 	}
+	setToolBody(part, body)
+}
+
+func setToolBody(part *core.TurnPart, body string) {
 	part.Content = "(no output)"
 	if body != "" {
 		part.ToolFenced = true

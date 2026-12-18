@@ -184,13 +184,17 @@ func normalizeToolInput(raw json.RawMessage) json.RawMessage {
 }
 
 func toolName(u acp.Update) string {
-	if u.Name != "" {
-		return u.Name
+	name := u.Name
+	if name == "" {
+		name = u.Title
 	}
-	if u.Title != "" {
-		return u.Title
+	switch name {
+	case "mcp_srcode_show_image", "mcp_usher_show_image":
+		return "show_image"
+	case "":
+		return "tool"
 	}
-	return "tool"
+	return name
 }
 
 func toolBlocks(u acp.Update) []map[string]any {

@@ -49,6 +49,7 @@ starting a new one on the same port.
 | --- | --- |
 | Find a conversation | Press **Ctrl+K** or **Cmd+K** to search by title, folder or agent. Pin a session or reorder workspaces in the sidebar. |
 | Check progress | **Running** shows active work. **Needs attention** groups sessions waiting for a decision. Enable notifications in **Settings** to follow work away from the tab. |
+| Catch up on replies | **Unread** groups sessions that finished while you were away, newest first. Reach the bottom of the conversation or choose **Mark as read** from the session menu (long-press on mobile). Read status syncs across devices. |
 | Send more context | Paste a screenshot or attach a file. Queue follow-ups during a turn, move a queued message back to the input to edit it, or remove it. |
 | Review a change | Expand the activity summary in **Chat** for tool output and recorded patches. Switch to **Timeline** to follow the sequence of events. Open a related file for a read-only preview or compare it with Git HEAD. |
 | Check usage | Open **Quota** for usage, remaining balances and reset times where the provider reports them. The model picker lists the models offered by the selected agent. |
@@ -109,6 +110,9 @@ and Cloudflare Tunnel. **Settings → Two-factor auth** adds a second factor.
 ## Configuration and development
 
 - Run `./srcode serve --help` for all flags. State defaults to `$XDG_DATA_HOME/usher` or `~/.local/share/usher`. It includes authentication data, attachments and session preferences.
+- SR Code enables `show_image` by default. Claude Code, Codex, Kimi Code, DeepSeek Harness, Antigravity and Kiro receive the MCP server for managed sessions. Availability depends on the agent's MCP support. Pi uses its native extension.
+- OpenCode 2 shares runtime MCP servers across a working directory. Other sessions there can see `srcode` during a turn. SR Code removes its registration after the last active turn and leaves existing servers named `srcode` alone. Use `./srcode serve --disable-srcode-tools` to disable registration across all agents.
+- Mermaid diagrams load the bundled [Pele renderer](internal/web/static/vendor/pele.LICENSE) on demand. Click a diagram to zoom or switch to Raw to read its source.
 - If startup reports `no backend found`, check the agent table, the service user's PATH and the session directories. For older conversations, check archived sessions or set `--auto-archive-days 0` to disable the default seven-day filter.
 - To run in the background, adapt the binary path, PATH and agent flags in the [systemd user unit](docs/srcode.service) or [macOS LaunchAgent](docs/io.github.srstack.srcode.plist).
 - Open [main chat](http://127.0.0.1:7777/#/chat) and enter `/help` for routing commands such as `/list`, `/search` and `/send`. The selected session handles the task. For natural-language routing, set `--agent-mode llm` and `--llm-model` with an OpenAI-compatible endpoint. Use `--llm-base-url` and `--llm-api-key-env` to configure the endpoint and key source.

@@ -1,7 +1,7 @@
 // usher SPA: session terminal.
 
 import {
-  closeTerminalES, setCurrentTerminalES, isNearBottom,
+  imeKey, closeTerminalES, setCurrentTerminalES, isNearBottom,
 } from './state.js';
 
 // Base 16-colour ANSI palette (30-37 normal, 90-97 bright), toned to read on
@@ -95,7 +95,7 @@ function wireDirectInput(input, screen, writer) {
   input.addEventListener('blur', writer.flush);
   input.addEventListener('keydown', e => {
     e.stopPropagation();
-    if (composing || e.isComposing || e.keyCode === 229 || e.metaKey || e.altKey) return;
+    if (composing || imeKey(e) || e.metaKey || e.altKey) return;
     if (e.shiftKey && e.key === 'Tab') return; // keyboard exit from the pane
     if (e.shiftKey && (e.key === 'PageUp' || e.key === 'PageDown')) {
       e.preventDefault();
@@ -333,7 +333,7 @@ export function setupTerminal(id, session, chat) {
   }
   run.addEventListener('click', submit);
   command.addEventListener('keydown', e => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    if (e.key === 'Enter' && !e.shiftKey && !imeKey(e)) {
       e.preventDefault();
       submit();
     }

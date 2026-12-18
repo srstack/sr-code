@@ -88,6 +88,7 @@ type sendToken struct {
 	restore                      bool       // failed to start or delivery could not be confirmed
 	lastStatus                   string     // deduplicate bursts of reasoning notifications
 	terminal                     bool       // written by the stream reader before releaseSend
+	hasReply                     bool       // assistant output observed before the terminal event
 	previewMu                    sync.Mutex
 	preview                      strings.Builder // uncommitted answer deltas
 	answerParts                  []string        // committed public text in this turn only
@@ -469,6 +470,14 @@ func (r *Router) IsArchived(sessionID string) bool {
 	return r.meta.IsArchived(sessionID, staleClock(sess), time.Now())
 }
 
+func (r *Router) UnreadAt(id string) string {
+	if r.meta == nil {
+		return ""
+	}
+	return r.meta.UnreadAt(id)
+}
+func (r *Router) MarkRead(id, stamp string) { r.meta.MarkRead(id, stamp) }
+
 func (r *Router) Archive(sessionID string)       { r.meta.Archive(sessionID) }
 func (r *Router) IsPinned(sessionID string) bool { return r.meta.IsPinned(sessionID) }
 func (r *Router) Pin(sessionID string)           { r.meta.Pin(sessionID) }
@@ -713,13 +722,37 @@ func (r *Router) publishTurn(id string, tok *sendToken, asm backendpkg.Assembler
 	if ev.Type == backendpkg.EventError && ev.Unconfirmed {
 		tok.restore = true
 	}
+	if ev.Type == backendpkg.EventProcessExit {
+		// The web refreshes cached session metadata as soon as it receives this
+		// event. Ingest the final jsonl state synchronously first instead of
+		// racing the asynchronous fsnotify Write event.
+		if path, ok := r.discovery.Path(id); ok {
+			r.discovery.Upsert(path)
+		}
+		ev.Raw = r.enrichExitWithTurnTimestamps(id, ev.Raw, started)
+	}
+	// Only successful terminal events qualify. Errors, stops, intermediate
+	// approvals and synthetic stream closures are not completed answers.
+	if ev.Type == backendpkg.EventProcessExit && !tok.terminal && r.meta != nil {
+		r.sendMu.Lock()
+		stopping := tok.stopping
+		r.sendMu.Unlock()
+		var payload map[string]any
+		if !stopping && json.Unmarshal(ev.Raw, &payload) == nil && payload != nil &&
+			(tok.hasReply || payload["assistant_ts"] != nil) &&
+			(payload["code"] == nil || payload["code"] == float64(0)) &&
+			(payload["reason"] == nil || payload["reason"] == "") {
+			payload["unread_at"] = r.meta.MarkUnread(id)
+			ev.Raw, _ = json.Marshal(payload)
+		}
+	}
 	if ev.Type == backendpkg.EventProcessExit || ev.Type == backendpkg.EventError {
 		tok.terminal = true
 	}
 	// Pair the snapshot and subscription with publication. The assembler
 	// can commit text from different raw record types on each backend.
 	if isControlEvent(ev.Type) && ev.Type != backendpkg.EventPartDelta && ev.Type != backendpkg.EventPart {
-		return r.publishStream(id, asm, ev, started)
+		return r.publishStream(id, asm, ev)
 	}
 	tok.previewMu.Lock()
 	defer tok.previewMu.Unlock()
@@ -729,7 +762,11 @@ func (r *Router) publishTurn(id string, tok *sendToken, asm backendpkg.Assembler
 			tok.preview.WriteString(d.Delta)
 		}
 	}
-	parts := r.publishStream(id, asm, ev, started)
+	parts := r.publishStream(id, asm, ev)
+	// Some native logs lag behind the live stream, including tool-only replies.
+	if len(parts) > 0 || ev.Type == backendpkg.EventPart || tok.preview.Len() > 0 {
+		tok.hasReply = true
+	}
 	for _, p := range parts {
 		if tok.backend == "codex" && r.hooks != nil && len(p.Questions) > 0 {
 			r.offerQuestion(id, tok.id, *p)
@@ -783,7 +820,7 @@ func lineTimestamp(raw json.RawMessage) time.Time {
 	return o.Timestamp
 }
 
-func (r *Router) publishStream(sessionID string, asm backendpkg.Assembler, ev sender.StreamEvent, started time.Time) []*jsonl.TurnPart {
+func (r *Router) publishStream(sessionID string, asm backendpkg.Assembler, ev sender.StreamEvent) []*jsonl.TurnPart {
 	if ev.Type == backendpkg.EventRuntime {
 		var runtime core.SessionRuntime
 		if json.Unmarshal(ev.Raw, &runtime) == nil {
@@ -792,15 +829,6 @@ func (r *Router) publishStream(sessionID string, asm backendpkg.Assembler, ev se
 				r.meta.SaveContextWindow(sessionID, runtime.ContextWindow)
 			}
 		}
-	}
-	if ev.Type == backendpkg.EventProcessExit {
-		// The web refreshes cached session metadata as soon as it receives this
-		// event. Ingest the final jsonl state synchronously first instead of
-		// racing the asynchronous fsnotify Write event.
-		if path, ok := r.discovery.Path(sessionID); ok {
-			r.discovery.Upsert(path)
-		}
-		ev.Raw = r.enrichExitWithTurnTimestamps(sessionID, ev.Raw, started)
 	}
 	r.broker.Publish(broker.Event{SessionID: sessionID, Type: ev.Type, Raw: ev.Raw})
 

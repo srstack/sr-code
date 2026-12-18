@@ -22,12 +22,13 @@ import (
 // session, and mirrors transcripts into a Claude-shaped shadow tree so
 // discovery and the web renderer work identically to other backends.
 type Runtime struct {
-	cmd     string
-	root    string // usher-owned shadow sessions dir
-	logger  *slog.Logger
-	models  *ModelCatalog
-	hooks   *hook.Manager
-	maxLive int
+	cmd        string
+	root       string // usher-owned shadow sessions dir
+	logger     *slog.Logger
+	models     *ModelCatalog
+	hooks      *hook.Manager
+	maxLive    int
+	MCPServers []acp.MCPServer
 
 	mu        sync.Mutex
 	syncMu    sync.Mutex
@@ -231,7 +232,7 @@ func (r *Runtime) workerFor(ctx context.Context, id, cwd string) (*worker, error
 			r.releaseStart()
 			return nil, err
 		}
-		raw, err := w.conn.SessionLoadResult(ctx, id, cwd)
+		raw, err := w.conn.SessionLoadResult(ctx, id, cwd, r.MCPServers...)
 		if err != nil {
 			r.releaseStart()
 			w.conn.Close()
@@ -279,7 +280,7 @@ func (r *Runtime) Start(ctx context.Context, req backend.StartRequest) (string, 
 		r.releaseStart()
 		return "", nil, err
 	}
-	id, settings, err := w.conn.SessionNewWithMeta(ctx, req.Cwd, nil)
+	id, settings, err := w.conn.SessionNewWithMeta(ctx, req.Cwd, nil, r.MCPServers...)
 	if err != nil || id == "" {
 		r.releaseStart()
 		w.conn.Close()

@@ -17,7 +17,7 @@ import (
 
 // runMCPStdio is the worker for `srcode mcp-stdio`: a minimal, dependency-free
 // MCP server (newline-delimited JSON-RPC 2.0 over stdin/stdout) launched by the
-// backend as a child of a usher-spawned session, so it inherits USHER_HOOK_SOCK
+// backend as a child of an SR Code-managed session, so it inherits USHER_HOOK_SOCK
 // — the managed-session marker. It exposes one tool, show_image, which only
 // validates the path and acks (never returns bytes — rendering rides the jsonl
 // transcript, not the tool result). Unmanaged sessions get no tools.
@@ -43,7 +43,7 @@ func runMCPStdio(_ []string) error {
 	}
 }
 
-// managed reports whether this is a SR Code-managed session (so we should expose
+// mcpManaged reports whether this is an SR Code-managed session (so we should expose
 // the tool). USHER_HOOK_SOCK is the existing managed-session marker.
 func mcpManaged() bool { return os.Getenv("USHER_HOOK_SOCK") != "" }
 
@@ -73,7 +73,7 @@ func handleMCPLine(line []byte, out *bufio.Writer) error {
 		return writeResult(out, req.ID, map[string]any{
 			"protocolVersion": mcpProtocolVersion(req.Params),
 			"capabilities":    map[string]any{"tools": map[string]any{}},
-			"serverInfo":      map[string]any{"name": "usher", "version": Version},
+			"serverInfo":      map[string]any{"name": "srcode", "version": Version},
 		})
 	case "notifications/initialized", "notifications/cancelled":
 		return nil
@@ -169,7 +169,7 @@ func writeToolCall(out *bufio.Writer, id json.RawMessage, params json.RawMessage
 // JSON string with a `message` plus the image's `w`/`h` (header-only read) so the
 // UI can reserve layout space; errors return a plain advisory message. The bool
 // is the MCP isError flag. JSON-in-text (vs structuredContent) is the channel
-// that survives into both backends' transcript jsonl for usher to parse.
+// that survives into the session transcript for SR Code to parse.
 func validateImage(raw string) (string, bool) {
 	if strings.TrimSpace(raw) == "" {
 		return "show_image: file_path is required", true

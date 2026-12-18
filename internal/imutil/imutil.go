@@ -5,8 +5,9 @@ package imutil
 
 import (
 	"encoding/json"
-	"strings"
 	"time"
+
+	"github.com/nexustar/usher/internal/core"
 )
 
 // TurnUserText extracts the display text from router's backend-neutral
@@ -59,19 +60,16 @@ func PartImageRefs(raw json.RawMessage) []string {
 			Type       string `json:"type"`
 			ToolName   string `json:"toolName"`
 			ToolTarget string `json:"toolTarget"`
+			Failed     bool   `json:"failed"`
 		} `json:"part"`
 	}
 	if err := json.Unmarshal(raw, &o); err != nil {
 		return nil
 	}
-	if o.Role != "assistant" || o.Part.Type != "tool" || o.Part.ToolTarget == "" || !isShowImage(o.Part.ToolName) {
+	if o.Role != "assistant" || o.Part.Type != "tool" || o.Part.ToolTarget == "" || o.Part.Failed || !core.IsImageTool(o.Part.ToolName) {
 		return nil
 	}
 	return []string{o.Part.ToolTarget}
-}
-
-func isShowImage(name string) bool {
-	return name == "show_image" || strings.HasSuffix(name, "__show_image")
 }
 
 // AskQuestion is the subset of an AskUserQuestion question IM frontends

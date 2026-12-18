@@ -1,6 +1,6 @@
 // The router owns the FIFO. A queued prompt is never a transcript message
 // until the backend actually starts it and emits turn.user.
-import { esc, promptSummary, promptText, draftFiles, appendDraft, clearDraft, growPrompt, pushSendHistory, resetHistoryNav } from './state.js';
+import { imeKey, esc, promptSummary, promptText, draftFiles, appendDraft, clearDraft, growPrompt, pushSendHistory, resetHistoryNav } from './state.js';
 import { appendChatMessage } from './render.js';
 import { loadSidebar } from './sidebar.js';
 import { readingPosition, restoreReadingPosition } from './conversation.js';
@@ -175,7 +175,7 @@ export function setupSendQueue(id, chat, model, initial) {
   input.addEventListener('input', () => render());
   input.addEventListener('attachmentschange', () => render());
   input.addEventListener('keydown', e => {
-    if (e.isComposing || e.key !== 'Enter' || e.shiftKey) return;
+    if (imeKey(e) || e.key !== 'Enter' || e.shiftKey) return;
     e.preventDefault();
     submit();
   });

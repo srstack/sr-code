@@ -85,6 +85,8 @@ func TestPartImageRefs(t *testing.T) {
 	}{
 		{`{"role":"assistant","part":{"type":"tool","toolName":"mcp__usher__show_image","toolTarget":"out/chart.png"}}`, []string{"out/chart.png"}},
 		{`{"role":"assistant","part":{"type":"tool","toolName":"show_image","toolTarget":"/abs/a.jpg"}}`, []string{"/abs/a.jpg"}},
+		{`{"role":"assistant","part":{"type":"tool","toolName":"srcode_show_image","toolTarget":"plot.png"}}`, []string{"plot.png"}},
+		{`{"role":"assistant","part":{"type":"tool","toolName":"mcp__srcode__show_image","toolTarget":"plot.png","failed":true}}`, nil},
 		{`{"role":"assistant","part":{"type":"tool","toolName":"Bash","toolTarget":"ls"}}`, nil},
 		{`{"role":"assistant","part":{"type":"text","content":"hi"}}`, nil},
 		{`not json`, nil},

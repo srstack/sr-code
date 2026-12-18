@@ -3,7 +3,7 @@
 import {
   esc, fmt, root, subtitle, closeES,
   setCurrentDetailId, setCurrentDraftKey,
-  fetchSessions, pendingPermissionCount,
+  fetchSessions, pendingPermissionCount, isUnread,
 } from './state.js';
 import { statusDot, backendMark, backendName } from './render.js';
 import { appModal, loadSidebar } from './sidebar.js';
@@ -76,6 +76,7 @@ export async function showList(mountComposer) {
         <div class="session-filters" role="group" aria-label="Session filter">
           <button type="button" data-filter="recent" aria-pressed="true">Recent</button>
           <button type="button" data-filter="active" aria-pressed="false">Active <span id="list-active-count" hidden></span></button>
+          <button type="button" data-filter="unread" aria-pressed="false">Unread <span id="list-unread-count" hidden></span></button>
           <button type="button" data-filter="review" aria-pressed="false">Review <span id="list-review-count" hidden></span></button>
           <button type="button" data-filter="archived" aria-pressed="false">Archived</button>
         </div>
@@ -132,20 +133,23 @@ function applyListFilter() {
   let visible = 0;
   let active = 0;
   let review = 0;
+  let unread = 0;
   for (const row of rows.children) {
     const archived = row.dataset.archived === '1';
     const awaiting = !archived && needsReview(row.dataset);
     const running = !archived && (row.dataset.status === 'running' || awaiting);
+    const unseen = !running && !archived && row.dataset.unread === '1';
+    if (unseen) unread++;
     if (running) active++;
     if (awaiting) review++;
     const inFilter = filter === 'archived' ? archived :
-      !archived && (filter !== 'active' || running) && (filter !== 'review' || awaiting);
+      !archived && (filter !== 'unread' || unseen) && (filter !== 'active' || running) && (filter !== 'review' || awaiting);
     row.hidden = !(inFilter && (!cwd || row.dataset.cwd === cwd) &&
       terms.every(term => row.dataset.search.includes(term)));
     if (!row.hidden) visible++;
   }
   const empty = document.getElementById('list-empty');
-  for (const [id, value] of [['list-active-count', active], ['list-review-count', review]]) {
+  for (const [id, value] of [['list-active-count', active], ['list-unread-count', unread], ['list-review-count', review]]) {
     const count = document.getElementById(id);
     count.hidden = value === 0;
     if (count.textContent !== String(value)) count.textContent = value;
@@ -154,6 +158,7 @@ function applyListFilter() {
   if (!empty.hidden) {
     const message = query || cwd ? 'No sessions match these filters.' :
       filter === 'active' ? 'No sessions are active.' :
+      filter === 'unread' ? 'No unread replies.' :
       filter === 'review' ? 'No sessions need attention.' :
       filter === 'archived' ? 'No archived sessions.' : 'No sessions yet.';
     if (empty.textContent !== message) empty.textContent = message;
@@ -269,7 +274,7 @@ export async function loadList() {
     if (view) {
       const sessions = sorted.map(s => {
         const { title, backend, search } = sessionLabels(s);
-        return { ...s, title, backendLabel: backend, search, review: needsReview(s) };
+        return { ...s, title, backendLabel: backend, search, review: needsReview(s), unread: isUnread(s) };
       });
       showedComponentSessions = true;
       view.update({ sessions, loading: false, error: '' });
@@ -280,11 +285,11 @@ export async function loadList() {
       const status = needsReview(s) ? 'awaiting_permission' : s.status;
       const dot = statusDot(status);
       const state = status === 'awaiting_permission' ? 'Needs attention' :
-        status === 'running' ? 'Running' : status === 'live' ? 'Ready' : '';
+        status === 'running' ? 'Running' : isUnread(s) ? 'Unread' : status === 'live' ? 'Ready' : '';
       const href = '#/s/' + encodeURIComponent(s.id);
       return `
         <li class="session-result" data-id="${esc(s.id)}" data-cwd="${esc(s.cwd || '')}"
-            data-search="${esc(search)}" data-status="${esc(s.status || '')}" data-archived="${s.archived ? '1' : '0'}">
+            data-unread="${isUnread(s) ? '1' : '0'}" data-search="${esc(search)}" data-status="${esc(s.status || '')}" data-archived="${s.archived ? '1' : '0'}">
           <label class="session-check"><input type="checkbox" class="row-check" data-id="${esc(s.id)}"
             aria-label="Select ${esc(title)}"${s.read_only ? ' disabled' : ''}></label>
           <a class="session-entry" href="${esc(href)}">

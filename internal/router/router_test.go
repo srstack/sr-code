@@ -38,7 +38,7 @@ func TestPublishStreamDerivesCodexTurns(t *testing.T) {
 	}
 	go func() {
 		for _, ln := range lines {
-			r.publishStream("s1", asm, sender.StreamEvent{Type: "event_msg", Raw: json.RawMessage(ln)}, time.Time{})
+			r.publishStream("s1", asm, sender.StreamEvent{Type: "event_msg", Raw: json.RawMessage(ln)})
 		}
 		b.Publish(broker.Event{SessionID: "s1", Type: "done"})
 	}()

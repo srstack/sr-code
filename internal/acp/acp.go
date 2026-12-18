@@ -338,10 +338,40 @@ func (c *Conn) SessionNew(ctx context.Context, cwd string) (string, error) {
 	return id, err
 }
 
+// MCPServer describes an additional stdio server for one ACP session.
+type MCPServer struct {
+	Name    string              `json:"name"`
+	Command string              `json:"command"`
+	Args    []string            `json:"args"`
+	Env     []map[string]string `json:"env"`
+}
+
+// SRCodeTools returns the stdio server for managed sessions. Keep the
+// existing hook variable for compatibility with older managed processes.
+func SRCodeTools(exe, hookSock string) []MCPServer {
+	return []MCPServer{{
+		Name: "srcode", Command: exe, Args: []string{"mcp-stdio"},
+		Env: []map[string]string{{"name": "USHER_HOOK_SOCK", "value": hookSock}},
+	}}
+}
+
+// SessionParams keeps the required mcpServers array present even when
+// registration is disabled. A non-empty id opens an existing session.
+func SessionParams(cwd, id string, servers ...MCPServer) map[string]any {
+	if servers == nil {
+		servers = []MCPServer{}
+	}
+	params := map[string]any{"cwd": cwd, "mcpServers": servers}
+	if id != "" {
+		params["sessionId"] = id
+	}
+	return params
+}
+
 // SessionNewWithMeta creates a session with an optional _meta payload (e.g.
 // kiro's _meta.kiro model/effort initial selection).
-func (c *Conn) SessionNewWithMeta(ctx context.Context, cwd string, meta map[string]any) (string, map[string]string, error) {
-	params := map[string]any{"cwd": cwd, "mcpServers": []any{}}
+func (c *Conn) SessionNewWithMeta(ctx context.Context, cwd string, meta map[string]any, servers ...MCPServer) (string, map[string]string, error) {
+	params := SessionParams(cwd, "", servers...)
 	if len(meta) > 0 {
 		params["_meta"] = meta
 	}
@@ -384,20 +414,20 @@ func configValues(raw json.RawMessage) map[string]string {
 }
 
 // SessionLoad attaches to an existing session (ACP session/load).
-func (c *Conn) SessionLoad(ctx context.Context, id, cwd string) error {
-	_, err := c.SessionLoadResult(ctx, id, cwd)
+func (c *Conn) SessionLoad(ctx context.Context, id, cwd string, servers ...MCPServer) error {
+	_, err := c.SessionLoadResult(ctx, id, cwd, servers...)
 	return err
 }
 
 // SessionLoadResult is SessionLoad plus the raw result payload (config
 // options, model/effort selection, etc.).
-func (c *Conn) SessionLoadResult(ctx context.Context, id, cwd string) (json.RawMessage, error) {
-	return c.Call(ctx, "session/load", map[string]any{"sessionId": id, "cwd": cwd, "mcpServers": []any{}})
+func (c *Conn) SessionLoadResult(ctx context.Context, id, cwd string, servers ...MCPServer) (json.RawMessage, error) {
+	return c.Call(ctx, "session/load", SessionParams(cwd, id, servers...))
 }
 
 // SessionResume attaches to an existing session (dsh's session/resume).
-func (c *Conn) SessionResume(ctx context.Context, id, cwd string) error {
-	_, err := c.Call(ctx, "session/resume", map[string]any{"sessionId": id, "cwd": cwd})
+func (c *Conn) SessionResume(ctx context.Context, id, cwd string, servers ...MCPServer) error {
+	_, err := c.Call(ctx, "session/resume", SessionParams(cwd, id, servers...))
 	return err
 }
 

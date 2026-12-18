@@ -152,6 +152,17 @@ func (a *Assembler) FeedLineParts(raw []byte) ([]core.Turn, []*core.TurnPart) {
 		a.cur.Touch(e.Timestamp)
 		return nil, []*core.TurnPart{&part}
 	case "tool_call":
+		// Kiro v3 wraps dynamically loaded MCP calls in the native log.
+		// The live ACP title already carries the qualified name.
+		if p.ToolName == "tool_call" {
+			var call struct {
+				ID        string          `json:"tool_id"`
+				Arguments json.RawMessage `json:"arguments"`
+			}
+			if json.Unmarshal(p.Args, &call) == nil && call.ID == "tool::srcode::show_image" {
+				p.ToolName, p.Args = "@srcode/show_image", call.Arguments
+			}
+		}
 		a.ensureCur(e)
 		part := core.TurnPart{
 			Type:       "tool",

@@ -1,4 +1,4 @@
-// Package sessionmeta persists per-session user decisions (archive, pin)
+// Package sessionmeta persists per-session preferences and unread completions
 // in sessions.json under <data-dir>/.
 package sessionmeta
 
@@ -21,6 +21,7 @@ const (
 )
 
 type fileFormat struct {
+	Unread   map[string]string          `json:"unread,omitempty"`
 	Archived map[string]archiveDecision `json:"archived,omitempty"`
 	Pinned   []string                   `json:"pinned,omitempty"`
 	Titles   map[string]string          `json:"titles,omitempty"`
@@ -36,6 +37,7 @@ type Store struct {
 	pinned   map[string]bool
 	titles   map[string]string
 	windows  map[string]int64
+	unread   map[string]string
 }
 
 func New(path string, autoAfter time.Duration) *Store {
@@ -49,6 +51,7 @@ func New(path string, autoAfter time.Duration) *Store {
 		pinned:    map[string]bool{},
 		titles:    map[string]string{},
 		windows:   map[string]int64{},
+		unread:    map[string]string{},
 	}
 	s.load()
 	return s
@@ -83,6 +86,11 @@ func (s *Store) load() {
 	for id, t := range f.Titles {
 		s.titles[id] = t
 	}
+	for id, stamp := range f.Unread {
+		if _, err := time.Parse(time.RFC3339Nano, stamp); err == nil {
+			s.unread[id] = stamp
+		}
+	}
 	for id, w := range f.Windows {
 		if w > 0 {
 			s.windows[id] = w
@@ -106,7 +114,7 @@ func (s *Store) persist() {
 	if len(s.windows) > 0 {
 		windows = s.windows
 	}
-	data, err := json.Marshal(fileFormat{Archived: s.archived, Pinned: pinned, Titles: titles, Windows: windows})
+	data, err := json.Marshal(fileFormat{Archived: s.archived, Pinned: pinned, Titles: titles, Windows: windows, Unread: s.unread})
 	if err != nil {
 		slog.Warn("sessionmeta: encode", "err", err)
 		return
@@ -149,12 +157,43 @@ func (s *Store) ContextWindow(id string) int64 {
 	return s.windows[id]
 }
 
+// MarkUnread records a completion, not a file change. The timestamp doubles
+// as a receipt so a slow client cannot acknowledge a more recent answer.
+func (s *Store) MarkUnread(id string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if id == "" || s.archived[id] == decisionArchived {
+		return ""
+	}
+	stamp := time.Now().UTC().Format(time.RFC3339Nano)
+	s.unread[id] = stamp
+	s.persist()
+	return stamp
+}
+
+func (s *Store) UnreadAt(id string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.unread[id]
+}
+
+func (s *Store) MarkRead(id, stamp string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if stamp == "" || s.unread[id] != stamp {
+		return
+	}
+	delete(s.unread, id)
+	s.persist()
+}
+
 func (s *Store) Archive(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.archived[id] == decisionArchived {
 		return
 	}
+	delete(s.unread, id)
 	s.archived[id] = decisionArchived
 	s.persist()
 }
@@ -242,12 +281,13 @@ func (s *Store) Forget(id string) {
 	hasPin := s.pinned[id]
 	_, hasTitle := s.titles[id]
 	_, hasWindow := s.windows[id]
-	if !hasArchive && !hasPin && !hasTitle && !hasWindow {
+	if !hasArchive && !hasPin && !hasTitle && !hasWindow && s.unread[id] == "" {
 		return
 	}
 	delete(s.archived, id)
 	delete(s.pinned, id)
 	delete(s.titles, id)
 	delete(s.windows, id)
+	delete(s.unread, id)
 	s.persist()
 }
