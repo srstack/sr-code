@@ -154,3 +154,30 @@ func TestForget(t *testing.T) {
 		t.Errorf("pin state should be cleared after Forget")
 	}
 }
+
+func TestUnreadReceipts(t *testing.T) {
+	s := newTestStore(t)
+	first := s.MarkUnread("one")
+	s = New(s.path, sevenDays)
+	if first == "" || s.UnreadAt("one") != first {
+		t.Fatal("unread completion lost on restart")
+	}
+	second := s.MarkUnread("one")
+	s.MarkRead("one", first)
+	if second == first || s.UnreadAt("one") != second {
+		t.Fatal("old page acknowledged a newer answer")
+	}
+	s.MarkRead("one", second)
+	s.MarkUnread("two")
+	s.Archive("two")
+	s.MarkUnread("two")
+	s.Unarchive("two", time.Now(), time.Now())
+	s.MarkUnread("three")
+	s.Forget("three")
+	s = New(s.path, sevenDays)
+	for _, id := range []string{"one", "two", "three"} {
+		if s.UnreadAt(id) != "" {
+			t.Errorf("%s still unread", id)
+		}
+	}
+}

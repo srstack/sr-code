@@ -32,6 +32,7 @@ const folders = computed(() => [
 const tabs = computed(() => [
   { label: 'Recent', value: 'recent' },
   { label: 'Active', value: 'active', count: recent.value.filter(active).length },
+  { label: 'Unread', value: 'unread', count: recent.value.filter(session => session.unread).length },
   { label: 'Review', value: 'review', count: recent.value.filter(session => session.review).length },
   { label: 'Archived', value: 'archived' },
 ]);
@@ -40,6 +41,7 @@ const visible = computed(() => {
   return props.sessions.filter(session => {
     if (filter.value === 'archived' ? !session.archived : session.archived) return false;
     if (filter.value === 'active' && !active(session)) return false;
+    if (filter.value === 'unread' && !session.unread) return false;
     if (filter.value === 'review' && !session.review) return false;
     if (folder.value && session.cwd !== folder.value) return false;
     return terms.every(term => session.search.includes(term));
@@ -93,7 +95,7 @@ async function removeSelected() {
     </div>
     <div class="td-workspace-tools">
       <div class="td-workspace-segments">
-        <RadioGroup v-model="filter" variant="default-filled" aria-label="Filter sessions by status">
+        <RadioGroup v-model="filter" variant="outline" aria-label="Filter sessions by status">
           <RadioButton v-for="tab in tabs" :key="tab.value" :value="tab.value">
             {{ tab.label }}
             <Tag v-if="tab.count" class="td-workspace-count" size="small" variant="light">{{ tab.count }}</Tag>
@@ -161,6 +163,7 @@ async function removeSelected() {
             <span class="td-workspace-row-tail">
               <Tag v-if="session.review" theme="warning" variant="light" size="small">Needs attention</Tag>
               <Tag v-else-if="session.status === 'running'" theme="primary" variant="light" size="small">Running</Tag>
+              <Tag v-else-if="session.unread" theme="primary" variant="light" size="small">Unread</Tag>
               <time v-if="session.last_event_at" :datetime="session.last_event_at">{{ timeLabel(session.last_event_at) }}</time>
             </span>
           </a>
@@ -172,7 +175,7 @@ async function removeSelected() {
       </ul>
       <p v-else class="td-workspace-empty" role="status">
         {{ loading ? 'Loading sessions…' : error || (search || folder ? 'No sessions match these filters.' :
-          filter === 'review' ? 'No sessions need attention.' : filter === 'active' ? 'No sessions are active.' :
+          filter === 'unread' ? 'No unread replies.' : filter === 'review' ? 'No sessions need attention.' : filter === 'active' ? 'No sessions are active.' :
             filter === 'archived' ? 'No archived sessions.' : spotlight.length ? 'All recent sessions are in progress.' : 'No sessions yet.') }}
       </p>
     </section>

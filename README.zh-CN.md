@@ -37,6 +37,7 @@ make build
 | --- | --- |
 | 找回一段对话 | 按 **Ctrl+K** 或 **Cmd+K**，按标题、目录或 Agent 搜索。在侧栏可以置顶会话、调整工作区顺序。 |
 | 查看任务进度 | **Running** 列出运行中的任务，**Needs attention** 集中显示需要你处理的会话。在 **Settings** 里开启通知，离开页面后也能收到提醒。 |
+| 查看未读回复 | **Unread** 按完成时间从新到旧列出有未读回复的会话。看到会话底部，或在会话菜单中选择 **Mark as read**（手机端长按打开），即可标为已读。已读状态在设备间同步。 |
 | 补充上下文 | 直接粘贴截图或添加附件。Agent 工作时可以排队发送后续消息，也能把排队中的消息移回输入框编辑，或将其移除。 |
 | 检查代码改动 | 在 **Chat** 中展开操作摘要，查看工具输出和当时记录的补丁。切到 **Timeline** 查看事件顺序。打开相关文件可以只读预览，也能用 **Diff vs HEAD** 对比当前文件与 Git HEAD。 |
 | 查看额度 | 点开 **Quota** 查看服务方提供的用量、余额和重置时间。可选模型以当前 Agent 的模型选择器为准。 |
@@ -81,6 +82,9 @@ dsh 和 Kimi 的可选原生网页界面分别使用端口 `7781` 和 `7783`，�
 ## 配置与开发
 
 - 运行 `./srcode serve --help` 查看全部参数。认证信息、附件和会话偏好默认保存在 `$XDG_DATA_HOME/usher` 或 `~/.local/share/usher`。
+- 默认启用 `show_image` 图片工具。SR Code 为托管的 Claude Code、Codex、Kimi Code、DeepSeek Harness、Antigravity 和 Kiro 会话传入 MCP 服务，实际可用性取决于各客户端的 MCP 支持。Pi 使用原生扩展。
+- OpenCode 2 按工作目录共享运行时 MCP 服务。同目录的其他会话也能看到 `srcode`。最后一个任务结束后，SR Code 会移除自己的临时注册，保留原有同名服务。使用 `./srcode serve --disable-srcode-tools` 可关闭所有 agent 的内置工具注册。
+- Mermaid 图表由本地的 [Pele](internal/web/static/vendor/pele.LICENSE) 按需渲染。点按图表可放大，切换到 Raw 可查看源码。
 - 如果启动时报 `no backend found`，请对照上表检查服务用户的 PATH 和会话目录。找不到较早的会话时，可以查看归档，或用 `--auto-archive-days 0` 关闭默认的七天自动归档筛选。
 - 需要后台运行时，参考 [Linux systemd 用户服务](docs/srcode.service) 或 [macOS LaunchAgent](docs/io.github.srstack.srcode.plist)，按实际环境调整程序路径、PATH 和 Agent 参数。
 - 在[主聊天](http://127.0.0.1:7777/#/chat)输入 `/help`，查看 `/list`、`/search`、`/send` 等路由命令。具体任务由目标会话处理。如需自然语言路由，请同时设置 `--agent-mode llm` 和 `--llm-model`，通过 `--llm-base-url` 和 `--llm-api-key-env` 指定兼容 OpenAI 的服务地址和密钥环境变量名。

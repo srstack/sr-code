@@ -171,7 +171,7 @@ func (c *Client) ensure(ctx context.Context) error {
 		UserAgent string `json:"userAgent"`
 	}
 	if err := c.call(ctx, "initialize", map[string]any{
-		"clientInfo":   map[string]any{"name": "usher", "version": "1"},
+		"clientInfo":   map[string]any{"name": "srcode", "version": "1"},
 		"capabilities": map[string]any{"experimentalApi": true},
 	}, &init); err != nil {
 		err = fmt.Errorf("initialize app-server: %w", err)
@@ -402,13 +402,13 @@ func (c *Client) handleServerRequest(m rpcMessage) {
 	case "item/tool/requestUserInput":
 		c.requestUserInput(m)
 	case "item/tool/call":
-		c.replyError(m.ID, -32000, "dynamic client tools are not supported by this usher client")
+		c.replyError(m.ID, -32000, "dynamic client tools are not supported by this SR Code client")
 	case "currentTime/read":
 		c.replyResult(m.ID, map[string]any{"currentTimeAt": time.Now().Unix()})
 	case "account/chatgptAuthTokens/refresh":
-		c.replyError(m.ID, -32000, "ChatGPT token refresh is not supported by this usher client")
+		c.replyError(m.ID, -32000, "ChatGPT token refresh is not supported by this SR Code client")
 	case "attestation/generate":
-		c.replyError(m.ID, -32000, "client attestation is not supported by this usher client")
+		c.replyError(m.ID, -32000, "client attestation is not supported by this SR Code client")
 	default:
 		c.logger.Warn("rejecting unknown app-server request", "method", m.Method)
 		c.replyError(m.ID, -32601, "unsupported app-server request: "+m.Method)
@@ -722,8 +722,8 @@ func (c *Client) threadParams(cwd, model string) map[string]any {
 	if model != "" {
 		config["model"] = model
 	}
-	if _, ok := config["mcp_servers.usher.command"]; ok {
-		config["mcp_servers.usher.cwd"] = cwd
+	if _, ok := config["mcp_servers.srcode.command"]; ok {
+		config["mcp_servers.srcode.cwd"] = cwd
 	}
 	p := map[string]any{"cwd": cwd, "approvalPolicy": "on-request", "config": config}
 	for k, v := range c.sandbox {

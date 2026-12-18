@@ -1,4 +1,4 @@
-// usher service worker — makes the app installable and lets the static
+// SR Code service worker — makes the app installable and lets the static
 // shell load offline. It is deliberately conservative:
 //
 //   - It only ever touches same-origin GETs for the app shell + static
@@ -8,14 +8,11 @@
 //   - Navigations are network-first (so a 401 -> /login redirect or a fresh
 //     index.html always wins online) and fall back to the cached shell
 //     offline.
-//   - Other static assets are stale-while-revalidate: served instantly from
-//     cache, refreshed in the background. A code change therefore propagates
-//     after one extra reload. Bump CACHE to force-evict everything.
+//   - Revalidate assets online and fall back to cached copies offline.
 
 const CACHE = 'usher-shell-v3';
 const SHELL = [
   '/',
-  '/index.html',
   '/app.js',
   '/state.js',
   '/render.js',
@@ -30,11 +27,18 @@ const SHELL = [
   '/conversation.js',
   '/terminal.js',
   '/interaction.js',
+  '/dropdown.js',
+  '/filesview.js',
+  '/files-highlight.js',
+  '/trajectory.js',
+  '/embedview.js',
+  '/quota.js',
   '/push.js',
   '/style.css',
   '/vendor/marked.umd.js',
   '/manifest.webmanifest',
   '/icons/icon.svg',
+  '/icons/apple-touch-icon.png',
   '/icons/icon-192.png',
   '/icons/icon-512.png',
 ];
@@ -44,7 +48,10 @@ self.addEventListener('install', (e) => {
     caches.open(CACHE)
       // Tolerate a missing asset (e.g. a renamed vendor file) so install
       // never wedges the whole worker.
-      .then((c) => Promise.allSettled(SHELL.map((u) => c.add(u))))
+      .then((c) => Promise.allSettled(SHELL.map(async url => {
+        const res = await fetch(url, {cache: 'no-cache'});
+        if (res.ok && !res.redirected) await c.put(url, res);
+      })))
       .then(() => self.skipWaiting())
   );
 });
@@ -126,34 +133,20 @@ self.addEventListener('fetch', (e) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
-  // Leave live/auth traffic entirely to the network.
+  // Never cache authentication, live API traffic or embedded agent UIs.
+  // The renderer is eligible for offline use only after its first import.
   const p = url.pathname;
-  if (p.startsWith('/api/') || p === '/login' || p === '/logout' || p === '/healthz') {
-    return;
-  }
+  if (!SHELL.includes(p) && p !== '/vendor/pele.js' && p !== '/theme.css') return;
 
-  if (req.mode === 'navigate') {
-    e.respondWith(
-      fetch(req).catch(() =>
-        caches.match('/index.html').then((r) => r || caches.match('/'))
-      )
-    );
-    return;
-  }
-
-  // Static assets: stale-while-revalidate.
-  e.respondWith(
-    caches.match(req).then((cached) => {
-      const network = fetch(req)
-        .then((res) => {
-          if (res && res.ok && res.type === 'basic') {
-            const copy = res.clone();
-            caches.open(CACHE).then((c) => c.put(req, copy));
-          }
-          return res;
-        })
-        .catch(() => cached);
-      return cached || network;
-    })
-  );
+  // Only fall back on connection failure. Login pages, errors and API
+  // responses must never overwrite an offline copy of an asset.
+  const key = p === '/' ? '/' : req;
+  const network = fetch(req, {cache: 'no-cache'});
+  e.waitUntil(network.then(res => {
+    if (res.status === 200 && res.type === 'basic' && !res.redirected) {
+      const copy = res.clone();
+      return caches.open(CACHE).then(cache => cache.put(key, copy));
+    }
+  }).catch(() => {}));
+  e.respondWith(network.catch(async () => (await caches.match(key)) || Response.error()));
 });

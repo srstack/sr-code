@@ -19,6 +19,9 @@ window.fetch = async (...args) => {
   return res;
 };
 
+// WebKit may clear isComposing on the Enter that confirms an IME candidate.
+export function imeKey(event) { return event.isComposing || event.keyCode === 229; }
+
 // --- DOM anchors (used by multiple views) ---
 export const root = document.getElementById('root');
 export const subtitle = document.getElementById('subtitle');
@@ -121,11 +124,6 @@ export const BOTTOM_THRESHOLD = 64;
 export function isNearBottom(el) { return el.scrollHeight - el.scrollTop - el.clientHeight < BOTTOM_THRESHOLD; }
 
 // --- unread tracking ------------------------------------------------------
-// A session goes "unread" on a running -> settled transition (a turn finished)
-// while unviewed — keyed off the status change, not last_event_at, so a long
-// multi-round turn never flickers mid-flight. In-memory, clean on every load;
-// the app-away case is push's job.
-let viewingId = null;          // session whose detail is open
 let lastSessions = [];         // latest /api/sessions payload — written by sidebar
 export function getLastSessions() { return lastSessions; }
 export function setLastSessions(v) { lastSessions = v; }
@@ -136,29 +134,37 @@ export function setPendingPermissionCounts(v) {
   if (lastSessions.length && _renderSidebarSessionsFn) _renderSidebarSessionsFn(lastSessions);
   updateTabBadge();
 }
-const prevStatus = {};         // id -> status at the previous poll
-const unreadIds = new Set();   // sessions with an unseen finished turn
+// Receipts are shared by devices. Remember acknowledged versions locally
+// so an older in-flight list response cannot restore the same badge.
+const readStamps = new Map();
+const reading = new Set();
 
 export function isUnread(s) {
-  return unreadIds.has(s.id) && s.id !== viewingId && !s.archived;
+  return !!s.unread_at && s.unread_at !== readStamps.get(s.id) &&
+    !s.archived && !s.is_subagent && s.status !== 'running' &&
+    s.status !== 'awaiting_permission' && !pendingPermissionCount(s.id);
 }
 
-// Mark unread on running -> settled; viewing/running/archived clears it. First
-// poll has no prior status, so nothing is marked (clean slate on load).
-export function reconcileUnread(allSessions) {
-  for (const s of allSessions) {
-    const cur = s.status, prev = prevStatus[s.id];
-    if (s.id === viewingId || cur === 'running' || s.archived) {
-      unreadIds.delete(s.id);
-    } else if (prev === 'running') {
-      unreadIds.add(s.id);
-    }
-    prevStatus[s.id] = cur;
+export async function markRead(id, stamp) {
+  const key = id + '/' + stamp;
+  if (!stamp || readStamps.get(id) === stamp || reading.has(key)) return;
+  reading.add(key);
+  try {
+    const res = await fetch('/api/sessions/' + encodeURIComponent(id) + '/read', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ unread_at: stamp }), keepalive: true,
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    readStamps.set(id, stamp);
+    if (lastSessions.length) _renderSidebarSessionsFn?.(lastSessions);
+    updateTabBadge();
+  } catch (err) {
+    console.warn('Could not mark session as read', err);
+  } finally {
+    reading.delete(key);
   }
 }
 
-// Opening a session clears its unread and excludes it until the user leaves.
-// NOTE: markViewing references renderSidebarSessions which lives in sidebar.js.
 // To avoid a circular import, we use a late-bound callback that sidebar.js registers.
 let _renderSidebarSessionsFn = null;
 export function registerRenderSidebarSessions(fn) { _renderSidebarSessionsFn = fn; }
@@ -166,17 +172,6 @@ export function registerRenderSidebarSessions(fn) { _renderSidebarSessionsFn = f
 let _refreshSubtitleFn = null;
 export function registerRefreshSubtitle(fn) { _refreshSubtitleFn = fn; }
 export function refreshSubtitle(id) { if (_refreshSubtitleFn) _refreshSubtitleFn(id); }
-
-export function markViewing(id) {
-  viewingId = id;
-  unreadIds.delete(id);
-  if (lastSessions.length && _renderSidebarSessionsFn) _renderSidebarSessionsFn(lastSessions);
-  updateTabBadge();
-}
-export function clearViewing() {
-  viewingId = null;
-  updateTabBadge();
-}
 
 // Count unique sessions that are unread or awaiting permission.
 export function updateTabBadge() {
@@ -384,7 +379,6 @@ export function fmt(iso) {
 export function closeES() {
   if (currentES) { currentES.close(); currentES = null; }
   closeTerminalES();
-  clearViewing();
 }
 export function closeTerminalES() {
   if (currentTerminalES) { currentTerminalES.close(); currentTerminalES = null; }

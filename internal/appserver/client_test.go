@@ -20,30 +20,30 @@ func (*testWriteCloser) Close() error { return nil }
 
 func TestThreadParamsCarryPolicySandboxAndNativeMCP(t *testing.T) {
 	c := New("codex", hook.New(""), map[string]any{"sandbox": "workspace-write"}, map[string]any{
-		"mcp_servers.usher.command":                      "/usr/bin/usher",
-		"mcp_servers.usher.args":                         []string{"mcp-stdio"},
-		"mcp_servers.usher.env_vars":                     []string{"USHER_HOOK_SOCK"},
-		"mcp_servers.usher.default_tools_approval_mode":  "approve",
-		"features.code_mode.direct_only_tool_namespaces": []string{"usher"},
+		"mcp_servers.srcode.command":                     "/usr/bin/srcode",
+		"mcp_servers.srcode.args":                        []string{"mcp-stdio"},
+		"mcp_servers.srcode.env_vars":                    []string{"USHER_HOOK_SOCK"},
+		"mcp_servers.srcode.default_tools_approval_mode": "approve",
+		"features.code_mode.direct_only_tool_namespaces": []string{"srcode"},
 	}, nil, nil)
 	p := c.threadParams("/work/project", "gpt-test")
 	if p["approvalPolicy"] != "on-request" || p["sandbox"] != "workspace-write" || p["cwd"] != "/work/project" {
 		t.Fatalf("missing thread policy params: %#v", p)
 	}
 	cfg := p["config"].(map[string]any)
-	if cfg["mcp_servers.usher.cwd"] != "/work/project" || cfg["model"] != "gpt-test" {
+	if cfg["mcp_servers.srcode.cwd"] != "/work/project" || cfg["model"] != "gpt-test" {
 		t.Fatalf("missing per-thread config: %#v", cfg)
 	}
-	if cfg["mcp_servers.usher.default_tools_approval_mode"] != "approve" {
-		t.Fatalf("usher MCP approval mode was dropped: %#v", cfg)
+	if cfg["mcp_servers.srcode.default_tools_approval_mode"] != "approve" {
+		t.Fatalf("SR Code MCP approval mode was dropped: %#v", cfg)
 	}
-	args, ok := cfg["mcp_servers.usher.args"].([]string)
+	args, ok := cfg["mcp_servers.srcode.args"].([]string)
 	if !ok || len(args) != 1 || args[0] != "mcp-stdio" {
-		t.Fatalf("MCP args are not a native array: %#v", cfg["mcp_servers.usher.args"])
+		t.Fatalf("MCP args are not a native array: %#v", cfg["mcp_servers.srcode.args"])
 	}
 	direct, ok := cfg["features.code_mode.direct_only_tool_namespaces"].([]string)
-	if !ok || len(direct) != 1 || direct[0] != "usher" {
-		t.Fatalf("usher namespace must be direct: %#v", direct)
+	if !ok || len(direct) != 1 || direct[0] != "srcode" {
+		t.Fatalf("srcode namespace must be direct: %#v", direct)
 	}
 }
 

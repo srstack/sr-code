@@ -28,6 +28,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/nexustar/usher/internal/cli"
 	"github.com/nexustar/usher/internal/pluginapi"
 
 	lark "github.com/larksuite/oapi-sdk-go/v3"
@@ -66,12 +67,13 @@ func run(args []string) error {
 		"comma-separated open ids (ou_...) allowed to drive sessions; empty = any member of the chat")
 	domain := fs.String("domain", "feishu",
 		`API domain: "feishu" (open.feishu.cn), "lark" (open.larksuite.com), or a full base URL`)
-	socket := fs.String("usher-socket", defaultPluginSocket(),
+	socket := fs.String("srcode-socket", defaultPluginSocket(),
 		"path to SR Code's plugin API socket (srcode serve creates it in its data dir)")
 	statePath := fs.String("state", defaultStatePath(),
 		"session→thread map file; threads are re-adopted across restarts")
 	defaultCwd := fs.String("default-cwd", "/tmp",
 		"default cwd for Lark guest sessions")
+	cli.LegacyAlias(fs, "usher-socket", "srcode-socket")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -85,7 +87,7 @@ func run(args []string) error {
 	case *chatID == "":
 		return fmt.Errorf("--chat-id is required")
 	case *socket == "":
-		return fmt.Errorf("could not resolve the plugin socket; pass --usher-socket")
+		return fmt.Errorf("could not resolve the plugin socket; pass --srcode-socket")
 	}
 	baseURL, err := resolveDomain(*domain)
 	if err != nil {

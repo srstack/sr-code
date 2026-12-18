@@ -31,11 +31,12 @@ type Profile struct {
 }
 
 type Runtime struct {
-	profile Profile
-	cmd     string
-	logger  *slog.Logger
-	hooks   *hook.Manager
-	maxLive int
+	profile    Profile
+	cmd        string
+	logger     *slog.Logger
+	hooks      *hook.Manager
+	maxLive    int
+	MCPServers []acp.MCPServer // configured once before starting workers
 
 	mu       sync.Mutex
 	workers  map[string]*worker
@@ -158,7 +159,7 @@ func (r *Runtime) workerFor(ctx context.Context, id, cwd string) (*worker, error
 			r.releaseStart()
 			return nil, err
 		}
-		if err := w.configure(ctx, "session/resume", map[string]any{"sessionId": id, "cwd": cwd, "mcpServers": []any{}}); err != nil {
+		if err := w.configure(ctx, "session/resume", acp.SessionParams(cwd, id, r.MCPServers...)); err != nil {
 			r.releaseStart()
 			w.conn.Close()
 			return nil, fmt.Errorf("%s resume %s: %w", r.profile.Name, id, err)
@@ -198,7 +199,7 @@ func (r *Runtime) Start(ctx context.Context, req backend.StartRequest) (string, 
 		r.releaseStart()
 		return "", nil, err
 	}
-	if err = w.newSession(ctx); err == nil {
+	if err = w.newSession(ctx, r.MCPServers...); err == nil {
 		err = w.applyModel(ctx, req.Model)
 	}
 	if err != nil {
@@ -384,6 +385,11 @@ func (t *updateTranslator) translate(u acp.Update) []backend.Event {
 			}
 			part = core.TurnPart{Type: "tool", ToolName: name, ToolUseID: u.ToolCallID, Time: time.Now().UTC()}
 		}
+		if core.IsImageTool(u.Name) {
+			part.ToolName = u.Name
+		} else if core.IsImageTool(u.Title) {
+			part.ToolName = u.Title
+		}
 		if len(u.RawInput) > 0 {
 			if target := ToolTarget(part.ToolName, string(u.RawInput)); target != "" {
 				part.ToolTarget = target
@@ -403,6 +409,9 @@ func (t *updateTranslator) translate(u acp.Update) []backend.Event {
 		if u.Status != "completed" && u.Status != "failed" {
 			if u.ToolCallID != "" {
 				t.tools[u.ToolCallID] = part
+			}
+			if core.IsImageTool(part.ToolName) {
+				return nil // only publish the completed image or the failure
 			}
 			// Keep the last content snapshot for a status-only completion.
 			// A pending card must not look complete while the tool runs.

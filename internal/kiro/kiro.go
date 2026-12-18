@@ -34,12 +34,13 @@ import (
 
 // Runtime drives kiro over ACP, one worker process per active session.
 type Runtime struct {
-	cmd     string
-	root    string // sessions root (~/.kiro/sessions), used to locate transcripts
-	logger  *slog.Logger
-	models  *ModelCatalog
-	hooks   *hook.Manager
-	maxLive int
+	cmd        string
+	root       string // sessions root (~/.kiro/sessions), used to locate transcripts
+	logger     *slog.Logger
+	models     *ModelCatalog
+	hooks      *hook.Manager
+	maxLive    int
+	MCPServers []acp.MCPServer // configured once before starting workers
 
 	mu      sync.Mutex
 	workers map[string]*worker
@@ -129,7 +130,7 @@ func (r *Runtime) workerFor(ctx context.Context, id, cwd string) (*worker, error
 	if err != nil {
 		return nil, err
 	}
-	if err := w.conn.SessionLoad(ctx, id, cwd); err != nil {
+	if err := w.conn.SessionLoad(ctx, id, cwd, r.MCPServers...); err != nil {
 		w.conn.Close()
 		return nil, fmt.Errorf("kiro resume %s: %w", id, err)
 	}
@@ -182,7 +183,7 @@ func (r *Runtime) Start(ctx context.Context, req backend.StartRequest) (string, 
 		return "", nil, err
 	}
 	meta := kiroSessionMeta(req.Model)
-	id, settings, err := w.conn.SessionNewWithMeta(ctx, req.Cwd, meta)
+	id, settings, err := w.conn.SessionNewWithMeta(ctx, req.Cwd, meta, r.MCPServers...)
 	if err != nil || id == "" {
 		w.conn.Close()
 		if err == nil {

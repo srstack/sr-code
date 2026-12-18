@@ -40,6 +40,7 @@ type APIRuntime struct {
 	// store owns the shared shadow/sync state: tombstones, sync metadata, and
 	// the model-window cache used by v2FetchSession.
 	store *Runtime
+	tools *workspaceTools
 
 	mu       sync.Mutex
 	inflight map[string]*apiTurn
@@ -348,23 +349,30 @@ func (r *APIRuntime) prompt(ctx context.Context, id, prompt, cwd string, fresh b
 		path:       logPath(r.root, cwd, id),
 		out:        make(chan backend.Event, 64),
 		cancel:     cancel,
-		startedMs:  time.Now().UnixMilli(),
 		toolIDs:    map[string]string{},
 		toolInputs: map[string]json.RawMessage{},
 	}
 	r.inflight[id] = t
 	r.mu.Unlock()
 
+	release := r.acquireTools(childCtx, cwd)
 	events, unsubscribe := r.ensureHub().subscribe(id)
+	t.startedMs = time.Now().UnixMilli()
 	if _, err := v2APIBody(childCtx, r.cmd, http.MethodPost, "/api/session/"+id+"/prompt", map[string]any{"text": prompt}); err != nil {
 		unsubscribe()
+		release()
 		cancel()
 		r.mu.Lock()
-		delete(r.inflight, id)
+		if r.inflight[id] == t {
+			delete(r.inflight, id)
+		}
 		r.mu.Unlock()
 		return nil, fmt.Errorf("opencode2 prompt: %w", err)
 	}
-	go t.run(childCtx, events, unsubscribe, prompt, fresh)
+	go t.run(childCtx, events, func() {
+		unsubscribe()
+		release()
+	}, prompt, fresh)
 	return t.out, nil
 }
 
@@ -389,7 +397,9 @@ func (t *apiTurn) run(ctx context.Context, events <-chan sseEvent, unsubscribe f
 	defer unsubscribe()
 	defer func() {
 		t.rt.mu.Lock()
-		delete(t.rt.inflight, t.id)
+		if t.rt.inflight[t.id] == t {
+			delete(t.rt.inflight, t.id)
+		}
 		t.rt.mu.Unlock()
 	}()
 
@@ -505,6 +515,9 @@ func (t *apiTurn) handleEvent(ctx context.Context, ev sseEvent) bool {
 		// Live placeholder: tool card shows immediately while it runs.
 		if d.ID != "" && len(d.Input) > 0 {
 			t.toolInputs[d.ID] = append([]byte(nil), d.Input...)
+		}
+		if core.IsImageTool(t.toolIDs[d.ID]) {
+			return true // don't request the file before the tool validates it
 		}
 		pp := partPayload{ID: d.ID, Tool: t.toolIDs[d.ID], CallID: d.ID, State: &toolState{Status: "running", Input: d.Input}}
 		if raw := assistantLine(t.id, toolUseBlocks(pp), ts); raw != nil {
@@ -903,6 +916,15 @@ func (r *APIRuntime) Shutdown() {
 	r.mu.Unlock()
 	for _, t := range turns {
 		t.cancel()
+	}
+	if tools := r.tools; tools != nil {
+		tools.mu.Lock()
+		active := tools.active
+		tools.active = nil
+		tools.mu.Unlock()
+		for _, server := range active {
+			r.removeTools(server)
+		}
 	}
 }
 

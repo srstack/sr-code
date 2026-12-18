@@ -1,8 +1,8 @@
 // usher SPA: sidebar rendering, kebab popover, toggle, settings menu.
 
 import {
-  esc, fetchSessions,
-  isUnread, reconcileUnread,
+  imeKey, esc, fetchSessions,
+  isUnread, markRead,
   getLastSessions, setLastSessions,
   updateTabBadge,
   registerRenderSidebarSessions,
@@ -72,12 +72,11 @@ function workspaceLabels(paths) {
 export async function loadSidebar() {
   try {
     const sessions = (await fetchSessions()) || [];
-    // Cache the FULL list (incl. subagents): markViewing() re-renders the
+    // Cache the FULL list (incl. subagents): markRead() re-renders the
     // sidebar from this cache on selection, and it must still see subagents
     // or expanded child rows would blink out until the next poll. Unread
     // bookkeeping stays root-only — subagents are read-only and never run.
     setLastSessions(sessions);
-    reconcileUnread(sessions.filter(s => !s.is_subagent));
     renderSidebarSessions(sessions);
     updateSidebarActive();
     updateTabBadge();
@@ -101,7 +100,8 @@ export function renderSidebarSessions(allSessions) {
   const needsReview = s => s.status === 'awaiting_permission' || pendingPermissionCount(s.id) > 0;
   const review = visible.filter(needsReview);
   const running = visible.filter(s => s.status === 'running' && !needsReview(s));
-  const pinned = visible.filter(s => s.pinned && !needsReview(s) && s.status !== 'running');
+  const unread = visible.filter(isUnread);
+  const pinned = visible.filter(s => s.pinned && !isUnread(s) && !needsReview(s) && s.status !== 'running');
   const labels = workspaceLabels(new Set(roots.map(s => s.cwd).filter(Boolean)));
 
   // A single row. Subagent rows (child=true) are read-only: indented link,
@@ -180,14 +180,16 @@ export function renderSidebarSessions(allSessions) {
     return html;
   };
 
-  const paintSection = (id, title, rows) => {
+  const paintSection = (id, title, rows, compare = byRecent) => {
     paintHTML(id, rows.length ? `<section aria-label="${title}">
       <div class="sidebar-heading"><span>${title}</span><span class="sidebar-group-count">${rows.length}</span></div>
-      <ul class="sidebar-list">${rows.sort(byRecent).map(s => renderItem(s, true)).join('')}</ul>
+      <ul class="sidebar-list">${rows.sort(compare).map(s => renderItem(s, true)).join('')}</ul>
     </section>` : '');
   };
   paintSection('sidebar-review', 'Needs attention', review);
   paintSection('sidebar-running', 'Running', running);
+  paintSection('sidebar-unread', 'Unread', unread, (a, b) =>
+    Date.parse(b.unread_at) - Date.parse(a.unread_at) || byRecent(a, b));
   paintSection('sidebar-pinned', 'Pinned', pinned);
 
   renderWorkspaces(roots, labels, rows => rows.map(s => renderItem(s)).join(''));
@@ -293,7 +295,7 @@ export function updateSidebarActive() {
   });
 }
 
-// Register renderSidebarSessions with state.js so markViewing can call it
+// Register renderSidebarSessions with state.js so markRead can call it
 // without a circular import.
 registerRenderSidebarSessions(renderSidebarSessions);
 
@@ -465,8 +467,12 @@ function openKebabPopover(btn) {
   const reloadItem = btn.classList.contains('subtitle-menu')
     ? `<button type="button" class="kebab-item" data-action="reload" data-id="${esc(id)}">Reload</button>`
     : '';
+  const session = getLastSessions().find(s => s.id === id);
+  const readItem = session && isUnread(session)
+    ? `<button type="button" class="kebab-item" data-action="read" data-id="${esc(id)}" data-stamp="${esc(session.unread_at)}">Mark as read</button>`
+    : '';
   kebabPopover.innerHTML =
-    reloadItem +
+    reloadItem + readItem +
     newItem +
     editorItem +
     subItem +
@@ -530,7 +536,7 @@ document.addEventListener('click', (e) => {
     }
     e.preventDefault();
     e.stopPropagation();
-    handleKebabAction(item.dataset.action, item.dataset.id);
+    handleKebabAction(item.dataset.action, item.dataset.id, item.dataset.stamp);
     return;
   }
   if (kebabOpenFor && !e.target.closest('#kebab-popover')) {
@@ -644,10 +650,15 @@ if (settingsBtn && settingsMenu) {
   });
 }
 
-async function handleKebabAction(action, id) {
+async function handleKebabAction(action, id, stamp) {
   closeKebabPopover();
   if (action === 'reload') {
     location.reload();
+    return;
+  }
+  if (action === 'read') {
+    await markRead(id, stamp);
+    loadList();
     return;
   }
   if (action === 'subagents') {
@@ -729,6 +740,7 @@ export function appModal(opts) {
       else resolve(action ? { action } : null);
     };
     const onKey = (e) => {
+      if (imeKey(e)) return;
       if (e.key === 'Escape') { e.stopPropagation(); done(null); }
       if (e.key === 'Enter' && opts.input) { e.stopPropagation(); done(opts.actions[0].name); }
     };

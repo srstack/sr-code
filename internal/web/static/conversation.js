@@ -1,5 +1,11 @@
 import { promptSummary } from './state.js';
 
+// Keep native, namespaced and flattened MCP calls in sync with core.IsImageTool.
+export function isImageTool(name) {
+  return /(^|__)show_image$/.test(name) || /^(?:mcp_)?(?:srcode|usher)_show_image$/.test(name)
+    || /^@?srcode\/show_image$/.test(name);
+}
+
 // Remember a content block, not a percentage of the transcript. The dock,
 // older pages and Markdown changes can all move the text above the reader.
 export function readingPosition(chat) {
@@ -59,7 +65,7 @@ function summarizeActivity(parts, cwd, live) {
   let pending = 0, thinking = false, failed = 0;
   for (const p of parts) {
     if (p.type === 'thinking') thinking = true;
-    if (p.type !== 'tool' || (p.toolTarget && /(^|__)show_image$/.test(p.toolName))) continue;
+    if (p.type !== 'tool' || (p.toolTarget && isImageTool(p.toolName))) continue;
     const kind = p.toolEdits?.length ? 'edit' : toolKind(p.toolName || '');
     if (p.failed) failed++;
     if (live && !p.content && !p.failed) {

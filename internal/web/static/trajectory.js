@@ -15,7 +15,7 @@
 // Consumed by detail.js (import) and by later work (global):
 //   window.usherTrajectory = { project(turns) → records, render(container, turns, opts) }
 
-import { esc, promptSummary } from './state.js';
+import { imeKey, esc, promptSummary } from './state.js';
 import { formatDuration, formatTokens, renderRawSource, renderToolPart, renderTranscriptBody, renderUserPrompt, systemEventLabel } from './render.js';
 
 const ROW_H = 42;        // fixed row height (binding)
@@ -271,6 +271,7 @@ function mount(container) {
     v.searchTimer = setTimeout(() => applyTerms(v), SEARCH_DEBOUNCE_MS);
   });
   v.searchEl.addEventListener('keydown', (e) => {
+    if (imeKey(e)) return;
     if (e.key === 'Enter') {
       e.preventDefault();
       clearTimeout(v.searchTimer);

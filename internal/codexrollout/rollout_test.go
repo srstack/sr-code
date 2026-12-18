@@ -661,3 +661,41 @@ func TestCommandEnvelopeAndEmptyCompletion(t *testing.T) {
 		t.Fatal(p)
 	}
 }
+
+func TestImageResultOnceAcrossCodexEvents(t *testing.T) {
+	const call = `{"type":"response_item","payload":{"type":"function_call","name":"show_image","namespace":"mcp__srcode","arguments":"{\"file_path\":\"chart.png\"}","call_id":"i1"}}`
+	const legacy = `{"type":"event_msg","payload":{"type":"mcp_tool_call_end","call_id":"i1","invocation":{"server":"srcode","tool":"show_image","arguments":{"file_path":"chart.png"}},"result":{"Ok":{"content":[{"type":"text","text":"{\"w\":10}"}]}}}}`
+	const output = `{"type":"response_item","payload":{"type":"function_call_output","call_id":"i1","output":"[{\"type\":\"text\",\"text\":\"{\\\"w\\\":10}\"}]"}}`
+	for _, lines := range [][]string{{call, legacy, output}, {call, output, legacy}, {legacy, call, output}, {call, output}} {
+		for _, server := range []string{"srcode", "usher"} {
+			a := NewAssembler()
+			emitted := 0
+			for _, line := range lines {
+				if _, part := a.Feed([]byte(strings.ReplaceAll(line, "srcode", server))); part != nil {
+					emitted++
+				}
+			}
+			turn := a.Flush()
+			if emitted != 1 || turn == nil || len(turn.Parts) != 1 {
+				t.Fatalf("emitted %d parts, turn = %+v", emitted, turn)
+			}
+			got := turn.Parts[0]
+			if got.ToolName != "mcp__"+server+"__show_image" || got.ToolTarget != "chart.png" || !strings.Contains(got.Content, `"w":10`) {
+				t.Fatalf("image = %+v", got)
+			}
+		}
+	}
+}
+
+func TestMCPCompletionUpdatesRunningCard(t *testing.T) {
+	a := NewAssembler()
+	_, running := a.Feed([]byte(`{"type":"response_item","payload":{"type":"function_call","name":"lookup","namespace":"mcp__docs","arguments":"{}","call_id":"lookup-1"}}`))
+	if running == nil || running.ToolName != "mcp__docs__lookup" || running.Content != "" {
+		t.Fatalf("running = %+v", running)
+	}
+	a.Feed([]byte(`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"mcp_tool_call","id":"lookup-1","server":"docs","tool":"lookup","result":{"content":[{"type":"text","text":"done"}]}}}}`))
+	a.Feed([]byte(`{"type":"response_item","payload":{"type":"function_call_output","call_id":"lookup-1","output":"duplicate"}}`))
+	if turn := a.Flush(); turn == nil || len(turn.Parts) != 1 || !strings.Contains(turn.Parts[0].Content, "done") || turn.Parts[0].ToolUseID != "lookup-1" {
+		t.Fatalf("completed = %+v", turn)
+	}
+}

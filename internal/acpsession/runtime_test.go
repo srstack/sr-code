@@ -239,3 +239,28 @@ func TestStatusOnlyCompletionKeepsOutput(t *testing.T) {
 		t.Fatal(p)
 	}
 }
+
+func TestManagedImageTool(t *testing.T) {
+	path := strings.Repeat("directory/", 17) + "plot.png"
+	args, _ := json.Marshal(map[string]string{"description": "plot", "file_path": path})
+	const name = "mcp__srcode__show_image"
+	if got := ToolTarget(name, string(args)); got != path {
+		t.Fatalf("truncated native path: %s", got)
+	}
+	tr := newUpdateTranslator()
+	for _, u := range []acp.Update{
+		{SessionUpdate: "tool_call", ToolCallID: "plot", Title: name, Status: "pending"},
+		{SessionUpdate: "tool_call_update", ToolCallID: "plot", Title: name, Status: "in_progress", RawInput: args},
+	} {
+		if got := tr.translate(u); len(got) != 0 {
+			t.Fatalf("premature image: %+v", got)
+		}
+	}
+	events := tr.translate(acp.Update{SessionUpdate: "tool_call_update", ToolCallID: "plot", Status: "completed"})
+	if len(events) != 1 {
+		t.Fatalf("completion: %+v", events)
+	}
+	if part := decodePartEvent(t, events[0]); part.ToolName != name || part.ToolTarget != path || part.Failed {
+		t.Fatalf("image: %+v", part)
+	}
+}

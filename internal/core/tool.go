@@ -10,6 +10,18 @@ const maxToolPreview = 32 << 10
 
 var toolNameCleaner = strings.NewReplacer("_", "", "-", "")
 
+// IsImageTool recognizes native and MCP names, including archived sessions
+// from before the rename. OpenCode and Antigravity flatten MCP namespaces.
+func IsImageTool(name string) bool {
+	switch name {
+	case "show_image", "srcode_show_image", "usher_show_image",
+		"mcp_srcode_show_image", "mcp_usher_show_image",
+		"@srcode/show_image", "srcode/show_image":
+		return true
+	}
+	return strings.HasSuffix(name, "__show_image")
+}
+
 // RecordToolInput projects only displayable fields from a recorded call.
 // The working file may have changed since the call, or be outside the project.
 func (p *TurnPart) RecordToolInput(raw json.RawMessage) {
@@ -18,6 +30,12 @@ func (p *TurnPart) RecordToolInput(raw json.RawMessage) {
 		return
 	}
 	path, _ := argText(args, "file_path", "path", "filePath", "TargetFile", "AbsolutePath", "Path")
+	if IsImageTool(p.ToolName) {
+		if path != "" {
+			p.ToolTarget = path
+		}
+		return
+	}
 	name := strings.ToLower(toolNameCleaner.Replace(p.ToolName))
 	switch name {
 	case "bash", "shell", "localshell", "exec", "execcommand", "execute", "runcommand", "executebash":

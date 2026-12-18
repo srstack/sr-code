@@ -61,7 +61,7 @@ func claudeMCPConfigArgs(hookSock string, logger *slog.Logger) []string {
 	// alwaysLoad exempts the server from Claude Code's Tool Search deferral so the
 	// tool is always loaded, not hidden behind a ToolSearch step.
 	cfg := map[string]any{"mcpServers": map[string]any{
-		"usher": map[string]any{"command": exe, "args": []string{"mcp-stdio"}, "alwaysLoad": true},
+		"srcode": map[string]any{"command": exe, "args": []string{"mcp-stdio"}, "alwaysLoad": true},
 	}}
 	b, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
@@ -90,7 +90,7 @@ func New(claudeCmd, permissionMode, projectsDir, socket, hookSock string, maxLiv
 	if permissionMode != "" {
 		extra = []string{"--permission-mode", permissionMode}
 	}
-	// Register the show_image MCP server (unless --disable-usher-tools). Additive
+	// Register the show_image MCP server (unless --disable-srcode-tools). Additive
 	// — no --strict-mcp-config — so the user's own MCP servers are untouched.
 	var mcpArgs []string
 	if injectMCPTools {
@@ -150,13 +150,13 @@ func codexMCPConfig(logger *slog.Logger) map[string]any {
 		return nil
 	}
 	return map[string]any{
-		"mcp_servers.usher.command":                     exe,
-		"mcp_servers.usher.args":                        []string{"mcp-stdio"},
-		"mcp_servers.usher.env_vars":                    []string{"USHER_HOOK_SOCK"},
-		"mcp_servers.usher.default_tools_approval_mode": "approve",
+		"mcp_servers.srcode.command":                     exe,
+		"mcp_servers.srcode.args":                        []string{"mcp-stdio"},
+		"mcp_servers.srcode.env_vars":                    []string{"USHER_HOOK_SOCK"},
+		"mcp_servers.srcode.default_tools_approval_mode": "approve",
 		// Codex's default callable MCP namespace keeps the legacy mcp__ prefix;
 		// the unprefixed form covers installations with that feature enabled.
-		"features.code_mode.direct_only_tool_namespaces": []string{"mcp__usher", "usher"},
+		"features.code_mode.direct_only_tool_namespaces": []string{"mcp__srcode", "srcode"},
 	}
 }
 

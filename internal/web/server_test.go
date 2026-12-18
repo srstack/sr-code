@@ -290,3 +290,34 @@ func TestTerminalInputWakesOnlyConnectedPaneViewers(t *testing.T) {
 		t.Fatal("viewer leak")
 	}
 }
+
+func TestStaticRevalidation(t *testing.T) {
+	dir := t.TempDir()
+	files := staticHandler(os.DirFS(dir))
+	for url, name := range map[string]string{"/": "index.html", "/app.js": "app.js"} {
+		path := filepath.Join(dir, name)
+		var tag string
+		for _, step := range []struct {
+			content string
+			want    int
+		}{{"one", 200}, {"one", 304}, {"two", 200}} {
+			if err := os.WriteFile(path, []byte(step.content), 0600); err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest("GET", url, nil)
+			if tag != "" {
+				req.Header.Set("If-None-Match", tag)
+			}
+			rec := httptest.NewRecorder()
+			files.ServeHTTP(rec, req)
+			next := rec.Header().Get("ETag")
+			if rec.Code != step.want || next == "" || rec.Header().Get("Cache-Control") != "no-cache" {
+				t.Fatalf("%s: %d headers %v", url, rec.Code, rec.Header())
+			}
+			if rec.Code == 200 && (rec.Body.String() != step.content || next == tag) || rec.Code == 304 && rec.Body.Len() != 0 {
+				t.Fatalf("%s: tag=%q body=%q", url, next, rec.Body)
+			}
+			tag = next
+		}
+	}
+}

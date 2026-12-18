@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nexustar/usher/internal/acp"
+	"github.com/nexustar/usher/internal/core"
 )
 
 func randomID() string {
@@ -49,6 +50,13 @@ func legacyUserLine(content string) json.RawMessage {
 	})
 }
 
+func kiroToolName(u acp.Update) string {
+	if u.Title == "" || core.IsImageTool(u.Name) {
+		return u.Name
+	}
+	return u.Title
+}
+
 func kiroToolCallLine(sessionID string, u acp.Update) json.RawMessage {
 	if u.ToolCallID == "" {
 		return nil
@@ -59,7 +67,7 @@ func kiroToolCallLine(sessionID string, u acp.Update) json.RawMessage {
 		"payload": map[string]any{
 			"type":       "tool_call",
 			"toolCallId": u.ToolCallID,
-			"toolName":   u.Title,
+			"toolName":   kiroToolName(u),
 			"args":       json.RawMessage(normalizeRaw(u.RawInput)),
 			"toolEdits":  u.ToolEdits(),
 		},
@@ -80,7 +88,7 @@ func legacyToolCallLine(u acp.Update) json.RawMessage {
 				"data": map[string]any{
 					"toolUseId": u.ToolCallID,
 					"toolEdits": u.ToolEdits(),
-					"name":      u.Title,
+					"name":      kiroToolName(u),
 					"input":     json.RawMessage(normalizeRaw(u.RawInput)),
 				},
 			}},

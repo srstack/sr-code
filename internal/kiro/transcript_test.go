@@ -83,3 +83,13 @@ func TestIsTurnCompleteAndAborted(t *testing.T) {
 		t.Fatal("cancelled end not detected as abort")
 	}
 }
+
+func TestLoadedMCPImageReplay(t *testing.T) {
+	a := NewAssembler()
+	a.FeedLine([]byte(`{"payload":{"type":"tool_call","toolCallId":"call","toolName":"tool_call","args":{"tool_id":"tool::srcode::show_image","arguments":{"file_path":"plot.png"}}}}`))
+	a.FeedLine([]byte(`{"payload":{"type":"tool_result","toolCallId":"call","content":"{\"w\":1,\"h\":1}","success":true}}`))
+	turn := a.Flush()
+	if turn == nil || len(turn.Parts) != 1 || turn.Parts[0].ToolName != "@srcode/show_image" || turn.Parts[0].ToolTarget != "plot.png" || turn.Parts[0].Failed {
+		t.Fatalf("image lost in replay: %+v", turn)
+	}
+}

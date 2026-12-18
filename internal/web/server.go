@@ -14,6 +14,7 @@ package web
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -395,6 +396,7 @@ func (s *Server) Run(ctx context.Context) error {
 	webMux.HandleFunc("POST /api/sessions/{id}/rename", s.handleRename)
 	webMux.HandleFunc("POST /api/sessions/{id}/archive", s.handleArchive)
 	webMux.HandleFunc("DELETE /api/sessions/{id}/archive", s.handleUnarchive)
+	webMux.HandleFunc("POST /api/sessions/{id}/read", s.handleRead)
 	webMux.HandleFunc("POST /api/sessions/{id}/pin", s.handlePin)
 	webMux.HandleFunc("DELETE /api/sessions/{id}/pin", s.handleUnpin)
 
@@ -434,7 +436,7 @@ func (s *Server) Run(ctx context.Context) error {
 			return err
 		}
 	}
-	webMux.Handle("/", http.FileServer(http.FS(staticRoot)))
+	webMux.Handle("/", staticHandler(staticRoot))
 
 	hookMux := http.NewServeMux()
 	hookMux.HandleFunc("POST /hook/{event}", s.handleHook)
@@ -524,6 +526,30 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 		return err
 	}
+}
+
+// Revalidate the bytes being served, including with --ui-dir where an edit
+// can happen within the same second. A weak tag also covers gzip responses.
+func staticHandler(root fs.FS) http.Handler {
+	files := http.FileServer(http.FS(root))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache")
+		name := strings.TrimPrefix(r.URL.Path, "/")
+		if name == "" {
+			name = "index.html"
+		} else if strings.HasSuffix(r.URL.Path, "/index.html") {
+			files.ServeHTTP(w, r) // preserve the canonical directory redirect
+			return
+		}
+		data, err := fs.ReadFile(root, name)
+		if err != nil {
+			files.ServeHTTP(w, r)
+			return
+		}
+		hash := sha256.Sum256(data)
+		w.Header().Set("ETag", fmt.Sprintf(`W/"%x"`, hash[:16]))
+		http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(data))
+	})
 }
 
 // handleTheme serves the operator-supplied CSS outside the embedded static
@@ -841,6 +867,7 @@ type sessionDTO struct {
 	// Only populated on the individual session route, never on the sidebar.
 	SendState         *router.SendState `json:"send_state,omitempty"`
 	AutoApprove       bool              `json:"auto_approve"`
+	UnreadAt          string            `json:"unread_at,omitempty"`
 	Archived          bool              `json:"archived"`
 	Pinned            bool              `json:"pinned"`
 	ReadOnly          bool              `json:"read_only"`
@@ -873,6 +900,7 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 			Session:     sess,
 			AutoApprove: s.router.IsAutoApprove(sess.ID),
 			Archived:    archived,
+			UnreadAt:    s.router.UnreadAt(sess.ID),
 			Pinned:      s.router.IsPinned(sess.ID),
 			ReadOnly:    s.router.ReadOnly(sess.ID),
 		})
@@ -1011,6 +1039,7 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		SendState:         &state,
 		AutoApprove:       s.router.IsAutoApprove(id),
 		Archived:          s.router.IsArchived(id),
+		UnreadAt:          s.router.UnreadAt(id),
 		Pinned:            s.router.IsPinned(id),
 		ReadOnly:          s.router.ReadOnly(id),
 		TerminalOpen:      s.router.HasTerminal(id),
@@ -1059,6 +1088,18 @@ func (s *Server) handleRename(w http.ResponseWriter, r *http.Request) {
 	title := strings.TrimSpace(req.Title)
 	s.router.Rename(id, title)
 	writeJSON(w, http.StatusOK, map[string]string{"title": title})
+}
+
+func (s *Server) handleRead(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Stamp string `json:"unread_at"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req); err != nil || req.Stamp == "" {
+		writeErr(w, http.StatusBadRequest, "unread_at is required")
+		return
+	}
+	s.router.MarkRead(r.PathValue("id"), req.Stamp)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleArchive(w http.ResponseWriter, r *http.Request) {
@@ -1230,6 +1271,9 @@ func (s *Server) handleTranscript(w http.ResponseWriter, r *http.Request) {
 			limit = n
 		}
 	}
+	// Snapshot before reading: never acknowledge a completion that arrived
+	// after the transcript was read.
+	stamp := s.router.UnreadAt(id)
 	turns, total, err := s.router.ReadTurns(id, limit)
 	if errors.Is(err, router.ErrSessionNotFound) {
 		if _, ok := s.router.GetSession(id); ok {
@@ -1246,6 +1290,9 @@ func (s *Server) handleTranscript(w http.ResponseWriter, r *http.Request) {
 	}
 	if turns == nil {
 		turns = []jsonl.Turn{}
+	}
+	if stamp != "" && len(turns) > 0 && turns[len(turns)-1].Role == "assistant" {
+		w.Header().Set("X-Transcript-Unread", stamp)
 	}
 	// Total turn count before the limit trim, so the client knows whether
 	// older turns exist beyond the window (to offer "load earlier").

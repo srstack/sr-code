@@ -1,10 +1,10 @@
 // usher SPA: detail view + main chat + new session.
 
 import {
-  esc, root, subtitle, closeES,
+  imeKey, esc, root, subtitle, closeES,
   currentDetailId, setCurrentDetailId, setCurrentDraftKey,
   setSuppressAppendScroll,
-  isNearBottom, markViewing, currentES, setCurrentES,
+  isNearBottom, markRead, currentES, setCurrentES,
   restoreDraft, clearDraft, growPrompt, appendDraft,
   draftFiles, setDraftFiles, promptText, displaySessionTitle,
   pushSendHistory, historyNavigate, resetHistoryNav,
@@ -139,6 +139,7 @@ function applyViewMode() {
   traj.hidden = mode !== 'trajectory';
   if (mode === 'chat') {
     restoreReadingPosition(chat, hiddenChatPosition);
+    readVisibleReply(chat);
     hiddenChatPosition = null;
     refreshOutline();
   } else renderTrajectoryNow();
@@ -383,7 +384,7 @@ function setupStartFolders(host, cwd, prompt) {
     else cwd.focus();
   };
   cwd.addEventListener('keydown', e => {
-    if (e.isComposing) return;
+    if (imeKey(e)) return;
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
       if (menu.hidden) open();
@@ -672,7 +673,7 @@ export function mountSessionComposer(host, { prefillCwd, focus = false } = {}) {
     }
   });
   promptEl.addEventListener('keydown', e => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    if (e.key === 'Enter' && !e.shiftKey && !imeKey(e)) {
       e.preventDefault();
       form.requestSubmit();
     }
@@ -727,8 +728,30 @@ function composerMarkup(sess, readOnly) {
 
 // ---------- Detail view ----------
 
+// A route change alone doesn't mean the answer was seen. Only acknowledge
+// the version rendered in a visible transcript when the reader reaches its end.
+const sidebarDrawer = document.getElementById('sidebar');
+function readVisibleReply(chat, stamp) {
+  if (!chat?.dataset.sessionId || chat.dataset.sessionId !== currentDetailId) return;
+  if (stamp) chat.dataset.unreadAt = stamp;
+  if (!chat.dataset.unreadAt || document.hidden || sidebarDrawer?.classList.contains('open') ||
+      !chat.getClientRects().length || !isNearBottom(chat)) return;
+  markRead(chat.dataset.sessionId, chat.dataset.unreadAt);
+}
+function checkVisibleReply() {
+  readVisibleReply(document.getElementById('chat-scroll'));
+}
+document.addEventListener('visibilitychange', checkVisibleReply);
+window.addEventListener('online', checkVisibleReply);
+if (sidebarDrawer) {
+  // Closing the drawer may also navigate away from the covered conversation.
+  new MutationObserver(() => requestAnimationFrame(checkVisibleReply))
+    .observe(sidebarDrawer, { attributes: true, attributeFilter: ['class'] });
+}
+
 function setupTranscript(sess) {
   const chat = document.getElementById('chat-scroll');
+  chat.dataset.sessionId = sess.id;
   chat.dataset.cwd = sess.cwd || '';
   chat.tabIndex = -1;
   hiddenChatPosition = null;
@@ -745,7 +768,6 @@ export async function showDetail(id) {
   // Fresh view: reset sync state so a prior session's signature/stream flag
   // can't suppress this one's first render.
   setCurrentDetailId(id);
-  markViewing(id); // clear unread + exclude while open
   // Keep the old draft associated with its input until the new DOM mounts.
   const oldDock = root.querySelector('.session-dock');
   if (oldDock) oldDock.inert = true;
@@ -1029,6 +1051,7 @@ export async function showDetail(id) {
   const column = chatEl.parentElement;
   const latest = column.querySelector('.jump-latest');
   chatEl.addEventListener('scroll', () => {
+    readVisibleReply(chatEl);
     latest.hidden = chatEl.scrollHeight - chatEl.clientHeight - chatEl.scrollTop < 8;
   }, { passive: true });
   latest.addEventListener('click', () => {
@@ -1102,7 +1125,7 @@ export async function showDetail(id) {
   const queue = setupSendQueue(id, chatEl, sendModel, sess.send_state);
   if (promptEl && sendBtn) {
     promptEl.addEventListener('keydown', (e) => {
-      if (e.key === 'ArrowUp' && !e.isComposing) {
+      if (e.key === 'ArrowUp' && !imeKey(e)) {
         if (promptEl.selectionStart === 0 || promptEl.value.length === 0) {
           e.preventDefault();
           historyNavigate('s:' + id, promptEl, -1);
@@ -1110,7 +1133,7 @@ export async function showDetail(id) {
         }
         return;
       }
-      if (e.key === 'ArrowDown' && !e.isComposing) {
+      if (e.key === 'ArrowDown' && !imeKey(e)) {
         if (promptEl.selectionStart === promptEl.value.length) {
           e.preventDefault();
           historyNavigate('s:' + id, promptEl, 1);
@@ -1578,19 +1601,19 @@ export async function showMainChat(id) {
 
   sendBtn.addEventListener('click', submit);
   promptEl.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    if (e.key === 'Enter' && !e.shiftKey && !imeKey(e)) {
       e.preventDefault();
       submit();
       return;
     }
-    if (e.key === 'ArrowUp' && !e.isComposing) {
+    if (e.key === 'ArrowUp' && !imeKey(e)) {
       if (promptEl.selectionStart === 0 || promptEl.value.length === 0) {
         e.preventDefault();
         historyNavigate('c:' + id, promptEl, -1);
       }
       return;
     }
-    if (e.key === 'ArrowDown' && !e.isComposing) {
+    if (e.key === 'ArrowDown' && !imeKey(e)) {
       if (promptEl.selectionStart === promptEl.value.length) {
         e.preventDefault();
         historyNavigate('c:' + id, promptEl, 1);
@@ -1816,6 +1839,7 @@ function finalizeTurn(id, d) {
   // up on the next fetch; counts and duration update now. The debounced
   // tail refresh below backfills this turn's usage/footer shortly after.
   noteLiveTurn({ role: 'assistant', ts, parts: lt.parts });
+  readVisibleReply(chat, d?.unread_at);
   scheduleUsageRefresh(id);
   updateLoadEarlier(id);
 }
@@ -1956,7 +1980,12 @@ async function loadTranscript(id, retries = 0) {
     // scroll yank when there's nothing new).
     const last = turns[turns.length - 1];
     const sig = turns.length + ':' + (last ? JSON.stringify(last) : '');
-    if (sig === lastTranscriptSig && !liveTurnDirty) { updateLoadEarlier(id); return; }
+    const unreadAt = res.headers.get('X-Transcript-Unread');
+    if (sig === lastTranscriptSig && !liveTurnDirty) {
+      updateLoadEarlier(id);
+      readVisibleReply(document.getElementById('chat-scroll'), unreadAt);
+      return;
+    }
     const el = document.getElementById('chat-scroll');
     // Can't render now (view mid-transition): leave lastTranscriptSig untouched
     // so the next call retries this state instead of skipping it forever.
@@ -2022,6 +2051,7 @@ async function loadTranscript(id, retries = 0) {
     updateSessionBar();
     updateLoadEarlier(id);
     restoreReadingPosition(el, position);
+    readVisibleReply(el, unreadAt);
     scheduleTrajRender();
   } catch { retry(); }
 }
