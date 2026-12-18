@@ -89,7 +89,7 @@ func (r *Runtime) acpArgs(id string) []string {
 // spawnWorker starts a kiro ACP child for cwd.
 func (r *Runtime) spawnWorker(ctx context.Context, id, cwd string) (*worker, error) {
 	w := &worker{id: id, cwd: cwd, lastUsed: time.Now()}
-	conn, err := acp.Start(ctx, r.cmd, r.acpArgs(id), cwd, nil, func(reqID json.RawMessage, m acp.ServerRequest) {
+	conn, err := acp.StartWorker(r.cmd, r.acpArgs(id), cwd, func(reqID json.RawMessage, m acp.ServerRequest) {
 		r.handleServerRequest(w, reqID, m)
 	})
 	if err != nil {
@@ -108,17 +108,21 @@ func (r *Runtime) spawnWorker(ctx context.Context, id, cwd string) (*worker, err
 func (r *Runtime) workerFor(ctx context.Context, id, cwd string) (*worker, error) {
 	r.mu.Lock()
 	w := r.workers[id]
-	r.mu.Unlock()
 	if w != nil {
 		select {
 		case <-w.conn.Done():
-			r.mu.Lock()
 			delete(r.workers, id)
-			r.mu.Unlock()
 		default:
+			if w.busy {
+				r.mu.Unlock()
+				return nil, fmt.Errorf("kiro session %s is busy", id)
+			}
+			w.busy = true
+			r.mu.Unlock()
 			return w, nil
 		}
 	}
+	r.mu.Unlock()
 	if cwd == "" {
 		cwd = r.cwdFor(id)
 	}
@@ -131,6 +135,12 @@ func (r *Runtime) workerFor(ctx context.Context, id, cwd string) (*worker, error
 		return nil, fmt.Errorf("kiro resume %s: %w", id, err)
 	}
 	r.mu.Lock()
+	if r.workers[id] != nil {
+		r.mu.Unlock()
+		w.conn.Close()
+		return nil, fmt.Errorf("kiro session %s already resumed", id)
+	}
+	w.busy = true
 	r.workers[id] = w
 	r.evictIdleLocked()
 	r.mu.Unlock()
@@ -189,6 +199,7 @@ func (r *Runtime) Start(ctx context.Context, req backend.StartRequest) (string, 
 		return "", nil, err
 	}
 	r.mu.Lock()
+	w.busy = true
 	r.workers[id] = w
 	r.evictIdleLocked()
 	r.mu.Unlock()
@@ -253,6 +264,10 @@ func (r *Runtime) SendWithModel(ctx context.Context, id, prompt, cwd, model stri
 		return nil, err
 	}
 	if err := r.applyModel(ctx, w, model, nil); err != nil {
+		r.mu.Lock()
+		w.busy = false
+		r.evictIdleLocked()
+		r.mu.Unlock()
 		return nil, err
 	}
 	return r.runTurn(ctx, w, prompt, false), nil
@@ -261,9 +276,6 @@ func (r *Runtime) SendWithModel(ctx context.Context, id, prompt, cwd, model stri
 // runTurn executes one prompt and streams display events until it ends.
 func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh bool) <-chan backend.Event {
 	out := make(chan backend.Event, 64)
-	r.mu.Lock()
-	w.busy = true
-	r.mu.Unlock()
 
 	go func() {
 		defer close(out)
@@ -280,6 +292,7 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 			r.mu.Lock()
 			w.busy = false
 			w.lastUsed = time.Now()
+			r.evictIdleLocked()
 			r.mu.Unlock()
 			// A queued prompt may start as soon as the exit event is read.
 			if finished {
@@ -287,10 +300,10 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 			}
 		}()
 
-		emitErr := func(msg string) {
+		emitErr := func(msg string, unconfirmed bool) {
 			r.logger.Warn("kiro turn error", "session", w.id, "err", msg)
 			raw, _ := json.Marshal(backend.ErrorPayload{Message: msg})
-			emit(backend.Event{Type: backend.EventError, Raw: raw})
+			emit(backend.Event{Type: backend.EventError, Raw: raw, Unconfirmed: unconfirmed})
 		}
 
 		started, _ := json.Marshal(backend.ProcessStartedPayload{Cwd: w.cwd, Fresh: fresh})
@@ -308,7 +321,7 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 		}
 
 		var usagePct float64
-		err := w.conn.StreamPrompt(ctx, w.id, prompt, func(u acp.Update) {
+		observed, err := w.conn.StreamPrompt(ctx, w.id, prompt, func(u acp.Update) {
 			if pct := u.ContextUsagePct(); pct > 0 {
 				usagePct = pct
 			}
@@ -323,7 +336,7 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 			if tail := strings.TrimSpace(w.conn.StderrTail()); tail != "" {
 				r.logger.Warn("kiro acp stderr", "session", w.id, "tail", tail)
 			}
-			emitErr("kiro turn failed: " + err.Error())
+			emitErr("kiro turn failed: "+err.Error(), !observed)
 		}
 		r.emitRuntime(out, ctx, w.id, usagePct)
 		finished = true

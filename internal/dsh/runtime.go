@@ -109,7 +109,7 @@ func (r *Runtime) closeWorker(w *worker) {
 
 func (r *Runtime) spawn(ctx context.Context, id, cwd string) (*worker, error) {
 	w := &worker{id: id, cwd: cwd, lastUsed: time.Now()}
-	conn, err := acp.Start(ctx, r.cmd, []string{"--profile", "acp"}, cwd, nil, func(reqID json.RawMessage, m acp.ServerRequest) {
+	conn, err := acp.StartWorker(r.cmd, []string{"--profile", "acp"}, cwd, func(reqID json.RawMessage, m acp.ServerRequest) {
 		r.handleServerRequest(w, reqID, m)
 	})
 	if err != nil {
@@ -261,9 +261,9 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 			}
 		}()
 
-		emitErr := func(msg string) {
+		emitErr := func(msg string, unconfirmed bool) {
 			raw, _ := json.Marshal(backend.ErrorPayload{Message: msg})
-			emit(backend.Event{Type: backend.EventError, Raw: raw})
+			emit(backend.Event{Type: backend.EventError, Raw: raw, Unconfirmed: unconfirmed})
 		}
 
 		started, _ := json.Marshal(backend.ProcessStartedPayload{Cwd: w.cwd, Fresh: fresh})
@@ -279,7 +279,7 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 		if tr.runtime.Model != "" {
 			emit(tr.runtimeEvent())
 		}
-		err := w.conn.StreamPrompt(ctx, w.id, prompt, func(u acp.Update) {
+		observed, err := w.conn.StreamPrompt(ctx, w.id, prompt, func(u acp.Update) {
 			if u.SessionUpdate == "config_option_update" {
 				var options []configOption
 				if json.Unmarshal(u.ConfigOptions, &options) == nil {
@@ -299,7 +299,7 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 			return
 		}
 		if err != nil {
-			emitErr("dsh turn failed: " + err.Error())
+			emitErr("dsh turn failed: "+err.Error(), !observed)
 		}
 		finished = true
 	}()

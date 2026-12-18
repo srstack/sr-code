@@ -9,9 +9,9 @@ const SEND = '<path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/>';
 const QUEUE = '<path d="M2 4h12M2 8h8M2 12h5m6-3v6m-3-3h6"/>';
 const icon = path => `<svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${path}</svg>`;
 
-export function setupSendQueue(id, chat, model) {
+export function setupSendQueue(id, chat, model, initial) {
   const input = document.getElementById('prompt');
-  if (!input) return { render() {}, update() {}, setPhase() {} };
+  if (!input) return { render() {}, update() { return true; }, setPhase() {}, current() {} };
   const send = document.getElementById('send');
   const stop = document.getElementById('stop-turn');
   const activity = document.getElementById('session-activity');
@@ -56,17 +56,20 @@ export function setupSendQueue(id, chat, model) {
   }
 
   function update(next, snapshot = false) {
-    if (!next || !Array.isArray(next.queue) || !chat.isConnected) return;
+    if (!next || !Array.isArray(next.queue) || !chat.isConnected) return false;
     // A delayed POST response may follow a newer SSE transition. The first
     // snapshot on each connection also handles a server restart.
-    if (!snapshot && next.revision < state.revision) return;
+    if (!snapshot && next.revision < state.revision) return false;
     if (!!next.active !== !!state.active) loadSidebar();
     state = next;
     const items = state.queue;
     const resume = state.paused && !state.active && items.length
       ? '<button type="button" data-action="resume">Resume</button>' : '';
+    const warning = items[0]?.unconfirmed
+      ? '<div class="send-notice" role="alert">Delivery unconfirmed. Check the conversation before retrying.</div>' : '';
     const html = items.length ? `
       <div class="queue-title"><span>${state.paused ? 'Queue paused' : 'Queued'} · ${items.length}</span>${resume}</div>
+      ${warning}
       <ol>${items.map((item,i) => `<li data-index="${i}">
         <span class="queue-text" title="${esc(item.text)}">${esc(item.text)}</span>
         <button type="button" data-action="edit" title="Move to input" aria-label="Move message ${i+1} to input">${icon('<path d="M3 10l8-8 3 3-8 8-4 1 1-4ZM9 4l3 3"/>')}</button>
@@ -79,6 +82,7 @@ export function setupSendQueue(id, chat, model) {
     }
     render();
     if (position) restoreReadingPosition(chat, position);
+    return true;
   }
 
   function report(msg) {
@@ -174,6 +178,6 @@ export function setupSendQueue(id, chat, model) {
     e.preventDefault();
     submit();
   });
-  render();
-  return { render, update, setPhase };
+  if (!update(initial)) render();
+  return { render, update, setPhase, current: () => state };
 }

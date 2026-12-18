@@ -4,7 +4,7 @@ import {
   esc, root, subtitle, closeES, closeTerminalES,
   currentDetailId, setCurrentDetailId, setCurrentDraftKey,
   setSuppressAppendScroll,
-  isNearBottom, markViewing, setCurrentES,
+  isNearBottom, markViewing, currentES, setCurrentES,
   restoreDraft, clearDraft, growPrompt,
   pushSendHistory, historyNavigate, resetHistoryNav,
   registerRefreshSubtitle, loadModelCatalogs, fetchSessions,
@@ -611,7 +611,9 @@ export async function showDetail(id) {
   // can't suppress this one's first render.
   setCurrentDetailId(id);
   markViewing(id); // clear unread + exclude while open
-  setCurrentDraftKey('s:' + id);
+  // Keep the old draft associated with its input until the new DOM mounts.
+  const oldDock = root.querySelector('.session-dock');
+  if (oldDock) oldDock.inert = true;
   lastTranscriptSig = '';
   renderedTurns = [];
   if (liveTurn?.previewRAF) cancelAnimationFrame(liveTurn.previewRAF);
@@ -627,18 +629,21 @@ export async function showDetail(id) {
 
   let sess;
   try {
-    const res = await fetch('/api/sessions/' + encodeURIComponent(id));
+    const res = await fetch('/api/sessions/' + encodeURIComponent(id), {cache:'no-store'});
+    if (epoch !== detailEpoch || currentDetailId !== id) return;
     if (!res.ok) {
       root.innerHTML = '<div class="err">session not found</div>';
       return;
     }
     sess = await res.json();
   } catch (e) {
+    if (epoch !== detailEpoch || currentDetailId !== id) return;
     root.innerHTML = '<div class="err">' + esc(String(e)) + '</div>';
     return;
   }
   if (epoch !== detailEpoch || currentDetailId !== id) return;
 
+  setCurrentDraftKey('s:' + id);
   // Show title / cwd / short id in the page header subtitle so it stays
   // visible while transcript / response sections scroll. Mirrors how main
   // chat surfaces its focus block — the page header is the only sticky
@@ -729,9 +734,6 @@ export async function showDetail(id) {
   `;
 
   setupTranscript(sess);
-
-  await loadTranscript(id);
-  if (epoch !== detailEpoch) return; // superseded before we wired the streams
 
   let followSessionModel = null;
   let sendModel = () => '';
@@ -1256,8 +1258,8 @@ export async function showDetail(id) {
     });
   }
 
-  const queue = setupSendQueue(id, chatEl, sendModel);
-  openEventStream(id, chatEl, queue, followSessionModel);
+  // Make pending messages visible immediately, even on a slow transcript.
+  const queue = setupSendQueue(id, chatEl, sendModel, sess.send_state);
   if (promptEl && sendBtn) {
     promptEl.addEventListener('keydown', (e) => {
       if (e.key === 'ArrowUp' && !e.isComposing) {
@@ -1280,6 +1282,9 @@ export async function showDetail(id) {
     setupPasteImage(promptEl, id);
     focusOnDesktop(promptEl);
   }
+  await loadTranscript(id);
+  if (epoch !== detailEpoch || id !== currentDetailId || !chatEl.isConnected) return;
+  openEventStream(id, chatEl, queue, followSessionModel);
 }
 
 // Subagents are read-only and intentionally do not stream partial output.
@@ -1307,12 +1312,29 @@ function openEventStream(id, chatEl, queue, followSessionModel) {
   const es = new EventSource('/api/sessions/' + encodeURIComponent(id) + '/events');
   setCurrentES(es);
 
-  let opened = false;
+  // A promoted prompt may not be on disk yet. The broker does not replay
+  // turn.user, so restore its echo until the next transcript refresh.
+  function recoverPrompt(state) {
+    const text = state?.active_prompt;
+    if (!text || sessionTurns.findLast(t => t.role === 'user')?.content === text) return;
+    const echoes = chatEl.querySelectorAll(':scope > .chat-message.user.optimistic .content');
+    if ([...echoes].some(n => n.dataset.raw === text)) return;
+    chatEl.querySelector(':scope > .chat-loading')?.remove();
+    const node = appendChatMessage({role:'user', content:text});
+    node.classList.add('optimistic');
+    if (liveTurn?.node.parentElement === chatEl) chatEl.insertBefore(node, liveTurn.node);
+    liveTurnDirty = true;
+  }
+  recoverPrompt(queue.current());
+  let opened = false, reconnecting = false;
   // On reconnect (not the first connect) re-fetch to fill any gap. Mid-turn
   // the live stream owns the bubble, so just mark the turn dirty — events
   // during the outage are gone (the broker has no replay) and the turn-end
   // full fetch will reconcile.
   es.onopen = () => {
+    clearTimeout(fallback);
+    fallback = null;
+    reconnecting = opened;
     if (opened) {
       if (detailStreaming) liveTurnDirty = true;
       else loadTranscript(id);
@@ -1352,14 +1374,14 @@ function openEventStream(id, chatEl, queue, followSessionModel) {
     onRunning();
   };
 
-  function reconcileIdle() {
+  function reconcileIdle(refresh = true) {
     if (liveTurn?.previewRAF) cancelAnimationFrame(liveTurn.previewRAF);
     liveTurn = null;
     liveTurnDirty = false;
     lastTranscriptSig = '';
     onIdle();
-    loadTranscript(id);
-    refreshSubtitle(id);
+    if (refresh) refreshSubtitle(id);
+    return loadTranscript(id);
   }
 
   const handlers = {
@@ -1372,7 +1394,8 @@ function openEventStream(id, chatEl, queue, followSessionModel) {
     // earlier parts as a committed partial turn; only the live bubble starts
     // from now.
     'turn.active': d => {
-      queue.update(d, true);
+      if (!queue.update(d, reconnecting)) return;
+      recoverPrompt(d);
       beginTurn();
       liveTurnDirty = true;
     },
@@ -1382,11 +1405,14 @@ function openEventStream(id, chatEl, queue, followSessionModel) {
     // disabled and the preview streams on forever. No-op on a normal idle connect
     // (detailStreaming already false).
     'turn.idle': d => {
-      queue.update(d, true);
-      if (detailStreaming) reconcileIdle();
+      const previous = queue.current();
+      if (!queue.update(d, reconnecting)) return;
+      if (detailStreaming || previous?.active) reconcileIdle();
     },
     'send.state': d => {
-      queue.update(d);
+      const previous = queue.current();
+      if (!queue.update(d)) return;
+      if (d.active && d.active !== previous?.active) recoverPrompt(d);
       if (!d.active && detailStreaming) reconcileIdle();
     },
     'subprocess.started': () => beginTurn(),
@@ -1512,7 +1538,32 @@ function openEventStream(id, chatEl, queue, followSessionModel) {
     });
   });
 
-  es.onerror = () => {/* SSE auto-reconnects; no user-visible noise */};
+  // Some proxies allow ordinary HTTP but drop the event stream. Follow
+  // promotions with the session snapshot only while SSE is unavailable.
+  const disconnected = () => currentES === es && id === currentDetailId &&
+    chatEl.isConnected && es.readyState !== EventSource.OPEN;
+  let fallback = setTimeout(syncQueue, 3000);
+  es.onerror = ev => {
+    if (ev.data == null && !fallback && disconnected()) fallback = setTimeout(syncQueue, 3000);
+  };
+  async function syncQueue() {
+    if (!disconnected()) return;
+    try {
+      const res = await fetch('/api/sessions/' + encodeURIComponent(id), {cache:'no-store'});
+      if (!res.ok) return;
+      const {send_state: state} = await res.json();
+      const previous = queue.current();
+      if (!disconnected() || !queue.update(state)) return;
+      if (previous?.active !== state.active || detailStreaming) await reconcileIdle(false);
+      if (disconnected()) recoverPrompt(queue.current());
+    } catch { /* retry after a network outage */ }
+    finally {
+      if (disconnected()) {
+        clearTimeout(fallback);
+        fallback = setTimeout(syncQueue, 3000);
+      }
+    }
+  }
 }
 
 // ---------- Main chat view ----------

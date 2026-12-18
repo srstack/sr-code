@@ -215,6 +215,29 @@ func TestQueuedStartFailureWaitsForExplicitRetry(t *testing.T) {
 	}
 }
 
+func TestStopDoesNotRequeueUnconfirmedPrompt(t *testing.T) {
+	const id = "abc12345"
+	r, rt := newHeldRouter(t)
+	for _, text := range []string{"cancel me", "keep me"} {
+		if _, err := r.Submit(id, text, "model#high", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := rt.next(t)
+	rt.interrupt = func() error {
+		first.out <- backend.Event{Type: backend.EventError, Unconfirmed: true, Raw: []byte(`{"message":"cancelled"}`)}
+		close(first.out)
+		return nil
+	}
+	if err := r.StopTurn(id, r.SendState(id).Active); err != nil {
+		t.Fatal(err)
+	}
+	s := r.SendState(id)
+	if !s.Paused || len(s.Queue) != 1 || s.Queue[0].Text != "keep me" || s.Queue[0].Model != "model#high" {
+		t.Fatalf("stop restored the cancelled prompt or changed the queue: %+v", s)
+	}
+}
+
 func TestStopDuringStartup(t *testing.T) {
 	const id = "abc12345"
 	r, rt := newHeldRouter(t)

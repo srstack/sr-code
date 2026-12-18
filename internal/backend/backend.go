@@ -16,6 +16,8 @@ import (
 type Event struct {
 	Type string
 	Raw  json.RawMessage
+	// Only on EventError when the adapter cannot confirm prompt delivery.
+	Unconfirmed bool
 }
 
 const (

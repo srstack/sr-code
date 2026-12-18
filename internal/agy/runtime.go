@@ -139,7 +139,7 @@ func workerOwnsShadow(w *worker) bool {
 
 func (r *Runtime) spawn(ctx context.Context, id, cwd string) (*worker, error) {
 	w := &worker{id: id, cwd: cwd, lastUsed: time.Now()}
-	conn, err := acp.Start(ctx, r.cmd, []string{"acp"}, cwd, nil, func(reqID json.RawMessage, m acp.ServerRequest) {
+	conn, err := acp.StartWorker(r.cmd, []string{"acp"}, cwd, func(reqID json.RawMessage, m acp.ServerRequest) {
 		r.handleServerRequest(w, reqID, m)
 	})
 	if err != nil {
@@ -466,10 +466,10 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 				emit(backend.Event{Type: backend.EventProcessExit, Raw: json.RawMessage(`{"code":0}`)})
 			}
 		}()
-		emitErr := func(msg string) {
+		emitErr := func(msg string, unconfirmed bool) {
 			r.logger.Warn("agy turn error", "session", w.id, "err", msg)
 			raw, _ := json.Marshal(backend.ErrorPayload{Message: msg})
-			emit(backend.Event{Type: backend.EventError, Raw: raw})
+			emit(backend.Event{Type: backend.EventError, Raw: raw, Unconfirmed: unconfirmed})
 		}
 
 		path := logPath(r.root, w.cwd, w.id)
@@ -511,7 +511,7 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 		lt := newLiveTurn(w.id, w.cwd, w.modelRef(), emitLine)
 
 		var used, size int64
-		finish := func(err error) {
+		finish := func(observed bool, err error) {
 			lt.flushAssistant()
 			// Emit any tool call that never produced a completion update.
 			for id, u := range lt.tools {
@@ -528,7 +528,7 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 			appendLine(complete)
 			appendLine(syncMetaLine(w.id, now.Unix(), "", now))
 			if err != nil && ctx.Err() == nil {
-				emitErr("agy turn failed: " + err.Error())
+				emitErr("agy turn failed: "+err.Error(), !observed)
 			}
 			rt := core.SessionRuntime{Model: w.model, Effort: w.effort, ContextTokens: used, ContextWindow: size}
 			raw, _ := json.Marshal(rt)
@@ -536,7 +536,7 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 			finished = true
 		}
 
-		err := w.conn.StreamPrompt(ctx, w.id, prompt, func(u acp.Update) {
+		observed, err := w.conn.StreamPrompt(ctx, w.id, prompt, func(u acp.Update) {
 			if u.SessionUpdate == "usage_update" && (u.Used > 0 || u.Size > 0) {
 				used, size = u.Used, u.Size
 			}
@@ -558,7 +558,7 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 			}
 		})
 		if ctx.Err() == nil {
-			finish(err)
+			finish(observed, err)
 		}
 	}()
 	return out

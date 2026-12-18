@@ -839,12 +839,14 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 // the state is process-local and shouldn't leak into the discovery model.
 type sessionDTO struct {
 	core.Session
-	AutoApprove       bool `json:"auto_approve"`
-	Archived          bool `json:"archived"`
-	Pinned            bool `json:"pinned"`
-	ReadOnly          bool `json:"read_only"`
-	TerminalOpen      bool `json:"terminal_open,omitempty"`
-	TerminalAvailable bool `json:"terminal_available,omitempty"`
+	// Only populated on the individual session route, never on the sidebar.
+	SendState         *router.SendState `json:"send_state,omitempty"`
+	AutoApprove       bool              `json:"auto_approve"`
+	Archived          bool              `json:"archived"`
+	Pinned            bool              `json:"pinned"`
+	ReadOnly          bool              `json:"read_only"`
+	TerminalOpen      bool              `json:"terminal_open,omitempty"`
+	TerminalAvailable bool              `json:"terminal_available,omitempty"`
 }
 
 // handleListSessions returns root sessions by default. The sidebar opts into
@@ -934,8 +936,12 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 	if sess.Runtime.Effort == "" {
 		sess.Runtime.Effort = s.router.DefaultEffort(r.Context(), sess.Backend, sess.Runtime.Model)
 	}
+	// The viewer can reconnect before EventSource opens.
+	state := s.router.SendState(id)
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, sessionDTO{
 		Session:           sess,
+		SendState:         &state,
 		AutoApprove:       s.router.IsAutoApprove(id),
 		Archived:          s.router.IsArchived(id),
 		Pinned:            s.router.IsPinned(id),

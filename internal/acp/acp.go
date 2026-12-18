@@ -12,8 +12,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"sync"
+	"time"
 )
 
 // Conn is one ACP child process's stdio transport.
@@ -31,6 +33,7 @@ type Conn struct {
 	writeErr  error
 	done      chan struct{}
 	closeOnce sync.Once
+	process   *os.Process
 	updateMu  sync.RWMutex
 	errTail   *tailBuffer
 }
@@ -106,6 +109,13 @@ type PermissionParams struct {
 	} `json:"options"`
 }
 
+// StartWorker starts a reusable session process. A turn's context only
+// governs its own RPCs. Cancelling it after the turn must not kill the
+// process already handling the next queued prompt. The owner calls Close.
+func StartWorker(name string, args []string, dir string, onRequest func(json.RawMessage, ServerRequest)) (*Conn, error) {
+	return Start(context.Background(), name, args, dir, nil, onRequest)
+}
+
 // Start launches cmd and reads its stdout as the ACP stream. onUpdate receives
 // session/update notifications; onRequest receives server→client requests and
 // must answer via Respond.
@@ -131,6 +141,7 @@ func Start(ctx context.Context, name string, args []string, dir string, onUpdate
 	}
 	c := &Conn{
 		in:      stdin,
+		process: cmd.Process,
 		out:     bufio.NewScanner(stdout),
 		pending: map[int64]chan rpcResult{},
 		done:    make(chan struct{}),
@@ -144,7 +155,7 @@ func Start(ctx context.Context, name string, args []string, dir string, onUpdate
 	go c.readLoop(onUpdate, onRequest)
 	go func() {
 		_ = cmd.Wait()
-		c.closeOnce.Do(func() { close(c.done) })
+		close(c.done)
 	}()
 	return c, nil
 }
@@ -271,8 +282,22 @@ func (c *Conn) RespondError(id json.RawMessage, code int, message string) error 
 	return c.writeLine(body)
 }
 
-// Close terminates the child.
-func (c *Conn) Close() error { return c.in.Close() }
+// Close gives the child time to flush on EOF. An unresponsive worker
+// must not keep the session's write handle forever.
+func (c *Conn) Close() error {
+	var err error
+	c.closeOnce.Do(func() {
+		go func() {
+			select {
+			case <-c.done:
+			case <-time.After(2 * time.Second):
+				_ = c.process.Kill()
+			}
+		}()
+		err = c.in.Close()
+	})
+	return err
+}
 
 // --- session lifecycle helpers ------------------------------------------------
 
@@ -406,7 +431,25 @@ func (c *Conn) Prompt(ctx context.Context, sessionID, text string) (string, erro
 // StreamPrompt delivers updates in wire order for the worker's one active
 // prompt. The read loop handles updates synchronously before the RPC reply,
 // but the consumer can still have a backlog when Prompt returns.
-func (c *Conn) StreamPrompt(ctx context.Context, id, text string, consume func(Update)) error {
+// The bool reports whether the agent started producing output. Without
+// that evidence a failed RPC may have rejected the prompt before execution.
+func (c *Conn) StreamPrompt(ctx context.Context, id, text string, consume func(Update)) (bool, error) {
+	// If the caller abandons an unfinished RPC (for example, a relay
+	// timeout), retire the worker so its output cannot enter a later turn.
+	// A normal stop uses session/cancel and waits for the RPC to finish.
+	defer func() {
+		if ctx.Err() != nil {
+			_ = c.Close()
+		}
+	}()
+	observed := false
+	deliver := func(u Update) {
+		switch u.SessionUpdate {
+		case "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "user_message_chunk":
+			observed = true
+		}
+		consume(u)
+	}
 	updates := make(chan Update, 256)
 	stop := make(chan struct{})
 	c.SetUpdateHandler(func(u Update) {
@@ -430,17 +473,17 @@ func (c *Conn) StreamPrompt(ctx context.Context, id, text string, consume func(U
 	for {
 		select {
 		case u := <-updates:
-			consume(u)
+			deliver(u)
 		case err := <-done:
 			for range len(updates) {
 				if ctx.Err() != nil {
-					return ctx.Err()
+					return observed, ctx.Err()
 				}
-				consume(<-updates)
+				deliver(<-updates)
 			}
-			return err
+			return observed, err
 		case <-ctx.Done():
-			return ctx.Err()
+			return observed, ctx.Err()
 		}
 	}
 }

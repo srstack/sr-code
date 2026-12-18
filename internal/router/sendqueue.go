@@ -26,17 +26,19 @@ var (
 const EventSendState = "send.state"
 
 type QueueItem struct {
-	ID    string `json:"id"`
-	Text  string `json:"text"`
-	Model string `json:"model,omitempty"`
+	ID          string `json:"id"`
+	Text        string `json:"text"`
+	Model       string `json:"model,omitempty"`
+	Unconfirmed bool   `json:"unconfirmed,omitempty"`
 }
 
 type SendState struct {
-	Revision uint64      `json:"revision"`
-	Active   string      `json:"active"`
-	Stopping bool        `json:"stopping"`
-	Paused   bool        `json:"paused"`
-	Queue    []QueueItem `json:"queue"`
+	Revision     uint64      `json:"revision"`
+	Active       string      `json:"active"`
+	ActivePrompt string      `json:"active_prompt,omitempty"`
+	Stopping     bool        `json:"stopping"`
+	Paused       bool        `json:"paused"`
+	Queue        []QueueItem `json:"queue"`
 }
 
 func (r *Router) SendState(id string) SendState {
@@ -47,6 +49,9 @@ func (r *Router) SendState(id string) SendState {
 	tok := r.activeSend[id]
 	if tok != nil {
 		s.Active, s.Stopping = tok.id, tok.stopping
+		if tok.webPrompt != nil {
+			s.ActivePrompt = tok.webPrompt.Text
+		}
 	}
 	s.Paused = len(q) > 0 && (tok == nil || tok.hold)
 	for i, p := range q {
@@ -66,7 +71,11 @@ func (r *Router) sendChangedLocked(id string) {
 // between a terminal event and its successor, even during an interrupt RPC.
 func (r *Router) reserveLocked(id string, sess core.Session, p pendingSend) func() {
 	ctx, cancel := context.WithCancel(context.Background())
-	tok := &sendToken{id: p.ID, backend: sess.Backend, cancel: cancel, restoreOnFailure: p.web}
+	tok := &sendToken{id: p.ID, backend: sess.Backend, cancel: cancel}
+	if p.web {
+		item := p.QueueItem
+		tok.webPrompt = &item
+	}
 	if r.runTurn == nil {
 		tok.starting = make(chan struct{})
 	}
@@ -130,6 +139,9 @@ func (r *Router) RemoveQueued(id, item string) error {
 		q[len(q)-1] = pendingSend{}
 		if len(q) == 1 {
 			delete(r.sendQueue, id)
+			if r.activeSend[id] == nil {
+				delete(r.creating, id)
+			}
 		} else {
 			r.sendQueue[id] = q[:len(q)-1]
 		}
@@ -183,7 +195,7 @@ func (r *Router) submit(id, after string, p pendingSend) (bool, error) {
 		return false, ErrStopping
 	}
 	capacity := maxQueuedSends
-	if tok != nil && tok.restoreOnFailure {
+	if tok != nil && tok.webPrompt != nil {
 		capacity--
 	}
 	if len(r.sendQueue[id]) >= capacity {
@@ -232,6 +244,16 @@ func (r *Router) releaseSend(id string, tok *sendToken) {
 		raw, _ := json.Marshal(map[string]string{"reason": reason})
 		r.broker.Publish(broker.Event{SessionID: id, Type: backend.EventProcessExit, Raw: raw})
 	}
+	// ACP can reject a prompt asynchronously, after the worker emitted its
+	// local echo. Retain the original selection, pause for explicit retry
+	// and never replay an ambiguous delivery automatically.
+	if tok.restore && tok.webPrompt != nil && !tok.stopping {
+		item := *tok.webPrompt
+		item.ID = rand.Text()
+		item.Unconfirmed = true
+		r.sendQueue[id] = append([]pendingSend{{QueueItem: item, web: true}}, r.sendQueue[id]...)
+		tok.hold = true
+	}
 	delete(r.activeSend, id)
 	if tok.stopped != nil {
 		close(tok.stopped)
@@ -241,7 +263,11 @@ func (r *Router) releaseSend(id string, tok *sendToken) {
 	if !tok.hold && len(r.sendQueue[id]) > 0 {
 		start, _ = r.promoteLocked(id)
 	}
-	delete(r.creating, id)
+	// A fast queue can outrun discovery of a newly created transcript.
+	// Keep the creation overlay until the last follow-up is settled.
+	if r.activeSend[id] == nil && len(r.sendQueue[id]) == 0 {
+		delete(r.creating, id)
+	}
 	r.sendChangedLocked(id)
 	r.sendMu.Unlock()
 	if start != nil {

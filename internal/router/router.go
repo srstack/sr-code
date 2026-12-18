@@ -84,9 +84,10 @@ type sendToken struct {
 	cancel                       context.CancelFunc
 	starting, interrupt, stopped chan struct{}
 	stopping, hold, finished     bool
-	restoreOnFailure             bool   // unstarted queued web prompt
-	lastStatus                   string // deduplicate bursts of reasoning notifications
-	terminal                     bool   // written by the stream reader before releaseSend
+	webPrompt                    *QueueItem // only exposed to this session, never to global subscribers
+	restore                      bool       // failed to start or delivery could not be confirmed
+	lastStatus                   string     // deduplicate bursts of reasoning notifications
+	terminal                     bool       // written by the stream reader before releaseSend
 }
 
 // pendingSend is one send waiting in a session's FIFO queue behind an
@@ -376,6 +377,9 @@ func (r *Router) listSessions(includeSubagents bool) []core.Session {
 	var pending []core.Session
 	for id, s := range r.creating {
 		if !known[id] {
+			if r.activeSend[id] == nil {
+				s.Status = core.StatusIdle
+			}
 			r.applyCustomTitle(&s)
 			pending = append(pending, s)
 		}
@@ -391,6 +395,9 @@ func (r *Router) GetSession(id string) (core.Session, bool) {
 		// session's detail view opens instead of 404ing.
 		r.sendMu.Lock()
 		sess, ok = r.creating[id]
+		if ok && r.activeSend[id] == nil {
+			sess.Status = core.StatusIdle
+		}
 		r.sendMu.Unlock()
 		if ok {
 			r.applyCustomTitle(&sess)
@@ -633,17 +640,7 @@ func (r *Router) runSend(ctx context.Context, sessionID, prompt, cwd, model stri
 		name = r.backendOf(sessionID)
 	}
 	fail := func(err error) {
-		// A web prompt that the runtime never accepted must remain
-		// available for an explicit retry. Never replay a started turn.
-		if tok.restoreOnFailure {
-			r.sendMu.Lock()
-			if ctx.Err() == nil && r.activeSend[sessionID] == tok {
-				p := pendingSend{QueueItem: QueueItem{ID: rand.Text(), Text: prompt, Model: model}, web: true}
-				r.sendQueue[sessionID] = append([]pendingSend{p}, r.sendQueue[sessionID]...)
-				tok.hold = true
-			}
-			r.sendMu.Unlock()
-		}
+		tok.restore = true
 		tok.terminal = true
 		raw, _ := json.Marshal(backendpkg.ErrorPayload{Message: err.Error()})
 		r.broker.Publish(broker.Event{SessionID: sessionID, Type: backendpkg.EventError, Raw: raw})
@@ -677,7 +674,6 @@ func (r *Router) runSend(ctx context.Context, sessionID, prompt, cwd, model stri
 		return
 	}
 	r.sendMu.Lock()
-	tok.restoreOnFailure = false
 	if tok.starting != nil {
 		close(tok.starting)
 		tok.starting = nil
@@ -709,6 +705,9 @@ func (r *Router) publishTurn(id string, tok *sendToken, asm backendpkg.Assembler
 		if stopping {
 			return nil
 		}
+	}
+	if ev.Type == backendpkg.EventError && ev.Unconfirmed {
+		tok.restore = true
 	}
 	if ev.Type == backendpkg.EventProcessExit || ev.Type == backendpkg.EventError {
 		tok.terminal = true
@@ -896,6 +895,7 @@ func (r *Router) flushSendQueue(sessionID string, reason error) {
 	r.sendMu.Lock()
 	q := r.sendQueue[sessionID]
 	delete(r.sendQueue, sessionID)
+	delete(r.creating, sessionID)
 	tok := r.activeSend[sessionID]
 	if tok != nil {
 		tok.hold, tok.stopping = true, true
@@ -1450,6 +1450,10 @@ func (r *Router) StartSessionWithBackend(backend, cwd, initialMsg, model string)
 		cancel()
 		return "", err
 	}
+	// The frontend can open this session before the first log write.
+	r.sendMu.Lock()
+	tok.webPrompt = &QueueItem{ID: tok.id, Text: initialMsg, Model: model}
+	r.sendMu.Unlock()
 	format, _ := r.transcriptForBackend(backend) // beginNewSession validated it
 	go func() {
 		defer r.releaseSend(id, tok)
