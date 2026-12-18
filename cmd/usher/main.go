@@ -375,6 +375,7 @@ func serve(args []string) error {
 		b := backend.Backend{Transcript: dsh.Transcript{}}
 		if *dshCmd != "" && commandExists(*dshCmd) {
 			b.Runtime = dsh.NewRuntimeWithMaxLive(*dshCmd, h, *maxLiveSessions, logger)
+			b.Models = &dsh.ModelCatalog{Cmd: *dshCmd}
 		}
 		backends["dsh"] = b
 		quotas["dsh"] = quota.NewDeepSeek(*dshDir)

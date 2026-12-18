@@ -12,6 +12,9 @@ type Update struct {
 	// message/thought chunks, an array of blocks for tool_call_update.
 	RawContent json.RawMessage `json:"content"`
 
+	// config_option_update publishes a new set of session choices.
+	ConfigOptions json.RawMessage `json:"configOptions"`
+
 	// tool_call / tool_call_update
 	ToolCallID string          `json:"toolCallId"`
 	Name       string          `json:"name"`

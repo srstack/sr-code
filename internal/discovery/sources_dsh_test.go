@@ -140,8 +140,8 @@ func TestDshSource_TitleFromCache(t *testing.T) {
 	}
 	// A malformed cache is advisory only: fall back to the log.
 	writeFile(t, filepath.Join(home, "storages", "session_projcache", "sessions", dshUUID1+".json"), `{not json`)
-	if got := s.cachedTitle(dshUUID1); got != "" {
-		t.Errorf("cachedTitle(malformed) = %q, want empty", got)
+	if got, _ := s.cachedProjection(dshUUID1); got != "" {
+		t.Errorf("cachedProjection(malformed) = %q, want empty", got)
 	}
 }
 
@@ -169,8 +169,8 @@ func TestDshSource_TitleFallback(t *testing.T) {
 
 	writeFile(t, filepath.Join(home, "storages", "session_projcache", "sessions", dshUUID2+".json"),
 		`{"rows":{"title":{"ver":1,"seq":3,"val":{"title":"object title"}}}}`)
-	if got := s.cachedTitle(dshUUID2); got != "object title" {
-		t.Errorf("cachedTitle(object val) = %q, want 'object title'", got)
+	if got, _ := s.cachedProjection(dshUUID2); got != "object title" {
+		t.Errorf("cachedProjection(object val) = %q, want 'object title'", got)
 	}
 }
 
@@ -329,5 +329,23 @@ func TestDshSource_QuarantinesFreshCorruptLog(t *testing.T) {
 	}
 	if _, err := os.Stat(sessDir); !os.IsNotExist(err) {
 		t.Errorf("fresh corrupt session dir not quarantined (stat err = %v)", err)
+	}
+}
+
+func TestDshSourceModelSelection(t *testing.T) {
+	home := t.TempDir()
+	root := filepath.Join(home, "sessions")
+	s := NewDshSource(root)
+	log := writeDshLog(t, filepath.Join(root, "proj", dshUUID1), "session.v4.jsonl.zstd", true, dshHeaderLine(dshUUID1, "/tmp/proj"), dshUserMessage("first message"))
+	cache := filepath.Join(home, "storages", "session_projcache", "sessions", dshUUID1+".json")
+	for _, tc := range []struct{ val, model, effort string }{
+		{`{"lastUsed":{"provider":"deepseek-official","model":"flash","reasoningEffort":"off"},"pending":null}`, "flash", "off"},
+		{`{"lastUsed":{"model":"flash"},"pending":{"provider":"custom","model":"pro","reasoningEffort":"max"}}`, "custom/pro", "max"},
+	} {
+		writeFile(t, cache, `{"record":{"rows":{"modelSelection":{"val":`+tc.val+`}}}}`)
+		meta, err := s.ReadMeta(log)
+		if err != nil || meta.Title != "first message" || meta.Runtime.Model != tc.model || meta.Runtime.Effort != tc.effort {
+			t.Fatalf("meta=%+v err=%v", meta, err)
+		}
 	}
 }

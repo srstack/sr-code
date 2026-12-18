@@ -119,6 +119,9 @@ type Model struct {
 	ID             string   `json:"id"`
 	DisplayName    string   `json:"display_name,omitempty"`
 	ThinkingLevels []string `json:"thinking_levels,omitempty"`
+	DefaultEffort  string   `json:"default_effort,omitempty"`
+	// CurrentOnly marks a configured default unavailable as a switch target.
+	CurrentOnly bool `json:"current_only,omitempty"`
 }
 
 // ModelProvider is an optional account-aware model catalog.

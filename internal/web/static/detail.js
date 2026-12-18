@@ -422,7 +422,7 @@ export function mountSessionComposer(host, { prefillCwd, focus = false } = {}) {
     label: 'Model',
     boundary: host,
     placeholder: 'Model',
-    allowCustom: true,
+    allowCustom: () => backendDD.getValue() !== 'dsh',
     onChange: id => {
       remember(modelKey(), id);
       renderEffort();
@@ -469,6 +469,7 @@ export function mountSessionComposer(host, { prefillCwd, focus = false } = {}) {
     backendDD.setOptions(backends.map(name => ({
       id: name,
       label: backendName(name, name.charAt(0).toUpperCase() + name.slice(1)),
+      shortLabel: name === 'dsh' ? 'DSH' : undefined,
     })));
     const preferred = saved('usher.newBackend');
     if (backends.includes(preferred)) backendDD.setValue(preferred);
@@ -725,14 +726,27 @@ export async function showDetail(id) {
   let sessionEffort = null;
   let effectiveModelId = () => '';
   let effectiveEffort = () => '';
-  if (sess.backend === 'claude' || sess.backend === 'opencode2' || sess.backend === 'codex' || sess.backend === 'kiro' || sess.backend === 'agy') {
+  const isDsh = sess.backend === 'dsh';
+  // DSH saves confirmed choices in the session itself. Only keep a pending
+  // override until ACP acknowledges it, including while a send is queued.
+  let dshPending = false;
+  if (['claude', 'opencode2', 'codex', 'kiro', 'agy', 'dsh'].includes(sess.backend)) {
     const mount = document.getElementById('model-mount');
     if (mount) {
+      const saveChoice = (field, value) => {
+        try { localStorage.setItem('usher.' + field + '.' + id, value); } catch {/* private mode */}
+      };
+      const savedChoice = field => {
+        if (isDsh) return '';
+        try { return localStorage.getItem('usher.' + field + '.' + id) || ''; } catch { return ''; }
+      };
       sessionModel = makeDropdown({
+        label: 'Model',
         placeholder: 'model',
-        allowCustom: true,
+        allowCustom: !isDsh,
         onChange: (v) => {
-          try { localStorage.setItem('usher.sessionModel.' + id, v); } catch {/* private mode */}
+          if (isDsh) dshPending = true;
+          else saveChoice('sessionModel', v);
           renderEffort();
           updateSummary();
         },
@@ -745,9 +759,11 @@ export async function showDetail(id) {
       const effortMount = document.getElementById('effort-mount');
       const effortRow = document.getElementById('settings-row-effort');
       sessionEffort = makeDropdown({
+        label: 'Thinking level',
         placeholder: 'effort',
         onChange: (v) => {
-          try { localStorage.setItem('usher.sessionEffort.' + id, v); } catch {/* private mode */}
+          if (isDsh) dshPending = true;
+          else saveChoice('sessionEffort', v);
           updateSummary();
         },
       });
@@ -758,8 +774,9 @@ export async function showDetail(id) {
         if (!summaryEl) return;
         const label = sessionModel.getDisplayLabel ? sessionModel.getDisplayLabel() : '';
         const effort = effectiveEffort();
-        const text = label + (effort ? ' · ' + effort : '');
-        summaryEl.textContent = text || 'Model';
+        const shortName = isDsh ? label.replace(/^DeepSeek-/i, '') : label;
+        summaryEl.textContent = (shortName || 'Model') + (effort ? ' · ' + effort : '');
+        summaryEl.title = [label, effort, 'Model and effort settings'].filter(Boolean).join(' · ');
         summaryEl.hidden = false;
       };
       let catalogChoices = [];
@@ -794,9 +811,15 @@ export async function showDetail(id) {
           return;
         }
         if (effortRow) effortRow.hidden = false;
-        let saved = '';
-        try { saved = localStorage.getItem('usher.sessionEffort.' + id) || ''; } catch {/* private mode */}
-        const current = variantOf(effectiveModelId()) || saved || restingEffort;
+        if (isDsh) {
+          const level = base === restingId && levels.includes(restingEffort) ? restingEffort : entry.default_effort;
+          const options = levels.map(id => ({ id, label: id.charAt(0).toUpperCase() + id.slice(1) }));
+          if (!levels.includes(level)) options.unshift({ id: '', label: 'Auto' });
+          sessionEffort.setOptions(options);
+          sessionEffort.setValue(levels.includes(level) ? level : '');
+          return;
+        }
+        const current = variantOf(effectiveModelId()) || savedChoice('sessionEffort') || restingEffort;
         sessionEffort.setOptions([
           { id: '', label: 'auto' },
           ...levels.map(l => ({ id: l, label: l })),
@@ -807,11 +830,10 @@ export async function showDetail(id) {
         const restingBase = baseOf(restingId);
         const opts = [
           { id: '', label: restingName || 'Default' },
-          ...catalogChoices.filter(m => m.id !== 'default' && m.id !== restingBase)
+          ...catalogChoices.filter(m => m.id !== 'default' && m.id !== restingBase && !m.current_only)
             .map(m => ({ id: m.id, label: m.display_name || m.id })),
         ];
-        let current = '';
-        try { current = localStorage.getItem('usher.sessionModel.' + id) || ''; } catch {/* private mode */}
+        const current = savedChoice('sessionModel');
         if (current && current !== restingBase && !opts.some(o => o.id === current)) {
           opts.push({ id: current, label: displayNameOf(current) || current });
         }
@@ -820,8 +842,16 @@ export async function showDetail(id) {
       // Live-follow the session's model/effort at resting state: after a turn
       // the runtime event names what actually ran.
       followSessionModel = (model, effort) => {
-        if ((sessionModel.getValue() || '') !== '') return;
-        if (effort) restingEffort = effort;
+        if (isDsh) {
+          if (!model || (dshPending && (model !== effectiveModelId() ||
+              (effectiveEffort() && effort !== effectiveEffort())))) return;
+          dshPending = false;
+          if (restingId === model && restingEffort === effort && !sessionModel.getValue()) return;
+          restingEffort = effort || '';
+        } else {
+          if (sessionModel.getValue()) return;
+          if (effort) restingEffort = effort;
+        }
         if (model) {
           restingId = model;
           restingName = displayNameOf(model) || model;
@@ -846,8 +876,7 @@ export async function showDetail(id) {
         // The dropdown is an OVERRIDE control: its resting state follows the
         // session's live model (above); only an explicit user pick
         // (persisted) changes what's sent.
-        let current = '';
-        try { current = localStorage.getItem('usher.sessionModel.' + id) || ''; } catch {/* private mode */}
+        let current = savedChoice('sessionModel');
         if (current && current === baseOf(restingId)) current = '';
         sessionModel.setOptions(buildOpts());
         sessionModel.setValue(current);
@@ -1276,11 +1305,12 @@ export async function showDetail(id) {
   }
 
   const queue = setupSendQueue(id, chatEl, () => {
+    if (isDsh && !dshPending) return '';
     const effort = effectiveEffort();
     const base = effectiveModelId();
     return effort && base ? base.split('#')[0] + '#' + effort : sessionModel?.getValue() || '';
   });
-  openEventStream(id, chatEl, queue);
+  openEventStream(id, chatEl, queue, followSessionModel);
   if (promptEl && sendBtn) {
     promptEl.addEventListener('keydown', (e) => {
       if (e.key === 'ArrowUp' && !e.isComposing) {
@@ -1326,7 +1356,7 @@ function openSubagentEventStream(id) {
 // adopts our optimistic echo as the canonical user turn; subprocess.exit
 // promotes the live bubble in place (full fetch only when the turn is
 // dirty — see finalizeTurn). Turn errors surface via the 'error' event.
-function openEventStream(id, chatEl, queue) {
+function openEventStream(id, chatEl, queue, followSessionModel) {
   const es = new EventSource('/api/sessions/' + encodeURIComponent(id) + '/events');
   setCurrentES(es);
 

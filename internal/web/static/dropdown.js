@@ -35,7 +35,7 @@ export function makeDropdown(opts) {
 
   const labelOf = (id) => {
     const o = state.options.find(o => o.id === id);
-    return o ? (o.label || o.id) : '';
+    return o ? (o.shortLabel || o.label || o.id) : '';
   };
 
   const render = () => {
@@ -59,11 +59,13 @@ export function makeDropdown(opts) {
       o.id.toLowerCase().includes(f) || (o.label || '').toLowerCase().includes(f));
   };
 
+  const allowCustom = () => typeof opts.allowCustom === 'function' ? opts.allowCustom() : opts.allowCustom;
+
   const renderPop = () => {
     const items = filtered();
     const rows = [];
-    if (opts.filterable !== false && (opts.allowCustom || state.options.length > 6)) {
-      const hint = opts.allowCustom ? 'Find or enter a model' : 'Filter options';
+    if (opts.filterable !== false && (allowCustom() || state.options.length > 6)) {
+      const hint = allowCustom() ? 'Find or enter a model' : 'Filter options';
       rows.push(`<input class="dropdown-filter" type="text" aria-label="${hint}" placeholder="${hint}…" value="${escapeHtml(state.filter)}">`);
     }
     if (!items.length) {
@@ -78,7 +80,7 @@ export function makeDropdown(opts) {
         (sel ? '<svg class="dropdown-check" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8.5l3.5 3.5L13 4.5"/></svg>' : '') +
         `</button>`);
     });
-    if (opts.allowCustom && state.filter.trim()) {
+    if (allowCustom() && state.filter.trim()) {
       const custom = state.filter.trim();
       if (!state.options.some(o => o.id === custom)) {
         rows.push(
@@ -122,7 +124,7 @@ export function makeDropdown(opts) {
         choose(items[state.highlight].id);
       } else if (items.length === 1) {
         choose(items[0].id);
-      } else if (opts.allowCustom && custom) {
+      } else if (allowCustom() && custom) {
         choose(custom);
       }
     } else if (e.key === 'Escape') {

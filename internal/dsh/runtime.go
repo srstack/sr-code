@@ -10,7 +10,6 @@ package dsh
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -41,6 +40,7 @@ type worker struct {
 	cwd      string
 	busy     bool
 	lastUsed time.Time
+	config   sessionConfig
 }
 
 func NewRuntime(cmd string, hooks *hook.Manager, logger *slog.Logger) *Runtime {
@@ -132,6 +132,11 @@ func (r *Runtime) workerFor(ctx context.Context, id, cwd string) (*worker, error
 			case <-w.conn.Done():
 				delete(r.workers, id)
 			default:
+				if w.busy {
+					r.mu.Unlock()
+					return nil, fmt.Errorf("dsh session %s is busy", id)
+				}
+				w.busy = true
 				w.lastUsed = time.Now()
 				r.mu.Unlock()
 				return w, nil
@@ -151,7 +156,7 @@ func (r *Runtime) workerFor(ctx context.Context, id, cwd string) (*worker, error
 			r.releaseStart()
 			return nil, err
 		}
-		if err := w.conn.SessionResume(ctx, id, cwd); err != nil {
+		if err := w.configure(ctx, "session/resume", map[string]any{"sessionId": id, "cwd": cwd}); err != nil {
 			r.releaseStart()
 			w.conn.Close()
 			return nil, fmt.Errorf("dsh resume %s: %w", id, err)
@@ -161,8 +166,9 @@ func (r *Runtime) workerFor(ctx context.Context, id, cwd string) (*worker, error
 		if existing := r.workers[id]; existing != nil {
 			r.mu.Unlock()
 			r.closeWorker(w)
-			return existing, nil
+			continue
 		}
+		w.busy = true
 		r.workers[id] = w
 		r.mu.Unlock()
 		return w, nil
@@ -190,26 +196,35 @@ func (r *Runtime) Start(ctx context.Context, req backend.StartRequest) (string, 
 		r.releaseStart()
 		return "", nil, err
 	}
-	id, err := w.conn.SessionNew(ctx, req.Cwd)
-	if err != nil || id == "" {
+	if err = w.newSession(ctx); err == nil {
+		err = w.applyModel(ctx, req.Model)
+	}
+	if err != nil {
 		r.releaseStart()
-		w.conn.Close()
-		if err == nil {
-			err = errors.New("dsh did not return a session id")
-		}
+		r.closeWorker(w)
 		return "", nil, err
 	}
-	w.id = id
 	r.mu.Lock()
 	r.starting--
-	r.workers[id] = w
+	w.busy = true
+	r.workers[w.id] = w
 	r.mu.Unlock()
-	return id, r.runTurn(ctx, w, req.Prompt, true), nil
+	return w.id, r.runTurn(ctx, w, req.Prompt, true), nil
 }
 
 func (r *Runtime) Send(ctx context.Context, id, prompt, cwd string) (<-chan backend.Event, error) {
+	return r.SendWithModel(ctx, id, prompt, cwd, "")
+}
+
+func (r *Runtime) SendWithModel(ctx context.Context, id, prompt, cwd, model string) (<-chan backend.Event, error) {
 	w, err := r.workerFor(ctx, id, cwd)
 	if err != nil {
+		return nil, err
+	}
+	if err := w.applyModel(ctx, model); err != nil {
+		r.mu.Lock()
+		w.busy = false
+		r.mu.Unlock()
 		return nil, err
 	}
 	return r.runTurn(ctx, w, prompt, false), nil
@@ -220,11 +235,9 @@ func (r *Runtime) Send(ctx context.Context, id, prompt, cwd string) (<-chan back
 // and the disk transcript is the truth at turn end.
 func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh bool) <-chan backend.Event {
 	out := make(chan backend.Event, 64)
-	r.mu.Lock()
-	w.busy = true
-	w.lastUsed = time.Now()
-	r.mu.Unlock()
 	tr := newUpdateTranslator()
+	tr.runtime.Model = w.config.model
+	tr.runtime.Effort = w.config.effort
 
 	go func() {
 		defer close(out)
@@ -263,7 +276,21 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 			return
 		}
 
+		if tr.runtime.Model != "" {
+			emit(tr.runtimeEvent())
+		}
 		err := w.conn.StreamPrompt(ctx, w.id, prompt, func(u acp.Update) {
+			if u.SessionUpdate == "config_option_update" {
+				var options []configOption
+				if json.Unmarshal(u.ConfigOptions, &options) == nil {
+					if cfg := parseConfig(options); cfg.model != "" {
+						w.config = cfg
+						tr.runtime.Model, tr.runtime.Effort = cfg.model, cfg.effort
+						emit(tr.runtimeEvent())
+					}
+				}
+				return
+			}
 			for _, ev := range tr.translate(u) {
 				emit(ev)
 			}
@@ -283,7 +310,8 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 // generic tool lifecycle can be rendered live as the same tool parts the
 // disk transcript produces.
 type updateTranslator struct {
-	tools map[string]core.TurnPart
+	tools   map[string]core.TurnPart
+	runtime core.SessionRuntime
 }
 
 func newUpdateTranslator() *updateTranslator {
@@ -343,10 +371,15 @@ func (t *updateTranslator) translate(u acp.Update) []backend.Event {
 		if u.Used <= 0 && u.Size <= 0 {
 			return nil
 		}
-		raw, _ := json.Marshal(core.SessionRuntime{ContextTokens: u.Used, ContextWindow: u.Size})
-		return []backend.Event{{Type: backend.EventRuntime, Raw: raw}}
+		t.runtime.ContextTokens, t.runtime.ContextWindow = u.Used, u.Size
+		return []backend.Event{t.runtimeEvent()}
 	}
 	return nil
+}
+
+func (t *updateTranslator) runtimeEvent() backend.Event {
+	raw, _ := json.Marshal(t.runtime)
+	return backend.Event{Type: backend.EventRuntime, Raw: raw}
 }
 
 func partEvent(p core.TurnPart) backend.Event {

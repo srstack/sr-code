@@ -14,6 +14,7 @@ import (
 
 	"github.com/nexustar/usher/internal/codexrollout"
 	"github.com/nexustar/usher/internal/core"
+	"github.com/nexustar/usher/internal/dsh"
 )
 
 // DshSource scans dsh's session tree:
@@ -224,7 +225,7 @@ func (s DshSource) ReadMeta(path string) (core.SessionMeta, error) {
 	// Title: dsh's projection cache (last-wins session/title events) is the
 	// cheap path; scanning whole logs for titles is too expensive for listing.
 	// Fall back to the first real user message near the head of the log.
-	meta.Title = s.cachedTitle(s.SessionID(path))
+	meta.Title, meta.Runtime = s.cachedProjection(s.SessionID(path))
 	started := meta.Title != ""
 	if meta.Title == "" {
 		meta.Title, started = dshHeadInfo(sc)
@@ -268,15 +269,15 @@ func (s DshSource) quarantineCorrupt(path string) (string, bool) {
 	return dest, true
 }
 
-// cachedTitle reads dsh's advisory projection cache for the session's latest
-// title. Missing or malformed caches yield "" (the caller falls back).
-func (s DshSource) cachedTitle(id string) string {
+// cachedProjection reads the title and active model together without
+// rescanning the whole conversation during discovery.
+func (s DshSource) cachedProjection(id string) (string, core.SessionRuntime) {
 	if id == "" {
-		return ""
+		return "", core.SessionRuntime{}
 	}
 	data, err := os.ReadFile(filepath.Join(s.cacheDir, id+".json"))
 	if err != nil {
-		return ""
+		return "", core.SessionRuntime{}
 	}
 	type projRow struct {
 		Val json.RawMessage `json:"val"`
@@ -288,29 +289,43 @@ func (s DshSource) cachedTitle(id string) string {
 		} `json:"record"`
 	}
 	if err := json.Unmarshal(data, &cache); err != nil {
-		return ""
+		return "", core.SessionRuntime{}
 	}
 	rows := cache.Rows
 	if rows == nil {
 		rows = cache.Record.Rows
 	}
-	row, ok := rows["title"]
-	if !ok || len(row.Val) == 0 {
-		return ""
+	type selection struct {
+		Provider string `json:"provider"`
+		Model    string `json:"model"`
+		Effort   string `json:"reasoningEffort"`
 	}
+	var models struct{ Pending, LastUsed *selection }
+	var runtime core.SessionRuntime
+	if json.Unmarshal(rows["modelSelection"].Val, &models) == nil {
+		selected := models.Pending
+		if selected == nil {
+			selected = models.LastUsed
+		}
+		if selected != nil {
+			runtime.Model = dsh.ModelID(selected.Provider, selected.Model)
+			runtime.Effort = selected.Effort
+		}
+	}
+	row := rows["title"]
 	// The title projection's val is a bare string in current dsh builds;
 	// accept a snapshot object carrying a title field as well.
 	var title string
 	if err := json.Unmarshal(row.Val, &title); err == nil {
-		return title
+		return title, runtime
 	}
 	var snapshot struct {
 		Title string `json:"title"`
 	}
 	if err := json.Unmarshal(row.Val, &snapshot); err == nil {
-		return snapshot.Title
+		return snapshot.Title, runtime
 	}
-	return ""
+	return "", runtime
 }
 
 // dshTitleScanLimit bounds the first-user-message title fallback to the head
