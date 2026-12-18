@@ -1,6 +1,7 @@
 package terminal
 
 import (
+	"crypto/rand"
 	"errors"
 	"log/slog"
 	"os"
@@ -16,7 +17,7 @@ func TestLiveTmuxSmoke(t *testing.T) {
 	if os.Getenv("USHER_TMUX_SMOKE") != "1" {
 		t.Skip("set USHER_TMUX_SMOKE=1 to run against real tmux")
 	}
-	const socket = "usher-smoke"
+	socket := "usher-smoke-" + rand.Text()
 	t.Cleanup(func() { _ = exec.Command("tmux", "-L", socket, "kill-server").Run() })
 
 	m := New("tmux", socket, "bash", slog.Default())
@@ -50,6 +51,27 @@ func TestLiveTmuxSmoke(t *testing.T) {
 	}
 	if err := m.Resize(id, 90, 20); err != nil {
 		t.Fatal(err)
+	}
+	if err := m.Type(id, "echo typing-test", false); err != nil {
+		t.Fatal(err)
+	}
+	var frame Frame
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		frame, err = m.CaptureFrame(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(frame.Screen, "echo typing-test") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("typing did not reach tmux")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !frame.Cursor.Visible || frame.Cursor.X < 16 || strings.Count(frame.Screen, "\n") != 20 {
+		t.Fatalf("unexpected frame: %+v", frame)
 	}
 	if err := m.SendControl(id, "C-c"); err != nil {
 		t.Fatal(err)

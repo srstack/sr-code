@@ -1,22 +1,69 @@
 package kiro
 
 import (
+	"context"
 	"encoding/json"
+	"reflect"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/nexustar/usher/internal/acp"
 	"github.com/nexustar/usher/internal/backend"
+	"github.com/nexustar/usher/internal/core"
 )
 
 func TestLiveTextAndThoughts(t *testing.T) {
+	const script = `IFS= read -r line
+update() {
+  printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"SESSION","update":{"sessionUpdate":"%s","content":{"type":"text","text":"%s"}}}}\n' "$1" "$2"
+}
+update agent_message_chunk one
+update agent_message_chunk two
+update agent_thought_chunk private
+update agent_message_chunk last
+echo '{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}'
+IFS= read -r line`
 	for _, id := range []string{"legacy-id", "sess_v3"} {
-		u := acp.Update{SessionUpdate: "agent_thought_chunk", RawContent: json.RawMessage(`{"type":"text","text":"private"}`)}
-		if ev := translateUpdate(id, u); ev == nil || ev.Type != backend.EventTurnStatus || string(ev.Raw) != `{"status":"thinking"}` {
-			t.Fatalf("%s thought = %+v", id, ev)
-		}
-		u.SessionUpdate, u.RawContent = "agent_message_chunk", json.RawMessage(`{"type":"text","text":"answer"}`)
-		if ev := translateUpdate(id, u); ev == nil || ev.Type != backend.EventPartDelta || string(ev.Raw) != `{"delta":"answer"}` {
-			t.Fatalf("%s reply = %+v", id, ev)
-		}
+		t.Run(id, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			dir := t.TempDir()
+			conn, err := acp.Start(ctx, "sh", []string{"-c", strings.ReplaceAll(script, "SESSION", id)}, dir, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			r := NewRuntime("", dir, 1, nil, nil)
+			var got []string
+			for ev := range r.runTurn(ctx, &worker{id: id, cwd: dir, conn: conn}, "test", false) {
+				switch ev.Type {
+				case backend.EventPartDelta:
+					var d backend.PartDeltaPayload
+					if err := json.Unmarshal(ev.Raw, &d); err != nil {
+						t.Fatal(err)
+					}
+					got = append(got, "delta "+d.Delta)
+				case backend.EventPart:
+					var p struct {
+						Part core.TurnPart `json:"part"`
+					}
+					if err := json.Unmarshal(ev.Raw, &p); err != nil {
+						t.Fatal(err)
+					}
+					got = append(got, p.Part.Type+" "+p.Part.Content)
+				case backend.EventTurnStatus:
+					got = append(got, string(ev.Raw))
+				case backend.EventError:
+					t.Fatal(string(ev.Raw))
+				case backend.EventProcessExit:
+					got = append(got, "exit")
+				}
+			}
+			want := []string{"delta one", "delta two", "text onetwo", `{"status":"thinking"}`, "delta last", "text last", "exit"}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("got %q, want %q", got, want)
+			}
+		})
 	}
 }

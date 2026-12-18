@@ -15,6 +15,7 @@ import (
 	"github.com/nexustar/usher/internal/broker"
 	"github.com/nexustar/usher/internal/core"
 	"github.com/nexustar/usher/internal/discovery"
+	"github.com/nexustar/usher/internal/hook"
 	"github.com/nexustar/usher/internal/sender"
 	"github.com/nexustar/usher/internal/sessionmeta"
 	"github.com/nexustar/usher/internal/transcript"
@@ -240,19 +241,23 @@ done
 	if err := os.WriteFile(cmd, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	runtime := sender.NewCodex(cmd, dir, "", "", nil, 1, false, nil, nil)
+	h := hook.New("")
+	runtime := sender.NewCodex(cmd, dir, "", "", nil, 1, false, h, nil)
 	defer runtime.Shutdown()
 	r := New(nil, map[string]backend.Backend{
 		"codex": {Runtime: runtime, Transcript: transcript.Codex{}},
-	}, "codex", nil, nil, nil, nil)
+	}, "codex", nil, h, nil, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	id, events, _, err := r.beginNewSession(ctx, cancel, dir, "hello", "model-a#high", "codex")
+	id, events, _, err := r.beginNewSession(ctx, cancel, dir, "hello", "model-a#high", "codex", true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cancel()
 	for range events {
+	}
+	if !h.IsAutoApprove(id) {
+		t.Fatal("Codex session did not receive first-turn policy")
 	}
 	if got := r.creating[id].Runtime; got.Model != "model-a" || got.Effort != "high" {
 		t.Fatalf("initial runtime = %+v", got)
@@ -884,6 +889,59 @@ func TestThinkingBurstLeavesRoomForReplies(t *testing.T) {
 		}
 		if len(sub) != 2 || (<-sub).Type != backend.EventTurnStatus || (<-sub).Type != backend.EventPart {
 			t.Fatal("expected one status followed by the committed answer")
+		}
+	}
+}
+
+func TestAgySubscribeWithPendingReply(t *testing.T) {
+	tok := &sendToken{id: "turn1", backend: "agy"}
+	r := &Router{broker: broker.New(), activeSend: map[string]*sendToken{"s": tok}}
+	asm := transcript.Claude{}.NewAssembler()
+	publish := func(ev backend.Event) { r.publishTurn("s", tok, asm, ev, time.Time{}) }
+	publish(backend.ThinkingStatus())
+	publish(backend.TextDelta("下载"))
+	publish(backend.TextDelta(" 49%"))
+	if r.SendState("s").Preview != "" {
+		t.Fatal("ordinary queue response contains preview")
+	}
+	ch, cancel, snapshot := r.SubscribeWithState("s")
+	defer cancel()
+	if snapshot.Active != "turn1" || snapshot.Preview != "下载 49%" {
+		t.Fatalf("initial snapshot = %+v", snapshot)
+	}
+	publish(backend.TextDelta(" done"))
+	if ev := <-ch; ev.Type != backend.EventPartDelta || string(ev.Raw) != `{"delta":" done"}` {
+		t.Fatalf("unexpected first event: %+v", ev)
+	}
+	_, leave, reconnected := r.SubscribeWithState("s")
+	leave()
+	if reconnected.Preview != "下载 49% done" {
+		t.Fatalf("reconnect preview = %q", reconnected.Preview)
+	}
+	publish(backend.Event{Type: "assistant", Raw: json.RawMessage(`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"下载 49% done"}]}}`)})
+	_, leave, committed := r.SubscribeWithState("s")
+	leave()
+	if committed.Preview != "" {
+		t.Fatalf("committed text would be duplicated: %q", committed.Preview)
+	}
+}
+
+func TestAgySubscribeDuringDelta(t *testing.T) {
+	tok := &sendToken{id: "turn", backend: "agy"}
+	r := &Router{broker: broker.New(), activeSend: map[string]*sendToken{"s": tok}}
+	asm := transcript.Claude{}.NewAssembler()
+	for i := 1; i <= 100; i++ {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			r.publishTurn("s", tok, asm, backend.TextDelta("x"), time.Time{})
+		}()
+		ch, cancel, snapshot := r.SubscribeWithState("s")
+		<-done
+		cancel()
+		// The racing delta belongs to either the snapshot or the stream.
+		if n := len(snapshot.Preview) + len(ch); n != i {
+			t.Fatalf("after delta %d, got %d in snapshot and %d in stream", i, len(snapshot.Preview), len(ch))
 		}
 	}
 }

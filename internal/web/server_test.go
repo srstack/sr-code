@@ -266,3 +266,27 @@ func TestHumanizeAge(t *testing.T) {
 		}
 	}
 }
+
+func TestTerminalInputWakesOnlyConnectedPaneViewers(t *testing.T) {
+	s := &Server{}
+	a, stopA := s.watchTerminal("pane")
+	b, stopB := s.watchTerminal("pane")
+	c, stopC := s.watchTerminal("other")
+	s.wakeTerminal("pane")
+	s.wakeTerminal("pane")
+	if len(a) != 1 || len(b) != 1 || len(c) != 0 {
+		t.Fatal("expected one wake per connected viewer on this pane")
+	}
+	<-a
+	<-b
+	stopA()
+	s.wakeTerminal("pane")
+	if len(a) != 0 || len(b) != 1 {
+		t.Fatal("incorrect routing after disconnect")
+	}
+	stopB()
+	stopC()
+	if len(s.terminalViewers) != 0 {
+		t.Fatal("viewer leak")
+	}
+}

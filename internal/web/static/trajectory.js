@@ -15,8 +15,8 @@
 // Consumed by detail.js (import) and by later work (global):
 //   window.usherTrajectory = { project(turns) → records, render(container, turns, opts) }
 
-import { esc } from './state.js';
-import { formatDuration, formatTokens, renderRawSource, renderTranscriptBody, systemEventLabel } from './render.js';
+import { esc, promptSummary } from './state.js';
+import { formatDuration, formatTokens, renderRawSource, renderToolPart, renderTranscriptBody, renderUserPrompt, systemEventLabel } from './render.js';
 
 const ROW_H = 42;        // fixed row height (binding)
 const SUMMARY_H = 31;    // collapsed turn summary row height
@@ -50,7 +50,8 @@ export function project(turns, turnOffset = 0) {
     const role = t.role || '';
     if (role === 'user') {
       turnIndex = position;
-      push({ kind: 'user', text: oneLine(t.content), content: t.content, right: clock(t.ts), turnIndex });
+      const content = promptSummary(t.content);
+      push({ kind: 'user', text: oneLine(content), content, prompt: t.content, right: clock(t.ts), turnIndex });
       continue;
     }
     if (role === 'summary' || (role === 'system' && typeof t.content === 'string' && t.content.startsWith('Context compacted'))) {
@@ -113,7 +114,7 @@ export function project(turns, turnOffset = 0) {
         // Call and result are already paired in this one part (an empty
         // content marks a still-running call) — one row carries both.
         push({
-          kind: 'tool',
+          kind: 'tool', tool: p, live: !!t.live,
           isError: p.failed,
           text: (p.toolName || 'tool') + (p.toolTarget ? ' ' + p.toolTarget : ''),
           content: p.content,
@@ -417,7 +418,9 @@ function applySearch(v) {
   if (!v.terms.length) { v.hits = null; return; }
   const hits = new Set();
   for (const rec of v.records) {
-    const text = (rec.text + ' ' + (rec.content || '')).toLowerCase();
+    const extra = rec.tool ? [rec.tool.toolCommand, rec.tool.toolDetail,
+      ...(rec.tool.toolEdits || []).map(edit => edit.patch || edit.written)].join(' ') : '';
+    const text = [rec.text, rec.content, extra].join(' ').toLowerCase();
     if (v.terms.every(t => text.includes(t))) hits.add(rec.id);
   }
   v.hits = hits;
@@ -449,12 +452,22 @@ function paintInspector(v) {
   const record = v.records.find(item => item.id === v.selected);
   v.inspector.hidden = !record;
   if (!record) return;
-  const key = JSON.stringify([record.id, record.text, record.content, record.right]);
+  const key = JSON.stringify([record.id, record.text, record.tool || record.prompt || record.content, record.live, record.right]);
   if (v.inspectorKey === key) return;
   v.inspectorKey = key;
-  const title = record.kind === 'tool' || record.isSystemEvent ? record.text : KIND_LABELS[record.kind];
+  const title = record.isSystemEvent ? record.text : KIND_LABELS[record.kind];
   v.inspectorTitle.textContent = title + (record.right ? ' · ' + record.right : '');
-  const content = record.content || (record.kind === 'tool' ? 'Waiting for output…' : record.text);
+  if (record.tool) {
+    v.inspectorBody.innerHTML = renderToolPart(record.tool, record.live);
+    const details = v.inspectorBody.querySelector('.tool-details');
+    if (details) details.open = true;
+    return;
+  }
+  const content = record.content || record.text;
+  if (record.kind === 'user') {
+    v.inspectorBody.innerHTML = renderUserPrompt(record.prompt);
+    return;
+  }
   v.inspectorBody.innerHTML = record.isSystemEvent ? renderRawSource(content) : renderTranscriptBody(content);
 }
 

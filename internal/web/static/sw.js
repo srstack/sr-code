@@ -81,6 +81,8 @@ self.addEventListener('push', (e) => {
       { action: 'allow', title: 'Allow' },
       { action: 'deny', title: 'Deny' },
     ];
+  } else if (d.kind === 'question') {
+    opts.requireInteraction = true;
   } else {
     opts.silent = true; // turn-done is low-priority
   }

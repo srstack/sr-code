@@ -13,9 +13,9 @@ import (
 	"github.com/nexustar/usher/internal/auth"
 )
 
-// runSetPassword is the worker for `usher set-password`. It writes an
+// runSetPassword is the worker for `srcode set-password`. It writes an
 // argon2id hash of the supplied password to <data-dir>/auth.json (0600).
-// Once auth.json exists, `usher serve` requires login on every request.
+// Once auth.json exists, `srcode serve` requires login on every request.
 //
 // Two input modes:
 //   - interactive (default): prompt twice on the terminal with echo off.
@@ -26,7 +26,7 @@ import (
 // history, /proc/<pid>/environ, and CI logs.
 func runSetPassword(args []string) error {
 	fs := flag.NewFlagSet("set-password", flag.ExitOnError)
-	dataDir := fs.String("data-dir", defaultDataDir(), "usher data directory (XDG_DATA_HOME/usher)")
+	dataDir := fs.String("data-dir", defaultDataDir(), "SR Code data directory (XDG_DATA_HOME/usher)")
 	stdinMode := fs.Bool("password-stdin", false, "read password from stdin (single line, no confirmation)")
 	if err := fs.Parse(args); err != nil {
 		return err

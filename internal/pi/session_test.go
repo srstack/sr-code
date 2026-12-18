@@ -242,7 +242,8 @@ IFS= read -r line
 printf '%s\n' \
   '{"type":"response","id":"1","command":"prompt","success":true}' \
   '{"type":"auto_retry_start"}' '{"type":"auto_retry_end","success":true}' \
-  '{"type":"compaction_start"}' '{"type":"compaction_end"}' \
+  '{"type":"compaction_start"}' '{"type":"compaction_end","errorMessage":"context warning"}' \
+  '{"type":"extension_error","error":"plugin warning"}' \
   '{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"private"}}' \
   '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"answer"}}' \
   '{"type":"agent_settled"}'
@@ -273,7 +274,7 @@ IFS= read -r line
 			got = append(got, ev.Type)
 		}
 	}
-	want := `subprocess.started {"status":"retrying"} {"status":"waiting"} {"status":"compacting"} {"status":"waiting"} {"status":"thinking"} {"delta":"answer"} subprocess.exit`
+	want := `subprocess.started {"status":"retrying"} {"status":"waiting"} {"status":"compacting"} {"status":"waiting"} {"status":"warning","message":"context warning"} {"status":"warning","message":"plugin warning"} {"status":"thinking"} {"delta":"answer"} subprocess.exit`
 	if strings.Join(got, " ") != want {
 		t.Fatalf("events=%v", got)
 	}

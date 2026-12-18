@@ -1,22 +1,22 @@
 # Remote access
 
-usher has no relay or cloud component. You expose it by running a tunnel on the
-same machine that points at usher's local port: usher stays bound to
+SR Code has no relay or cloud component. You expose it by running a tunnel on the
+same machine that points at SR Code's local port: SR Code stays bound to
 `127.0.0.1:7777`, and the tunnel handles reaching it from elsewhere. Two
 well-supported tunnels are covered below — **Tailscale** (private, your devices
 only) and **Cloudflare Tunnel** (a public URL, optionally gated by Cloudflare
 Access).
 
-> **Set a password.** usher's bind gate only forces a password when you bind it
-> to a *non-loopback* address directly. When a tunnel fronts a loopback usher
+> **Set a password.** SR Code's bind gate only forces a password when you bind it
+> to a *non-loopback* address directly. When a tunnel fronts a loopback SR Code
 > (every setup below), the gate doesn't trip — so set one yourself unless you're
 > certain the tunnel is the only way in and no one else shares it.
 
 ## Set a password
 
 ```
-./usher set-password                                        # prompts twice on the terminal
-echo -n 'hunter2' | ./usher set-password --password-stdin   # for scripting
+./srcode set-password                                        # prompts twice on the terminal
+echo -n 'hunter2' | ./srcode set-password --password-stdin   # for scripting
 ```
 
 Plaintext is only read from stdin (never a flag or env var); an empty password
@@ -27,18 +27,18 @@ is rejected. Once set, every request goes through a login page.
 Tailscale puts your machines on a private network (a *tailnet*) that only your
 own devices can join. Best when every device is yours.
 
-1. Install Tailscale on the usher machine and on each device you'll use, and log
+1. Install Tailscale on the SR Code machine and on each device you'll use, and log
    both into the same tailnet:
 
    ```
    tailscale up
    ```
 
-2. Let Tailscale serve usher over HTTPS inside the tailnet. usher keeps running
+2. Let Tailscale serve SR Code over HTTPS inside the tailnet. SR Code keeps running
    on loopback — no port is opened to the public internet:
 
    ```
-   ./usher serve                  # still on 127.0.0.1:7777
+   ./srcode serve                  # still on 127.0.0.1:7777
    tailscale serve --bg 7777      # proxy https://<machine>.<tailnet>.ts.net → localhost:7777
    ```
 
@@ -50,8 +50,8 @@ own devices can join. Best when every device is yours.
 
 ## Option B — Cloudflare Tunnel
 
-Cloudflare Tunnel reaches usher through an outbound-only connection from your
-machine — no inbound port. usher stays on loopback and `cloudflared` connects to
+Cloudflare Tunnel reaches SR Code through an outbound-only connection from your
+machine — no inbound port. SR Code stays on loopback and `cloudflared` connects to
 it locally. Install
 [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)
 first.
@@ -62,7 +62,7 @@ There are two ways to run it — **pick one**.
 
 The named (logged-in) tunnel is worth the extra setup because you can put
 **Cloudflare Access** in front of it. Access is Cloudflare's Zero Trust access
-product (ZTNA) that makes visitors authenticate before they ever reach usher
+product (ZTNA) that makes visitors authenticate before they ever reach SR Code
 (it has a free tier). Tunnel and Access are separate products — both part of
 Cloudflare One, managed in the Zero Trust dashboard — but you apply the Access
 policy to the tunnel's hostname, so they work together. Requires a Cloudflare
@@ -70,36 +70,36 @@ account with a domain managed by Cloudflare. Run these in order:
 
 ```
 cloudflared tunnel login
-cloudflared tunnel create usher
-cloudflared tunnel route dns usher usher.example.com
+cloudflared tunnel create srcode
+cloudflared tunnel route dns srcode srcode.example.com
 ```
 
 Create `~/.cloudflared/config.yml`:
 
 ```yaml
-tunnel: usher
+tunnel: srcode
 credentials-file: /home/you/.cloudflared/<TUNNEL-UUID>.json
 ingress:
-  - hostname: usher.example.com
+  - hostname: srcode.example.com
     service: http://localhost:7777
   - service: http_status:404
 ```
 
-Run it alongside `usher serve`:
+Run it alongside `srcode serve`:
 
 ```
-cloudflared tunnel run usher
+cloudflared tunnel run srcode
 ```
 
 Finally, in the Cloudflare Zero Trust dashboard, add a self-hosted **Access**
-application for `usher.example.com` with a policy that only admits you (the exact
-menu path shifts between dashboard revisions). Keep a usher password set as a
+application for `srcode.example.com` with a policy that only admits you (the exact
+menu path shifts between dashboard revisions). Keep an SR Code password set as a
 second layer behind Access.
 
 ### 2. Ephemeral tunnel (quick test only)
 
 No account or domain, but it gives a public, unauthenticated URL — so it leans
-entirely on your usher password. One command, alongside `usher serve`:
+entirely on your SR Code password. One command, alongside `srcode serve`:
 
 ```
 cloudflared tunnel --url http://localhost:7777   # prints a random trycloudflare.com URL
@@ -124,10 +124,10 @@ never traverses the web port, regardless of whether a password is set.
 
 ## Threat model
 
-usher's auth defends against:
+SR Code's auth defends against:
 
 - Other devices on your LAN or tailnet (the original motivation).
-- A compromised tailnet peer trying to talk to your usher.
+- A compromised tailnet peer trying to access your SR Code instance.
 - Accidental `--addr 0.0.0.0` exposure (the bind gate refuses to start without
   a password).
 - A neighboring container that shares your host's network namespace but not its
@@ -135,7 +135,7 @@ usher's auth defends against:
 
 It does **not** defend against code running as your own OS user. Such code can
 read `auth.json` + `secret` and forge a cookie, read your session jsonl
-directly, or just run `claude --resume <id>` itself — bypassing usher entirely.
+directly, or just run `claude --resume <id>` itself — bypassing SR Code entirely.
 The OS user account is the trust boundary; if you need more isolation, use a
 dedicated UID, container, or sandbox. This is the same posture as code-server,
 Jupyter, and most other single-user local web tools.

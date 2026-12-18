@@ -15,7 +15,7 @@ import (
 	"strings"
 )
 
-// runMCPStdio is the worker for `usher mcp-stdio`: a minimal, dependency-free
+// runMCPStdio is the worker for `srcode mcp-stdio`: a minimal, dependency-free
 // MCP server (newline-delimited JSON-RPC 2.0 over stdin/stdout) launched by the
 // backend as a child of a usher-spawned session, so it inherits USHER_HOOK_SOCK
 // — the managed-session marker. It exposes one tool, show_image, which only
@@ -43,7 +43,7 @@ func runMCPStdio(_ []string) error {
 	}
 }
 
-// managed reports whether this is a usher-managed session (so we should expose
+// managed reports whether this is a SR Code-managed session (so we should expose
 // the tool). USHER_HOOK_SOCK is the existing managed-session marker.
 func mcpManaged() bool { return os.Getenv("USHER_HOOK_SOCK") != "" }
 

@@ -2,6 +2,7 @@ package agy
 
 import (
 	"context"
+	"errors"
 	"os/exec"
 	"regexp"
 	"sort"
@@ -12,7 +13,7 @@ import (
 	"github.com/nexustar/usher/internal/backend"
 )
 
-const catalogTTL = 24 * time.Hour
+const catalogTTL = 2 * time.Minute
 
 // ModelCatalog resolves Antigravity CLI's model roster from `agy models`.
 // agy prints identity variants (`gemini-4-hydrogen-high`, `-xhigh`, …), while
@@ -21,10 +22,10 @@ const catalogTTL = 24 * time.Hour
 type ModelCatalog struct {
 	Cmd string
 
-	mu           sync.Mutex
-	cached       []backend.Model
-	defaultModel string
-	cachedAt     time.Time
+	probeMu  sync.Mutex
+	mu       sync.Mutex
+	cached   []backend.Model
+	cachedAt time.Time
 }
 
 var agyVariantRE = regexp.MustCompile(`^(.*)-(none|low|medium|high|xhigh|max)$`)
@@ -106,41 +107,66 @@ func parseModelCatalog(out string) ([]backend.Model, string, string, bool) {
 	return models, defaultModel, defaultEffort, true
 }
 
-func (c *ModelCatalog) list(ctx context.Context) []backend.Model {
+// A startup probe can return a limited roster before account data is ready.
+// Only picker reads refresh it. Sending a turn can keep using the last
+// successful snapshot without waiting for a slow CLI probe.
+func (c *ModelCatalog) snapshot() ([]backend.Model, time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.cached != nil && time.Since(c.cachedAt) < catalogTTL {
-		return c.cached
+	return c.cached, c.cachedAt
+}
+
+func (c *ModelCatalog) probe(ctx context.Context, since time.Time) ([]backend.Model, error) {
+	c.probeMu.Lock()
+	defer c.probeMu.Unlock()
+	cached, at := c.snapshot()
+	if at.After(since) {
+		return cached, nil
 	}
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(cctx, c.Cmd, "models").Output()
 	if err != nil {
-		return c.cached
+		return cached, err
 	}
-	models, def, _, ok := parseModelCatalog(string(out))
+	models, _, _, ok := parseModelCatalog(string(out))
 	if !ok {
-		return c.cached
+		return cached, errors.New("agy returned no models")
 	}
-	c.cached = models
-	c.defaultModel = def
-	c.cachedAt = time.Now()
-	return c.cached
+	c.mu.Lock()
+	c.cached, c.cachedAt = models, time.Now()
+	c.mu.Unlock()
+	return models, nil
+}
+
+func copyModels(models []backend.Model) []backend.Model {
+	out := append([]backend.Model(nil), models...)
+	for i := range out {
+		out[i].ThinkingLevels = append([]string(nil), out[i].ThinkingLevels...)
+	}
+	return out
 }
 
 func (c *ModelCatalog) Models(ctx context.Context) ([]backend.Model, error) {
-	var out []backend.Model
-	for _, m := range c.list(ctx) {
-		if m.ID != "" {
-			out = append(out, backend.Model{
-				ID:             m.ID,
-				DisplayName:    m.DisplayName,
-				DefaultEffort:  m.DefaultEffort,
-				ThinkingLevels: append([]string(nil), m.ThinkingLevels...),
-			})
-		}
+	models, err := c.probe(ctx, time.Now().Add(-catalogTTL))
+	if len(models) > 0 {
+		return copyModels(models), nil
 	}
-	return out, nil
+	return nil, err
+}
+
+// RefreshModels bypasses the startup cache for an explicit picker refresh.
+func (c *ModelCatalog) RefreshModels(ctx context.Context) ([]backend.Model, error) {
+	models, err := c.probe(ctx, time.Now())
+	return copyModels(models), err
+}
+
+func (c *ModelCatalog) list(ctx context.Context) []backend.Model {
+	models, _ := c.snapshot()
+	if len(models) == 0 {
+		models, _ = c.probe(ctx, time.Now().Add(-catalogTTL))
+	}
+	return models
 }
 
 func (c *ModelCatalog) ValidateModel(ctx context.Context, model string) error {
@@ -154,22 +180,16 @@ func (c *ModelCatalog) ValidateModel(ctx context.Context, model string) error {
 }
 
 func (c *ModelCatalog) DefaultModel(ctx context.Context) (string, error) {
-	c.list(ctx)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.defaultModel, nil
+	if models := c.list(ctx); len(models) > 0 {
+		return models[0].ID, nil
+	}
+	return "", nil
 }
 
 func (c *ModelCatalog) DefaultEffort(ctx context.Context, model string) (string, error) {
-	c.list(ctx)
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	base, _, _ := strings.Cut(model, "#")
-	if base == "" {
-		base = c.defaultModel
-	}
-	for _, m := range c.cached {
-		if m.ID == base {
+	for _, m := range c.list(ctx) {
+		if base == "" || m.ID == base {
 			return m.DefaultEffort, nil
 		}
 	}

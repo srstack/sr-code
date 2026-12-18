@@ -1,6 +1,12 @@
 package acp
 
-import "encoding/json"
+import (
+	"bytes"
+	"encoding/json"
+	"strings"
+
+	"github.com/nexustar/usher/internal/core"
+)
 
 // Update is one session/update notification. Fields are the union of the
 // update kinds usher consumes; SessionUpdate discriminates.
@@ -23,6 +29,9 @@ type Update struct {
 	Status     string          `json:"status"` // pending | in_progress | completed | failed
 	RawInput   json.RawMessage `json:"rawInput"`
 	RawOutput  json.RawMessage `json:"rawOutput"`
+
+	// Retained by adapters that combine several notifications before rendering.
+	RecordedEdits []core.ToolEdit `json:"-"`
 
 	// message chunks: assistant message id (agy uses "step-N").
 	MessageID string `json:"messageId"`
@@ -50,31 +59,51 @@ func (u *Update) Text() string {
 // Blocks are {type:"content", content:{type:"text",text}} (ACP standard);
 // a bare {text} block is also accepted.
 func (u *Update) ToolOutputText() string {
+	type content struct{ Type, Text string }
 	var blocks []struct {
-		Content *struct {
-			Text string `json:"text"`
-		} `json:"content"`
-		Text string `json:"text"`
+		Type, Text string
+		Content    *content
 	}
-	if json.Unmarshal(u.RawContent, &blocks) != nil {
-		return ""
-	}
+	_ = json.Unmarshal(u.RawContent, &blocks)
 	var parts []string
 	for _, b := range blocks {
-		if b.Content != nil && b.Content.Text != "" {
-			parts = append(parts, b.Content.Text)
-		} else if b.Text != "" {
-			parts = append(parts, b.Text)
+		kind, text := b.Type, b.Text
+		if b.Content != nil {
+			kind, text = b.Content.Type, b.Content.Text
+		}
+		switch {
+		case text != "":
+			parts = append(parts, text)
+		case kind == "image":
+			parts = append(parts, "[Image]")
+		case kind == "audio":
+			parts = append(parts, "[Audio]")
 		}
 	}
-	out := ""
-	for i, p := range parts {
-		if i > 0 {
-			out += "\n"
-		}
-		out += p
+	if len(parts) > 0 {
+		return strings.Join(parts, "\n")
 	}
-	return out
+	// Some agents only send rawOutput. Never stringify the whole payload,
+	// which may also contain binary data and private transport metadata.
+	var raw string
+	if json.Unmarshal(u.RawOutput, &raw) == nil {
+		return raw
+	}
+	var out struct{ Output, Text, Stdout, Stderr, Error string }
+	_ = json.Unmarshal(u.RawOutput, &out)
+	for _, v := range []string{out.Output, out.Text, out.Stdout} {
+		if v != "" {
+			parts = append(parts, v)
+			break
+		}
+	}
+	if out.Stderr != "" {
+		parts = append(parts, "[stderr]\n"+out.Stderr)
+	}
+	if out.Error != "" && u.Status == "failed" {
+		parts = append(parts, out.Error)
+	}
+	return strings.Join(parts, "\n")
 }
 
 // ContextUsagePct extracts kiro's _meta.kiro.contextUsage.usagePercentage
@@ -95,4 +124,65 @@ func (u Update) ContextUsagePct() float64 {
 		return m.Kiro.ContextUsage.UsagePercentage
 	}
 	return m.Kiro.UsagePercentage
+}
+
+// ToolEdits reads ACP diff blocks without flattening them into tool output.
+func (u Update) ToolEdits() []core.ToolEdit {
+	if len(u.RecordedEdits) > 0 {
+		return u.RecordedEdits
+	}
+	if !bytes.Contains(u.RawContent, []byte(`"newText"`)) {
+		return nil
+	}
+	var blocks []struct {
+		Type, Path       string
+		OldText, NewText *string
+	}
+	if json.Unmarshal(u.RawContent, &blocks) != nil {
+		return nil
+	}
+	var edits []core.ToolEdit
+	for _, b := range blocks {
+		if b.Type != "diff" || b.NewText == nil {
+			continue
+		}
+		if b.OldText != nil {
+			edits = append(edits, core.TextEdit(b.Path, *b.OldText, *b.NewText))
+		} else {
+			edits = append(edits, core.WrittenText(b.Path, *b.NewText))
+		}
+	}
+	return edits
+}
+
+// MergeTool retains the latest ACP snapshot across input, content and
+// status notifications for a single call. A final status can arrive alone.
+func (cur *Update) MergeTool(u Update) {
+	if edits := u.ToolEdits(); len(edits) > 0 {
+		cur.RecordedEdits = edits
+	}
+	if u.ToolCallID != "" {
+		cur.ToolCallID = u.ToolCallID
+	}
+	if u.Name != "" {
+		cur.Name = u.Name
+	}
+	if u.Title != "" {
+		cur.Title = u.Title
+	}
+	if u.Kind != "" {
+		cur.Kind = u.Kind
+	}
+	if u.Status != "" {
+		cur.Status = u.Status
+	}
+	if len(u.RawInput) > 0 {
+		cur.RawInput = append([]byte(nil), u.RawInput...)
+	}
+	if len(u.RawContent) > 0 && !bytes.Equal(u.RawContent, []byte("[]")) && !bytes.Equal(u.RawContent, []byte("null")) {
+		cur.RawContent = append([]byte(nil), u.RawContent...)
+	}
+	if len(u.RawOutput) > 0 && !bytes.Equal(u.RawOutput, []byte("null")) {
+		cur.RawOutput = append([]byte(nil), u.RawOutput...)
+	}
 }

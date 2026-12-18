@@ -291,6 +291,7 @@ func (r *APIRuntime) Start(ctx context.Context, req backend.StartRequest) (strin
 	if err := r.confirmModel(ctx, id, req.Model); err != nil {
 		return "", nil, err
 	}
+	req.PrepareSession(id)
 	ch, err := r.prompt(ctx, id, req.Prompt, req.Cwd, true)
 	if err != nil {
 		return "", nil, err
@@ -407,9 +408,9 @@ func (t *apiTurn) run(ctx context.Context, events <-chan sseEvent, unsubscribe f
 
 	// Surface question forms and permission requests to usher's UI while the
 	// turn runs; replies go back through the service API.
-	bridgeDone := make(chan struct{})
-	go t.bridgeFormsAndPermissions(ctx, bridgeDone)
-	defer close(bridgeDone)
+	bridgeCtx, stopBridge := context.WithCancel(ctx)
+	go t.bridgeFormsAndPermissions(bridgeCtx)
+	defer stopBridge()
 
 	// SSE is the live source; a slow poll of the session's execution state is
 	// the completion backstop for events lost to a hub reconnect.
@@ -424,7 +425,7 @@ func (t *apiTurn) run(ctx context.Context, events <-chan sseEvent, unsubscribe f
 			if !t.handleEvent(ctx, ev) {
 				return
 			}
-			if ev.Type == "session.execution.succeeded" || ev.Type == "session.execution.failed" {
+			if t.confirmCompletion(ctx, ev) {
 				t.finish(ctx)
 				return
 			}
@@ -439,8 +440,18 @@ func (t *apiTurn) run(ctx context.Context, events <-chan sseEvent, unsubscribe f
 	}
 }
 
-// settled polls the session for completion (backstop when the terminal
-// execution event was lost to an SSE reconnect). `outcome` is NOT usable: it
+// The hub routes by session, not execution. A late event from the last
+// prompt can reach the new subscriber. Check the same idle watermark used
+// by the poller, which will retry if the API hasn't caught up yet.
+func (t *apiTurn) confirmCompletion(ctx context.Context, ev sseEvent) bool {
+	switch ev.Type {
+	case "session.execution.succeeded", "session.execution.failed":
+		return t.settled(ctx)
+	}
+	return false
+}
+
+// settled polls the session for completion. `outcome` is NOT usable: it
 // keeps the previous turn's result while a new turn runs. `time.idle` is
 // re-stamped when the session goes idle, so a stamp newer than our prompt
 // means this turn has finished.
@@ -475,7 +486,8 @@ func (t *apiTurn) handleEvent(ctx context.Context, ev sseEvent) bool {
 			Text string `json:"text"`
 			URI  string `json:"uri"`
 		} `json:"content"` // tool success
-		Error *struct {
+		Metadata *toolMeta `json:"metadata"`
+		Error    *struct {
 			Message string `json:"message"`
 		} `json:"error"`
 		Tokens *tokenTotals `json:"tokens"`
@@ -499,7 +511,7 @@ func (t *apiTurn) handleEvent(ctx context.Context, ev sseEvent) bool {
 			return t.emit(ctx, backend.Event{Type: "assistant", Raw: raw})
 		}
 	case "session.tool.success", "session.tool.error":
-		st := &toolState{Status: "completed", Input: t.toolInputs[d.ID]}
+		st := &toolState{Status: "completed", Input: t.toolInputs[d.ID], Metadata: d.Metadata}
 		if ev.Type == "session.tool.error" {
 			st.Status = "error"
 		}
@@ -508,7 +520,11 @@ func (t *apiTurn) handleEvent(ctx context.Context, ev sseEvent) bool {
 			if c.Type == "text" && c.Text != "" {
 				outs = append(outs, c.Text)
 			} else if c.Type == "file" && c.URI != "" {
-				outs = append(outs, c.URI)
+				if strings.HasPrefix(c.URI, "data:") {
+					outs = append(outs, "[File]")
+				} else {
+					outs = append(outs, c.URI)
+				}
 			}
 		}
 		st.Output = strings.Join(outs, "\n")
@@ -616,29 +632,40 @@ type v2Permission struct {
 // bridgeFormsAndPermissions polls the session's pending forms and permission
 // requests and brokers them through usher's interaction UI (hook.Manager)
 // until ctx ends. Each request is answered exactly once via the reply API.
-func (t *apiTurn) bridgeFormsAndPermissions(ctx context.Context, done <-chan struct{}) {
+func (t *apiTurn) bridgeFormsAndPermissions(ctx context.Context) {
 	if t.rt.hooks == nil {
 		return
 	}
-	seen := map[string]bool{}
+	// The service can resolve another prompt outside this UI, including
+	// sibling permissions dismissed by a single rejection.
+	active := map[string]context.CancelFunc{}
 	poll := func() {
-		forms := t.listForms(ctx)
+		forms, formsOK := t.listForms(ctx)
+		perms, permsOK := t.listPermissions(ctx)
+		present := map[string]bool{}
 		for _, f := range forms {
 			key := "form:" + f.ID
-			if seen[key] {
-				continue
+			present[key] = true
+			if active[key] == nil {
+				child, cancel := context.WithCancel(ctx)
+				active[key] = cancel
+				go t.answerForm(child, f)
 			}
-			seen[key] = true
-			go t.answerForm(ctx, f)
 		}
-		perms := t.listPermissions(ctx)
 		for _, p := range perms {
 			key := "perm:" + p.ID
-			if seen[key] {
-				continue
+			present[key] = true
+			if active[key] == nil {
+				child, cancel := context.WithCancel(ctx)
+				active[key] = cancel
+				go t.answerPermission(child, p)
 			}
-			seen[key] = true
-			go t.answerPermission(ctx, p)
+		}
+		for key, cancel := range active {
+			if !present[key] && ((strings.HasPrefix(key, "form:") && formsOK) || (strings.HasPrefix(key, "perm:") && permsOK)) {
+				cancel()
+				delete(active, key)
+			}
 		}
 	}
 	poll()
@@ -650,30 +677,28 @@ func (t *apiTurn) bridgeFormsAndPermissions(ctx context.Context, done <-chan str
 			poll()
 		case <-ctx.Done():
 			return
-		case <-done:
-			return
 		}
 	}
 }
 
-func (t *apiTurn) listForms(ctx context.Context) []v2Form {
+func (t *apiTurn) listForms(ctx context.Context) ([]v2Form, bool) {
 	var resp struct {
 		Data []v2Form `json:"data"`
 	}
 	if err := apiGetJSON(ctx, t.rt.cmd, "/api/session/"+t.id+"/form", &resp); err != nil {
-		return nil
+		return nil, false
 	}
-	return resp.Data
+	return resp.Data, true
 }
 
-func (t *apiTurn) listPermissions(ctx context.Context) []v2Permission {
+func (t *apiTurn) listPermissions(ctx context.Context) ([]v2Permission, bool) {
 	var resp struct {
 		Data []v2Permission `json:"data"`
 	}
 	if err := apiGetJSON(ctx, t.rt.cmd, "/api/session/"+t.id+"/permission", &resp); err != nil {
-		return nil
+		return nil, false
 	}
-	return resp.Data
+	return resp.Data, true
 }
 
 // answerForm surfaces a form as an AskUserQuestion-shaped pending interaction
@@ -684,6 +709,8 @@ func (t *apiTurn) answerForm(ctx context.Context, f v2Form) {
 	for _, fld := range f.Fields {
 		q := map[string]any{
 			"question":    fld.Title,
+			"id":          fld.Key,
+			"custom":      fld.Custom || len(fld.Options) == 0,
 			"header":      f.Title,
 			"multiSelect": fld.Type == "multiselect",
 		}
@@ -692,7 +719,11 @@ func (t *apiTurn) answerForm(ctx context.Context, f v2Form) {
 		}
 		var opts []map[string]any
 		for _, o := range fld.Options {
-			opts = append(opts, map[string]any{"label": o.Label, "description": o.Description})
+			label := o.Label
+			if label == "" {
+				label = o.Value
+			}
+			opts = append(opts, map[string]any{"label": label, "value": o.Value, "description": o.Description})
 		}
 		q["options"] = opts
 		questions = append(questions, q)
@@ -717,6 +748,14 @@ func (t *apiTurn) answerForm(ctx context.Context, f v2Form) {
 	}
 	answer := map[string]any{}
 	for _, fld := range f.Fields {
+		if values := resp.Values[fld.Key]; len(values) > 0 {
+			if fld.Type == "multiselect" {
+				answer[fld.Key] = values
+			} else {
+				answer[fld.Key] = values[0]
+			}
+			continue
+		}
 		label := resp.Answers[fld.Title]
 		if label == "" {
 			label = resp.Answers[fld.Title+" — "+fld.Description]

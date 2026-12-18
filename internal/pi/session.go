@@ -167,6 +167,8 @@ func contentText(raw json.RawMessage) string {
 	for _, b := range blocks {
 		if b.Type == "text" && b.Text != "" {
 			out = append(out, b.Text)
+		} else if b.Type == "image" {
+			out = append(out, "[Image]")
 		}
 	}
 	return strings.Join(out, "\n")

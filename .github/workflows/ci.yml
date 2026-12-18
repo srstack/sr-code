@@ -21,6 +21,7 @@ jobs:
           node-version: '24'
           cache: pnpm
           cache-dependency-path: frontend/pnpm-lock.yaml
-      - run: make frontend
+      - run: make build
+      - run: ./srcode --version
       - run: go vet ./...
       - run: go test ./...

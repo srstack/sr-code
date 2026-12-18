@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// hookRetryInterval is how long `usher hook` waits between reconnect attempts
+// hookRetryInterval is how long `srcode hook` waits between reconnect attempts
 // while the usher server is unreachable (e.g. mid-restart).
 const hookRetryInterval = time.Second
 
@@ -19,7 +19,7 @@ const hookRetryInterval = time.Second
 // fail open. (A connected request waits unbounded for a human — see runHook.)
 const hookConnectTimeout = 60 * time.Second
 
-// runHook is the worker for `usher hook <event>`: it reads the payload from
+// runHook is the worker for `srcode hook <event>`: it reads the payload from
 // stdin, POSTs it to the usher server over its Unix socket, and writes the
 // JSON decision to stdout.
 //
@@ -33,13 +33,13 @@ const hookConnectTimeout = 60 * time.Second
 // unbounded — usher holds the request until a human answers in the UI.
 func runHook(args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: usher hook <event-name>")
+		return fmt.Errorf("usage: srcode hook <event-name>")
 	}
 	event := args[0]
 
 	sockPath := os.Getenv("USHER_HOOK_SOCK")
 	if sockPath == "" {
-		// Not a usher-managed session — fail open at once. Be explicit for a
+		// Not a SR Code-managed session — fail open at once. Be explicit for a
 		// stale PermissionRequest registration so both backends continue to
 		// their native approval path.
 		if continueLegacyPermissionLocally(event, sockPath) {
@@ -82,7 +82,7 @@ func runHook(args []string) error {
 		if err != nil {
 			// usher down / restarting → retry until we give up, then fail open.
 			if time.Now().After(deadline) {
-				fmt.Fprintln(os.Stderr, "usher hook: server unreachable for", hookConnectTimeout, "- failing open")
+				fmt.Fprintln(os.Stderr, "srcode hook: server unreachable for", hookConnectTimeout, "- failing open")
 				fmt.Println("{}")
 				return nil
 			}
@@ -94,7 +94,7 @@ func runHook(args []string) error {
 		if resp.StatusCode >= 400 {
 			// Reachable but declined (shouldn't happen for an env-tagged
 			// session) → fail open.
-			fmt.Fprintln(os.Stderr, "usher hook: server returned", resp.StatusCode, ":", strings.TrimSpace(string(out)))
+			fmt.Fprintln(os.Stderr, "srcode hook: server returned", resp.StatusCode, ":", strings.TrimSpace(string(out)))
 			fmt.Println("{}")
 			return nil
 		}

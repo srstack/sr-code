@@ -86,6 +86,7 @@ type payload struct {
 	ToolCallID string          `json:"toolCallId"`
 	ToolName   string          `json:"toolName"`
 	Args       json.RawMessage `json:"args"`
+	ToolEdits  []core.ToolEdit `json:"toolEdits"`
 	Title      string          `json:"title"`
 	Success    *bool           `json:"success"`
 }
@@ -159,6 +160,10 @@ func (a *Assembler) FeedLineParts(raw []byte) ([]core.Turn, []*core.TurnPart) {
 			ToolTarget: toolTarget(p.Args),
 			Time:       e.Timestamp,
 		}
+		part.RecordToolInput(p.Args)
+		if len(p.ToolEdits) > 0 {
+			part.ToolEdits = p.ToolEdits
+		}
 		a.cur.Parts = append(a.cur.Parts, part)
 		a.cur.Touch(e.Timestamp)
 		return nil, []*core.TurnPart{&part}
@@ -170,13 +175,19 @@ func (a *Assembler) FeedLineParts(raw []byte) ([]core.Turn, []*core.TurnPart) {
 		}
 		for i := len(a.cur.Parts) - 1; i >= 0; i-- {
 			if a.cur.Parts[i].ToolUseID == p.ToolCallID {
+				if len(p.ToolEdits) > 0 {
+					a.cur.Parts[i].ToolEdits = p.ToolEdits
+				}
+				a.cur.Parts[i].Failed = p.Success != nil && !*p.Success
+				a.cur.Parts[i].DurationMs = max(0, e.Timestamp.Sub(a.cur.Parts[i].Time).Milliseconds())
+				a.cur.Parts[i].ToolFenced = terminalOutputTool(a.cur.Parts[i].ToolName)
 				a.cur.Parts[i].Content = renderToolResult(a.cur.Parts[i].ToolName, content)
 				part := a.cur.Parts[i]
 				a.cur.Touch(e.Timestamp)
 				return nil, []*core.TurnPart{&part}
 			}
 		}
-		part := core.TurnPart{Type: "tool", Content: renderToolResult(p.ToolName, content), ToolName: p.ToolName, ToolUseID: p.ToolCallID, Time: e.Timestamp}
+		part := core.TurnPart{Type: "tool", ToolFenced: terminalOutputTool(p.ToolName), Content: renderToolResult(p.ToolName, content), ToolName: p.ToolName, ToolUseID: p.ToolCallID, Time: e.Timestamp, Failed: p.Success != nil && !*p.Success}
 		a.cur.Parts = append(a.cur.Parts, part)
 		a.cur.Touch(e.Timestamp)
 		return nil, []*core.TurnPart{&part}
@@ -219,9 +230,9 @@ func toolTarget(args json.RawMessage) string {
 // renderToolResult fences terminal-style output before shared Markdown rendering.
 func renderToolResult(name, body string) string {
 	if body == "" || !terminalOutputTool(name) {
-		return body
+		return core.ToolOutput(body)
 	}
-	return fence(clampBody(body))
+	return fence(core.ToolOutput(body))
 }
 
 func terminalOutputTool(name string) bool {
@@ -247,16 +258,4 @@ func fence(body string) string {
 	}
 	ticks := strings.Repeat("`", max(3, longest+1))
 	return ticks + "\n" + body + "\n" + ticks
-}
-
-func clampBody(s string) string {
-	const maxBytes = 32 * 1024
-	const maxLines = 400
-	if len(s) > maxBytes {
-		s = s[:maxBytes] + "\n… (truncated)"
-	}
-	if lines := strings.Split(s, "\n"); len(lines) > maxLines {
-		s = strings.Join(append(lines[:maxLines], "… (truncated)"), "\n")
-	}
-	return s
 }

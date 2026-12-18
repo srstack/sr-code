@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -453,9 +454,10 @@ func (a *Assembler) addUsage(payload json.RawMessage) {
 
 func (a *Assembler) appendTool(ts time.Time, name, target, body string) *core.TurnPart {
 	a.ensureTurn(ts)
-	tp := core.TurnPart{Type: "tool", ToolName: name, ToolTarget: target}
+	tp := core.TurnPart{Type: "tool", ToolName: name, ToolTarget: target, Time: ts, Content: "(no output)"}
 	if body != "" {
-		tp.Content = fence(clampBody(body))
+		tp.Content = fence(core.ToolOutput(body))
+		tp.ToolFenced = true
 	}
 	a.cur.Parts = append(a.cur.Parts, tp)
 	return &a.cur.Parts[len(a.cur.Parts)-1]
@@ -482,29 +484,33 @@ func (a *Assembler) patchApplyPart(l line) *core.TurnPart {
 	var out strings.Builder
 	var edits []core.ToolEdit
 	for _, path := range paths {
-		d := clampBody(p.Changes[path].UnifiedDiff)
-		edits = append(edits, core.ToolEdit{Path: path, Patch: d})
+		change := core.RecordedPatch(path, p.Changes[path].UnifiedDiff)
+		edits = append(edits, change)
+		d := change.Patch
 		if d != "" {
 			out.WriteString(fenceLang("diff", d))
 			out.WriteByte('\n')
 		}
 	}
 	if p.Stdout != "" {
-		out.WriteString(fence(clampBody(p.Stdout)))
+		out.WriteString(fence(core.ToolOutput(p.Stdout)))
 		out.WriteByte('\n')
 	}
 	if p.Stderr != "" {
-		out.WriteString(fence(clampBody(p.Stderr)))
+		out.WriteString(fence(core.ToolOutput("[stderr]\n" + p.Stderr)))
 		out.WriteByte('\n')
 	}
 	body := strings.TrimRight(out.String(), "\n")
 	if body == "" && p.Status != "" {
-		body = fence(clampBody(p.Status))
+		body = fence(core.ToolOutput(p.Status))
 	}
 	// Keep the fenced rendering for transcript clients, and preserve path
 	// boundaries even for names containing commas or edits without a diff.
 	part := a.appendTool(l.Timestamp, "Edit", strings.Join(paths, ", "), "")
-	part.Content = body
+	if body != "" {
+		part.Content = body
+		part.ToolFenced = true
+	}
 	part.Failed = (p.Success != nil && !*p.Success) || p.Status == "failed"
 	part.ToolEdits = edits
 	return part
@@ -517,16 +523,28 @@ func (a *Assembler) execCommandPart(l line) *core.TurnPart {
 		Stdout           string   `json:"stdout"`
 		Stderr           string   `json:"stderr"`
 		ExitCode         *int     `json:"exit_code"`
+		Cwd              string   `json:"cwd"`
 	}
 	if json.Unmarshal(l.Payload, &p) != nil {
 		return nil
 	}
 	body := p.AggregatedOutput
 	if body == "" {
-		body = strings.TrimSpace(p.Stdout + "\n" + p.Stderr)
+		body = p.Stdout
+		if p.Stderr != "" {
+			if body != "" && !strings.HasSuffix(body, "\n") {
+				body += "\n"
+			}
+			body += "[stderr]\n" + p.Stderr
+		}
 	}
 	part := a.appendTool(l.Timestamp, "Shell", strings.Join(p.Command, " "), body)
-	part.Failed = p.ExitCode != nil && *p.ExitCode != 0
+	if p.Cwd != "" {
+		part.ToolDetail = "In " + p.Cwd
+	}
+	if p.ExitCode != nil {
+		part.RecordExit(*p.ExitCode)
+	}
 	return part
 }
 
@@ -563,7 +581,28 @@ func (a *Assembler) imageGenerationPart(l line) *core.TurnPart {
 	if p.RevisedPrompt != "" {
 		body = strings.TrimSpace(body + "\n" + p.RevisedPrompt)
 	}
-	return a.appendTool(l.Timestamp, "ImageGeneration", p.SavedPath, body)
+	part := a.appendTool(l.Timestamp, "ImageGeneration", p.SavedPath, body)
+	part.Failed = p.Status == "failed"
+	return part
+}
+
+// Project only the displayable part of a tool block. Binary payloads can
+// be large and should never end up as base64 text in the transcript.
+type outputBlock struct{ Type, Text string }
+
+func outputTexts(blocks []outputBlock) []string {
+	var texts []string
+	for _, b := range blocks {
+		switch {
+		case b.Text != "":
+			texts = append(texts, b.Text)
+		case b.Type == "input_image" || b.Type == "image":
+			texts = append(texts, "[Image]")
+		case b.Type == "audio":
+			texts = append(texts, "[Audio]")
+		}
+	}
+	return texts
 }
 
 func (a *Assembler) dynamicToolPart(l line) *core.TurnPart {
@@ -571,11 +610,8 @@ func (a *Assembler) dynamicToolPart(l line) *core.TurnPart {
 		Namespace    string                     `json:"namespace"`
 		Tool         string                     `json:"tool"`
 		Arguments    map[string]json.RawMessage `json:"arguments"`
-		ContentItems []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content_items"`
-		Error string `json:"error"`
+		ContentItems []outputBlock              `json:"content_items"`
+		Error        string                     `json:"error"`
 	}
 	if json.Unmarshal(l.Payload, &p) != nil || p.Tool == "" {
 		return nil
@@ -584,16 +620,13 @@ func (a *Assembler) dynamicToolPart(l line) *core.TurnPart {
 	if p.Namespace != "" {
 		name = p.Namespace + "__" + name
 	}
-	var body []string
-	for _, item := range p.ContentItems {
-		if item.Text != "" {
-			body = append(body, item.Text)
-		}
-	}
+	body := outputTexts(p.ContentItems)
 	if p.Error != "" {
 		body = append(body, p.Error)
 	}
-	return a.appendTool(l.Timestamp, name, toolTargetMap(p.Arguments), strings.Join(body, "\n"))
+	part := a.appendTool(l.Timestamp, name, toolTargetMap(p.Arguments), strings.Join(body, "\n"))
+	part.Failed = p.Error != ""
+	return part
 }
 
 func (a *Assembler) mcpToolPart(l line) *core.TurnPart {
@@ -605,11 +638,10 @@ func (a *Assembler) mcpToolPart(l line) *core.TurnPart {
 			Arguments map[string]json.RawMessage `json:"arguments"`
 		} `json:"invocation"`
 		Result struct {
-			OK *struct {
-				Content []struct {
-					Type string `json:"type"`
-					Text string `json:"text"`
-				} `json:"content"`
+			Err json.RawMessage `json:"Err"`
+			OK  *struct {
+				IsError bool          `json:"isError"`
+				Content []outputBlock `json:"content"`
 			} `json:"Ok"`
 		} `json:"result"`
 	}
@@ -619,32 +651,34 @@ func (a *Assembler) mcpToolPart(l line) *core.TurnPart {
 	if !a.markMCP(p.CallID) {
 		return nil
 	}
-	name := p.Invocation.Tool
-	if p.Invocation.Server != "" {
-		name = "mcp__" + p.Invocation.Server + "__" + name
-	}
-	target := toolTargetMap(p.Invocation.Arguments)
 	var texts []string
 	if p.Result.OK != nil {
-		for _, c := range p.Result.OK.Content {
-			if c.Type == "text" && c.Text != "" {
-				texts = append(texts, c.Text)
-			}
+		texts = outputTexts(p.Result.OK.Content)
+	}
+	failed := len(p.Result.Err) > 0 && string(p.Result.Err) != "null"
+	if failed {
+		var msg string
+		if json.Unmarshal(p.Result.Err, &msg) != nil {
+			var err struct{ Message string }
+			_ = json.Unmarshal(p.Result.Err, &err)
+			msg = err.Message
+		}
+		if msg != "" {
+			texts = append(texts, msg)
 		}
 	}
-	a.ensureTurn(l.Timestamp)
-	tp := core.TurnPart{Type: "tool", ToolName: name, ToolTarget: target}
-	if len(texts) > 0 {
-		tp.Content = fence(clampBody(strings.Join(texts, "\n")))
-	}
-	a.cur.Parts = append(a.cur.Parts, tp)
-	return &tp
+	part := a.appendMCPPart(l.Timestamp, p.Invocation.Server, p.Invocation.Tool, p.Invocation.Arguments, texts)
+	part.Failed = failed || p.Result.OK != nil && p.Result.OK.IsError
+	return part
 }
 
 // completedItem is the item payload of an event_msg item_completed line.
 type completedItem struct {
-	Type    string `json:"type"`
-	Content []struct {
+	ID        string               `json:"id"`
+	Delivery  string               `json:"delivery"`
+	Questions []core.AsyncQuestion `json:"questions"`
+	Type      string               `json:"type"`
+	Content   []struct {
 		Text string `json:"text"`
 	} `json:"content"`
 }
@@ -671,7 +705,8 @@ func (it completedItem) text() string {
 // already renders and is ignored.
 func (a *Assembler) completedItemPart(l line) (completed []core.Turn, part *core.TurnPart) {
 	var p struct {
-		Item completedItem `json:"item"`
+		Item   completedItem `json:"item"`
+		TurnID string        `json:"turn_id"`
 	}
 	if err := json.Unmarshal(l.Payload, &p); err != nil {
 		return nil, nil
@@ -690,15 +725,30 @@ func (a *Assembler) completedItemPart(l line) (completed []core.Turn, part *core
 			})
 		}
 		return completed, nil
-	case "AgentMessage":
+	case "AgentMessage", "agentMessage":
 		text := p.Item.text()
-		if text == "" {
+		// The function result only acknowledges delivery. The user can
+		// answer separately, even after the current turn finishes.
+		part := core.TurnPart{Type: "text", Content: text}
+		if p.Item.Delivery == "async" && p.Item.ID != "" && len(p.Item.Questions) > 0 {
+			part.QuestionID, part.QuestionTurn, part.Questions = p.Item.ID, p.TurnID, p.Item.Questions
+			if text == "" {
+				var lines []string
+				for _, q := range part.Questions {
+					lines = append(lines, q.Title)
+					for _, option := range q.Options {
+						lines = append(lines, "- "+option)
+					}
+				}
+				part.Content = strings.TrimSpace(strings.Join(lines, "\n"))
+			}
+		}
+		if part.Content == "" {
 			return nil, nil
 		}
 		a.ensureTurn(l.Timestamp)
-		tp := core.TurnPart{Type: "text", Content: text}
-		a.cur.Parts = append(a.cur.Parts, tp)
-		return nil, &tp
+		a.cur.Parts = append(a.cur.Parts, part)
+		return nil, &part
 	case "ContextCompaction":
 		if t := a.Flush(); t != nil {
 			completed = append(completed, *t)
@@ -722,10 +772,8 @@ func (a *Assembler) completedMCPToolPart(l line) *core.TurnPart {
 			Tool      string                     `json:"tool"`
 			Arguments map[string]json.RawMessage `json:"arguments"`
 			Result    *struct {
-				Content []struct {
-					Type string `json:"type"`
-					Text string `json:"text"`
-				} `json:"content"`
+				IsError bool          `json:"isError"`
+				Content []outputBlock `json:"content"`
 			} `json:"result"`
 			Error *struct {
 				Message string `json:"message"`
@@ -740,16 +788,14 @@ func (a *Assembler) completedMCPToolPart(l line) *core.TurnPart {
 	}
 	var texts []string
 	if p.Item.Result != nil {
-		for _, c := range p.Item.Result.Content {
-			if c.Type == "text" && c.Text != "" {
-				texts = append(texts, c.Text)
-			}
-		}
+		texts = outputTexts(p.Item.Result.Content)
 	}
 	if p.Item.Error != nil && p.Item.Error.Message != "" {
 		texts = append(texts, p.Item.Error.Message)
 	}
-	return a.appendMCPPart(l.Timestamp, p.Item.Server, p.Item.Tool, p.Item.Arguments, texts)
+	part := a.appendMCPPart(l.Timestamp, p.Item.Server, p.Item.Tool, p.Item.Arguments, texts)
+	part.Failed = p.Item.Error != nil || p.Item.Result != nil && p.Item.Result.IsError
+	return part
 }
 
 func (a *Assembler) markMCP(callID string) bool {
@@ -768,13 +814,7 @@ func (a *Assembler) appendMCPPart(ts time.Time, server, tool string, arguments m
 	if server != "" {
 		name = "mcp__" + server + "__" + tool
 	}
-	a.ensureTurn(ts)
-	tp := core.TurnPart{Type: "tool", ToolName: name, ToolTarget: toolTargetMap(arguments)}
-	if len(texts) > 0 {
-		tp.Content = fence(clampBody(strings.Join(texts, "\n")))
-	}
-	a.cur.Parts = append(a.cur.Parts, tp)
-	return &tp
+	return a.appendTool(ts, name, toolTargetMap(arguments), strings.Join(texts, "\n"))
 }
 
 // feedResponseItem handles the model-item stream. Only tool calls/outputs are
@@ -818,33 +858,19 @@ func (a *Assembler) feedResponseItem(l line) (part *core.TurnPart) {
 		a.cur.Parts = append(a.cur.Parts, tp)
 		return &tp
 	case "function_call":
+		if p.Name == "request_user_input_async" {
+			a.pending[p.CallID] = toolStash{skip: true, partIndex: -1}
+			return nil
+		}
 		// Stand up an empty card immediately — long-running commands stay
 		// visible for their whole run instead of appearing at completion.
 		name := prettyToolName(p.Name)
 		target := toolTarget(p.Arguments)
 		a.ensureTurn(l.Timestamp)
-		tp := core.TurnPart{Type: "tool", ToolName: name, ToolTarget: target}
+		tp := core.TurnPart{Type: "tool", ToolName: name, ToolTarget: target, ToolUseID: p.CallID}
+		tp.RecordToolInput([]byte(p.Arguments))
 		a.cur.Parts = append(a.cur.Parts, tp)
 		a.pending[p.CallID] = toolStash{name: name, target: target, partIndex: len(a.cur.Parts) - 1}
-		return &tp
-	case "function_call_output":
-		stash := a.pending[p.CallID]
-		delete(a.pending, p.CallID)
-		if strings.HasPrefix(stash.name, "mcp__") && !a.markMCP(p.CallID) {
-			return nil
-		}
-		a.ensureTurn(l.Timestamp)
-		tp := core.TurnPart{
-			Type:       "tool",
-			Content:    renderOutput(p.Output),
-			ToolName:   stash.name,
-			ToolTarget: stash.target,
-		}
-		if stash.partIndex >= 0 && stash.partIndex < len(a.cur.Parts) {
-			a.cur.Parts[stash.partIndex] = tp // fill the placeholder in place
-			return &a.cur.Parts[stash.partIndex]
-		}
-		a.cur.Parts = append(a.cur.Parts, tp)
 		return &tp
 	case "custom_tool_call":
 		target := customExecTarget(p.Input)
@@ -857,32 +883,27 @@ func (a *Assembler) feedResponseItem(l line) (part *core.TurnPart) {
 			return nil
 		}
 		a.ensureTurn(l.Timestamp)
-		tp := core.TurnPart{Type: "tool", ToolName: name, ToolTarget: target}
+		tp := core.TurnPart{Type: "tool", ToolName: name, ToolTarget: target, ToolUseID: p.CallID}
 		a.cur.Parts = append(a.cur.Parts, tp)
 		a.pending[p.CallID] = toolStash{name: name, target: target, partIndex: len(a.cur.Parts) - 1}
 		return &tp
-	case "custom_tool_call_output":
-		stash, ok := a.pending[p.CallID]
+	case "function_call_output", "custom_tool_call_output":
+		stash, known := a.pending[p.CallID]
 		delete(a.pending, p.CallID)
-		if !ok || stash.skip {
+		if stash.skip || (!known && p.Type == "custom_tool_call_output") {
+			return nil
+		}
+		if strings.HasPrefix(stash.name, "mcp__") && !a.markMCP(p.CallID) {
 			return nil
 		}
 		a.ensureTurn(l.Timestamp)
-		body := renderOutputBody(p.Output)
-		content := ""
-		if body != "" {
-			content = fence(clampBody(body))
+		if known && stash.partIndex >= 0 && stash.partIndex < len(a.cur.Parts) {
+			part := &a.cur.Parts[stash.partIndex]
+			recordOutput(part, p.Output)
+			return part
 		}
-		tp := core.TurnPart{
-			Type:       "tool",
-			Content:    content,
-			ToolName:   stash.name,
-			ToolTarget: stash.target,
-		}
-		if stash.partIndex >= 0 && stash.partIndex < len(a.cur.Parts) {
-			a.cur.Parts[stash.partIndex] = tp
-			return &a.cur.Parts[stash.partIndex]
-		}
+		tp := core.TurnPart{Type: "tool", ToolUseID: p.CallID, ToolName: stash.name, ToolTarget: stash.target}
+		recordOutput(&tp, p.Output)
 		a.cur.Parts = append(a.cur.Parts, tp)
 		return &tp
 	}
@@ -971,31 +992,34 @@ func toolTargetMap(m map[string]json.RawMessage) string {
 	return ""
 }
 
-// stripCommandEnvelope removes the metadata wrapper Codex puts around
-// function_call_output text (Command:/Chunk ID:/Wall time:/Process exited/
-// Original token count:/Output:), keeping only the command's real output.
-func stripCommandEnvelope(s string) string {
-	if !strings.HasPrefix(s, "Command: ") {
-		return s
+// The command envelope is metadata. Never infer a failure from a log line
+// in the body, even when a command prints another tool's output.
+func recordOutput(part *core.TurnPart, output json.RawMessage) {
+	body := renderOutputBody(output)
+	if header, rest, ok := strings.Cut(body, "\nOutput:\n"); ok && (strings.HasPrefix(header, "Command: ") || strings.HasPrefix(header, "Chunk ID: ") || strings.HasPrefix(header, "Wall time: ")) {
+		for _, line := range strings.Split(header, "\n") {
+			if value, ok := strings.CutPrefix(line, "Process exited with code "); ok {
+				if code, err := strconv.Atoi(strings.TrimSpace(value)); err == nil {
+					part.RecordExit(code)
+				}
+			} else if value, ok := strings.CutPrefix(line, "Wall time: "); ok {
+				if d, err := time.ParseDuration(strings.TrimSuffix(value, " seconds") + "s"); err == nil && d > 0 {
+					part.DurationMs = d.Milliseconds()
+				}
+			} else if strings.HasPrefix(line, "Process running with session ID ") {
+				if part.ToolDetail != "" {
+					part.ToolDetail += " · "
+				}
+				part.ToolDetail += line
+			}
+		}
+		body = rest
 	}
-	idx := strings.Index(s, "\nOutput:\n")
-	if idx < 0 {
-		return s
+	part.Content = "(no output)"
+	if body != "" {
+		part.ToolFenced = true
+		part.Content = fence(core.ToolOutput(body))
 	}
-	return s[idx+len("\nOutput:\n"):]
-}
-
-// renderOutput renders a function_call_output's output (a JSON string for the
-// shapes seen so far) into a fenced block, clamped.
-func renderOutput(output json.RawMessage) string {
-	if len(output) == 0 {
-		return ""
-	}
-	var s string
-	if err := json.Unmarshal(output, &s); err == nil {
-		return fence(clampBody(stripCommandEnvelope(s)))
-	}
-	return fence(clampBody(string(output)))
 }
 
 func renderOutputBody(output json.RawMessage) string {
@@ -1004,18 +1028,12 @@ func renderOutputBody(output json.RawMessage) string {
 	}
 	var s string
 	if json.Unmarshal(output, &s) == nil {
-		return stripCommandEnvelope(s)
+		return s
 	}
-	var items []struct{ Type, Text string }
+	var items []outputBlock
 	if json.Unmarshal(output, &items) == nil {
-		var texts []string
-		for _, item := range items {
-			if item.Text != "" {
-				texts = append(texts, item.Text)
-			}
-		}
-		if len(texts) > 0 {
-			return stripCommandEnvelope(strings.Join(texts, "\n"))
+		if texts := outputTexts(items); len(texts) > 0 {
+			return strings.Join(texts, "\n")
 		}
 	}
 	return string(output)
@@ -1153,17 +1171,4 @@ func fenceLang(lang, body string) string {
 	}
 	ticks := strings.Repeat("`", max(3, longest+1))
 	return ticks + lang + "\n" + body + "\n" + ticks
-}
-
-// clampBody caps a tool body so one huge output cannot bloat the transcript.
-func clampBody(s string) string {
-	const maxBytes = 32 * 1024
-	const maxLines = 400
-	if len(s) > maxBytes {
-		s = s[:maxBytes] + "\n… (truncated)"
-	}
-	if lines := strings.Split(s, "\n"); len(lines) > maxLines {
-		s = strings.Join(append(lines[:maxLines], "… (truncated)"), "\n")
-	}
-	return s
 }

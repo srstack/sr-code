@@ -60,10 +60,32 @@ export function makeDropdown(opts) {
   };
 
   const allowCustom = () => typeof opts.allowCustom === 'function' ? opts.allowCustom() : opts.allowCustom;
+  let refreshing = false;
+  let refreshFailed = false;
+  const refreshLabel = () => refreshing ? 'Refreshing…' : refreshFailed ? 'Refresh failed · Retry' : 'Refresh models';
+  const refresh = async force => {
+    if (!opts.refresh || refreshing) return;
+    refreshing = true;
+    refreshFailed = false;
+    const update = () => {
+      const button = pop.querySelector('.dropdown-refresh');
+      if (button) {
+        button.disabled = refreshing;
+        button.textContent = refreshLabel();
+      }
+    };
+    update();
+    try { await opts.refresh(force); }
+    catch { refreshFailed = true; }
+    finally { refreshing = false; update(); }
+  };
 
   const renderPop = () => {
     const items = filtered();
     const rows = [];
+    if (opts.refresh && (!opts.canRefresh || opts.canRefresh())) {
+      rows.push(`<button type="button" class="dropdown-refresh" ${refreshing ? 'disabled' : ''}>${refreshLabel()}</button>`);
+    }
     if (opts.filterable !== false && (allowCustom() || state.options.length > 6)) {
       const hint = allowCustom() ? 'Find or enter a model' : 'Filter options';
       rows.push(`<input class="dropdown-filter" type="text" aria-label="${hint}" placeholder="${hint}…" value="${escapeHtml(state.filter)}">`);
@@ -89,6 +111,7 @@ export function makeDropdown(opts) {
       }
     }
     pop.innerHTML = rows.join('');
+    pop.querySelector('.dropdown-refresh')?.addEventListener('click', () => refresh(true));
     const filterEl = pop.querySelector('.dropdown-filter');
     if (filterEl) {
       filterEl.addEventListener('input', () => {
@@ -109,6 +132,7 @@ export function makeDropdown(opts) {
 
   const onPopKey = (e) => {
     if (!state.open || e.isComposing) return;
+    if (e.target.closest('.dropdown-refresh') && (e.key === 'Enter' || e.key === ' ')) return;
     const items = filtered();
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
@@ -175,6 +199,7 @@ export function makeDropdown(opts) {
       render();
       renderPop();
       if (opts.boundary) fitMenu();
+      if (pop.querySelector('.dropdown-refresh')) refresh(false);
       document.addEventListener('click', onDocClick);
     },
     close() {
@@ -191,7 +216,7 @@ export function makeDropdown(opts) {
       const hit = (state.options || []).find(o => o.id === state.value);
       return (hit && hit.label) || state.value || '';
     },
-    setValue(v) { state.value = v; render(); },
+    setValue(v) { state.value = v; render(); if (state.open) renderPop(); },
     setOptions(options, keepValue) {
       state.options = options || [];
       if (!keepValue) {
@@ -201,7 +226,11 @@ export function makeDropdown(opts) {
         }
       }
       render();
-      if (state.open) renderPop();
+      if (state.open) {
+        state.highlight = -1;
+        renderPop();
+        if (opts.boundary) fitMenu();
+      }
     },
   };
 

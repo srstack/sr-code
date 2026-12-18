@@ -162,3 +162,36 @@ func TestUnavailableManager(t *testing.T) {
 		t.Fatalf("Open error = %v, want ErrUnavailable", err)
 	}
 }
+
+func TestParseFrame(t *testing.T) {
+	const body = "old\n1 2 3 4 5\n\x1b[32mprompt\x1b[0m\n\n\n"
+	f, err := parseFrame("6 1 1 3 0\n" + body)
+	if err != nil || f.History != "old\n1 2 3 4 5\n" || f.Screen != "\x1b[32mprompt\x1b[0m\n\n\n" ||
+		f.Cursor != (Cursor{X: 6, Y: 1, Visible: true}) {
+		t.Fatalf("frame = %+v, err = %v", f, err)
+	}
+	alt, err := parseFrame("0 0 0 3 1\n" + body)
+	if err != nil || alt.Screen != f.Screen || alt.History != "" || alt.Cursor.Visible {
+		t.Fatalf("alternate frame = %+v, err = %v", alt, err)
+	}
+	for _, bad := range []string{"not metadata", "0 0 1 2 0\nshort\n", "2 3 1 1 0\nrow\n"} {
+		if _, err := parseFrame(bad); err == nil {
+			t.Errorf("accepted invalid frame %q", bad)
+		}
+	}
+}
+
+func TestTypingAndClipboardDoNotSubmit(t *testing.T) {
+	f := &fakeRunner{session: true, windows: []string{"s"}}
+	m := testManager(f)
+	for _, paste := range []bool{false, true} {
+		const text = "one\n二"
+		if err := m.Type("s", text, paste); err != nil {
+			t.Fatal(err)
+		}
+		last := f.calls[len(f.calls)-1]
+		if f.calls[len(f.calls)-2].in != text || last.args[0] != "paste-buffer" || slices.Contains(last.args, "-p") != paste || slices.Contains(last.args, "Enter") {
+			t.Fatalf("paste=%v: unexpected tmux sequence %+v", paste, f.calls)
+		}
+	}
+}

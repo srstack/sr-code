@@ -1,10 +1,10 @@
 // usher SPA: markdown + turn rendering + appendChatMessage.
 
 import {
-  esc, renderMode, setRenderModeValue, renderPillMd, renderPillRaw,
-  isNearBottom, suppressAppendScroll, currentDetailId,
+  esc, splitPrompt, renderMode, setRenderModeValue, renderPillMd, renderPillRaw,
+  isNearBottom, suppressAppendScroll, currentDetailId, currentDraftKey,
 } from './state.js';
-import { readingPosition, restoreReadingPosition, updateTurnActivity } from './conversation.js';
+import { readingPosition, restoreReadingPosition, toolKind, updateTurnActivity } from './conversation.js';
 
 // renderMarkdown turns assistant/user content into safe HTML using the
 // vendored marked (GFM: tables, task lists, nested lists, strikethrough,
@@ -159,6 +159,40 @@ export function renderTranscriptBody(source, cssClass = 'content') {
   return `<div class="${cssClass}" data-raw="${escapeSource(source)}">${renderMarkdown(source)}</div>`;
 }
 
+export function uploadPreview(base, path) {
+  if (!base || !path || !/\.(png|jpe?g|gif|webp)$/i.test(path)) return '';
+  const [batch, name] = path.split('/').slice(-2);
+  return base + '/image?' + new URLSearchParams({batch, name});
+}
+
+// Resolve only managed uploads. Keep the agent's original text in data-raw
+// for matching the optimistic message with its later transcript echo.
+export function renderUserPrompt(source) {
+  const {text, files} = splitPrompt(source);
+  const body = text ? renderMarkdown(text) : '';
+  if (!files.length) return body;
+  const base = currentDetailId ? '/api/sessions/' + encodeURIComponent(currentDetailId)
+    : currentDraftKey?.startsWith('c:') ? '/api/mainchats/' + encodeURIComponent(currentDraftKey.slice(2)) : '';
+  const items = files.map(({path}) => {
+    const name = path.split('/').pop();
+    const label = `<span class="attach-chip"><span class="attach-name">${esc(name)}</span></span>`;
+    const src = esc(uploadPreview(base, path));
+    if (!src) return label;
+    return `<a class="prompt-image" href="${src}" target="_blank" rel="noopener">
+      <img loading="lazy" alt="${esc(name)}" src="${src}"></a>`;
+  });
+  return body + '<div class="prompt-files">' + items.join('') + '</div>';
+}
+
+document.addEventListener('error', event => {
+  const img = event.target;
+  if (!img.matches?.('.prompt-image img') || !img.parentNode) return;
+  const fallback = document.createElement('span');
+  fallback.className = 'attach-chip';
+  fallback.textContent = img.alt + ' · Preview unavailable';
+  img.parentNode.replaceWith(fallback);
+}, true);
+
 export async function copyText(source) {
   if (navigator.clipboard && window.isSecureContext) {
     try { await navigator.clipboard.writeText(source); return true; } catch {/* Plain-HTTP fallback below. */}
@@ -188,7 +222,8 @@ document.addEventListener('click', async event => {
 // because we don't tear down the SSE — only the in-place HTML changes.
 export function rerenderAllContent() {
   document.querySelectorAll('[data-raw]').forEach(el => {
-    el.innerHTML = renderMarkdown(el.dataset.raw);
+    el.innerHTML = el.matches('.chat-message.user > .content')
+      ? renderUserPrompt(el.dataset.raw) : renderMarkdown(el.dataset.raw);
   });
 }
 
@@ -286,13 +321,96 @@ function turnDuration(m) {
   return formatDuration(last - start);
 }
 
+// Native hunks have file coordinates. An old/new argument pair only
+// describes an excerpt, so show signs without inventing line numbers.
+function renderToolChanges(p, pending) {
+  let added = 0, removed = 0, output = p.content || '';
+  const files = [];
+  const edits = p.toolEdits || [];
+  for (const edit of edits) {
+    const patch = edit.patch || '';
+    if (!patch && edit.written == null) continue;
+    // Older transcript clients also receive native patches in Markdown.
+    // Only strip an exact matching block and preserve stdout/stderr.
+    const fence = output.match(/^(`{3,})diff\n/);
+    if (fence && patch) {
+      const block = fence[0] + patch + '\n' + fence[1];
+      if (output.startsWith(block)) output = output.slice(block.length).replace(/^\n/, '');
+    }
+    const excerpt = patch.startsWith('@@ Replacement @@');
+    const label = p.failed ? 'Attempted change' : pending ? 'Proposed change'
+      : !p.content ? 'Recorded input' : !patch ? 'Written content' : excerpt ? 'Replacement' : 'Changes';
+    const file = edits.length > 1 && edit.path ? ' · ' + esc(edit.path) : '';
+    let before, after;
+    const lines = [];
+    if (patch) {
+      for (const line of patch.split('\n')) {
+        if (line.startsWith('@@')) {
+          const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+          if (hunk) { before = Number(hunk[1]); after = Number(hunk[2]); }
+          if (!excerpt) lines.push(`<div class="change-hunk">${esc(line)}</div>`);
+          continue;
+        }
+        if (line.startsWith('\\') || !line) {
+          if (line) lines.push(`<div class="change-hunk">${esc(line)}</div>`);
+          continue;
+        }
+        const sign = line[0], add = sign === '+', del = sign === '-';
+        if (add) added++;
+        if (del) removed++;
+        const left = !add && before != null ? before++ : '';
+        const right = !del && after != null ? after++ : '';
+        const nums = before == null ? '' : `<span class="change-nums"><span>${left}</span> <span>${right}</span></span>`;
+        const text = add || del || sign === ' ' ? line.slice(1) : line;
+        lines.push(`<div class="change-line${add ? ' plus' : del ? ' minus' : ''}">${nums}<span class="change-mark">${add || del ? sign : ' '}</span><code>${escapeSource(text)}</code></div>`);
+      }
+    } else {
+      lines.push(`<pre><code>${escapeSource(edit.written) || '(empty file)'}</code></pre>`);
+    }
+    files.push(`<div class="change-heading">${label}${file}${edit.truncated ? ' · Partial preview' : ''}</div>` +
+      `<div class="change-lines" role="region" aria-label="${label}" tabindex="0">${lines.join('')}</div>`);
+  }
+  const counts = p.failed || edits.some(e => e.truncated) ? '' : (added ? `<span class="change-add">+${added}</span>` : '') +
+    (removed ? `<span class="change-del">−${removed}</span>` : '');
+  return { output, counts, html: files.join('') };
+}
+
+// Only unwrap fences added by a transcript adapter. Markdown, HTML and
+// nested fences printed by a tool are all literal output, even in MD mode.
+function toolOutputText(output, fenced) {
+  if (!fenced) return output;
+  const blocks = [];
+  let rest = output;
+  while (rest) {
+    const head = /^(`{3,})\n/.exec(rest);
+    if (!head) return output;
+    const end = rest.indexOf('\n' + head[1], head[0].length);
+    if (end < 0) return output;
+    blocks.push(rest.slice(head[0].length, end));
+    rest = rest.slice(end + head[1].length + 1).replace(/^\n/, '');
+  }
+  return blocks.join('\n');
+}
+
+function renderToolOutput(output, p, kind) {
+  if (output === '(no output)') return '<div class="tool-body">No output</div>';
+  const text = toolOutputText(output, p.toolFenced);
+  const lines = text.split('\n').length - Number(text.endsWith('\n'));
+  const label = { read: 'File content', search: 'Search results', command: 'Command output',
+    fetch: 'Web response', task: 'Task result' }[kind] || 'Output';
+  const size = text.includes('… (truncated) …') ? 'Partial output' : lines === 1 ? '1 line' : lines + ' lines';
+  return `<div class="tool-body code-block"><div class="code-head"><span>${label} · ${size}</span>` +
+    '<button class="code-copy" type="button" aria-label="Copy output">Copy</button></div>' +
+    `<pre tabindex="0"><code>${escapeSource(text)}</code></pre></div>`;
+}
+
 export function renderToolPart(p, live = false) {
   const name = p.toolName || 'tool';
-  const target = p.toolTarget || '';
+  const target = p.toolCommand || p.toolTarget || '';
   // show_image renders as an inline image (not a collapsible tool block). The
   // path travels only as an encodeURIComponent'd query param, so it can't break
   // out of the attribute; /image resolves+validates it against the session cwd.
-  if (target && currentDetailId && /(^|__)show_image$/.test(name)) {
+  if (!p.failed && target && currentDetailId && /(^|__)show_image$/.test(name)) {
     const src = '/api/sessions/' + encodeURIComponent(currentDetailId) +
       '/image?path=' + encodeURIComponent(target);
     const fname = target.split('/').pop() || 'image';
@@ -314,18 +432,21 @@ export function renderToolPart(p, live = false) {
     '<rect x="6" y="6" width="8" height="8" rx="1.5"/>' +
     '<path d="M4.5 10.5h-1a1.5 1.5 0 0 1-1.5-1.5V3.5A1.5 1.5 0 0 1 3.5 2h5.5A1.5 1.5 0 0 1 10.5 3.5v1"/>' +
     '</svg>';
-  const isShell = /^(shell|bash|local_shell|exec|execute)$/i.test(name);
+  const kind = toolKind(name);
+  const isShell = kind === 'command';
   const label = isShell && target ? '<span class="tool-prompt" aria-label="Shell">$</span>' : esc(name);
   const targetHtml = target ? ` <span class="tool-target" title="${esc(target)}">${esc(target)}</span>` : '';
   const copy = target ? `<button class="tool-copy" type="button" title="Copy target" aria-label="Copy target">${copyIcon}</button>` : '';
-  const dur = formatDuration(p.duration_ms);
+  const dur = formatDuration(p.duration_ms) || (p.duration_ms > 0 ? '<1s' : '');
   const pending = live && !p.content && !p.failed;
-  const status = p.failed ? 'Failed' : pending ? 'Running' : dur;
-  const suffix = status ? `<span class="tool-duration">${status}</span>` : '';
-  const bodyHtml = p.content
-    ? renderTranscriptBody(p.content, 'tool-body')
+  const changes = renderToolChanges(p, pending);
+  const status = pending ? 'Running' : [p.failed ? 'Failed' : '', dur].filter(Boolean).join(' · ');
+  const suffix = changes.counts + (status ? `<span class="tool-duration">${esc(status)}</span>` : '');
+  const detail = p.toolDetail ? `<div class="tool-detail">${esc(p.toolDetail)}</div>` : '';
+  const bodyHtml = detail + changes.html + (changes.output
+    ? renderToolOutput(changes.output, p, kind)
     : pending ? '<div class="tool-body tool-running"><span class="tool-running-dot"></span>running…</div>'
-      : '<div class="tool-body">No output recorded</div>';
+      : changes.html && p.content ? '' : '<div class="tool-body">No output recorded</div>');
   return `<details class="tool-details${pending ? ' running' : ''}${p.failed ? ' failed' : ''}"${openAttr}>` +
     `<summary><span class="tool-label">${label}${targetHtml}</span>${suffix}${copy}</summary>` +
     bodyHtml +
@@ -377,12 +498,22 @@ export function renderThinkingPart(p) {
     `</details>`;
 }
 
+export function renderTextPart(p) {
+  if (!p.question_id || !p.questions?.length) return renderTranscriptBody(p.content);
+  const first = p.questions[0].title;
+  const more = p.questions.length > 1 ? ' +' + (p.questions.length - 1) : '';
+  return `<details class="async-question" data-question-id="${esc(p.question_id)}" data-title="${esc(first)}">
+    <summary><strong>Question</strong> ${esc(first)}${more}</summary>
+    ${renderTranscriptBody(p.content)}
+  </details>`;
+}
+
 // renderAssistantParts renders the parts array of a grouped assistant turn.
 export function renderAssistantParts(parts) {
   return (parts || []).map(p => {
     if (p.type === 'tool') return renderToolPart(p);
     if (p.type === 'thinking') return renderThinkingPart(p);
-    return renderTranscriptBody(p.content);
+    return renderTextPart(p);
   }).join('');
 }
 
@@ -456,8 +587,17 @@ export function appendChatMessage(m) {
       `<summary>earlier conversation compressed${ts}</summary>` +
       renderTranscriptBody(m.content) +
       `</details>`;
+  } else if (role === 'user') {
+    if (m.content?.startsWith('Question: ')) {
+      const card = [...list.querySelectorAll('.async-question')].reverse()
+        .find(el => m.content.startsWith('Question: ' + el.dataset.title + '\nAnswer: '));
+      if (card) card.querySelector('strong').textContent = 'Answered';
+    }
+    div.innerHTML =
+      `<div class="role">${roleLabel}${ts}</div>` +
+      `<div class="content" data-raw="${escapeSource(m.content)}">${renderUserPrompt(m.content)}</div>`;
   } else {
-    // User, error, agent, relay, or streaming placeholder (flat content).
+    // Error, agent, relay, or streaming placeholder (flat content).
     div.innerHTML =
       `<div class="role"${modelAttr}>${roleLabel}${ts}</div>` +
       renderTranscriptBody(m.content);
@@ -542,16 +682,21 @@ function openLightbox(src) {
   if (!ov) {
     ov = document.createElement('div');
     ov.id = 'img-lightbox';
-    ov.innerHTML = '<img alt="">';
-    ov.addEventListener('click', () => ov.classList.remove('open'));
+    ov.innerHTML = '<img alt=""><button type="button" aria-label="Close image">×</button>';
+    ov.addEventListener('click', e => {
+      if (e.target.tagName === 'IMG') ov.classList.toggle('zoomed');
+      else ov.classList.remove('open');
+    });
     document.body.appendChild(ov);
   }
+  ov.classList.remove('zoomed');
   ov.querySelector('img').src = src;
   ov.classList.add('open');
+  ov.scrollTo(0, 0);
 }
 
 document.addEventListener('click', (e) => {
-  const a = e.target.closest('.tool-image a, .markdown-image a');
+  const a = e.target.closest('.tool-image a, .markdown-image a, a.prompt-image');
   if (!a) return;
   if (e.metaKey || e.ctrlKey || e.shiftKey) return; // let the new-tab default win
   e.preventDefault();

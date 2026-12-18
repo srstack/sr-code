@@ -47,7 +47,8 @@ type PartDeltaPayload struct {
 }
 
 type TurnStatusPayload struct {
-	Status string `json:"status"`
+	Status  string `json:"status"`
+	Message string `json:"message,omitempty"`
 }
 
 // Only user-facing text belongs in part.delta. Reasoning streams carry a
@@ -99,6 +100,18 @@ type StartRequest struct {
 	Cwd    string
 	Prompt string
 	Model  string
+
+	// OnSessionID runs synchronously once the backend assigns an ID, before
+	// submitting the first prompt. The first tool can request permission
+	// before Start returns, so waiting for the caller to set policy is too late.
+	OnSessionID func(string)
+}
+
+// PrepareSession applies caller-supplied settings to a newly allocated session.
+func (r StartRequest) PrepareSession(id string) {
+	if r.OnSessionID != nil && id != "" {
+		r.OnSessionID(id)
+	}
 }
 
 // Runtime owns live workers for one coding-agent backend.

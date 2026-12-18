@@ -115,22 +115,68 @@ func (m *Manager) Has(id string) bool {
 	return m.hasLocked(id)
 }
 
-// Capture returns the rendered pane. A failed capture checks whether the
-// window is gone before returning ErrNotOpen.
+// Frame separates the live screen from scrollback, so a keystroke doesn't
+// retransmit the entire history. Cursor coordinates are zero-based cells.
+type Frame struct {
+	Screen, History string
+	Cursor          Cursor
+}
+
+type Cursor struct {
+	X       int  `json:"x"`
+	Y       int  `json:"y"`
+	Visible bool `json:"visible"`
+}
+
 func (m *Manager) Capture(id string) (string, error) {
+	return m.capture(id, "capture-pane", "-p", "-e", "-t", target(id))
+}
+
+// CaptureFrame reads cursor and text in the same tmux command sequence.
+// The metadata comes first, never parsed out of arbitrary shell output.
+func (m *Manager) CaptureFrame(id string) (Frame, error) {
+	out, err := m.capture(id, "display-message", "-p", "-t", target(id),
+		"#{cursor_x} #{cursor_y} #{cursor_flag} #{pane_height} #{alternate_on}",
+		";", "capture-pane", "-p", "-e", "-S", "-200", "-t", target(id))
+	if err != nil {
+		return Frame{}, err
+	}
+	return parseFrame(out)
+}
+
+func parseFrame(out string) (Frame, error) {
+	header, body, _ := strings.Cut(out, "\n")
+	var x, y, visible, height, alternate int
+	if _, err := fmt.Sscan(header, &x, &y, &visible, &height, &alternate); err != nil || height < 1 || x < 0 || y < 0 || y >= height {
+		return Frame{}, errors.New("invalid terminal metadata")
+	}
+	// capture-pane emits exactly one newline per row, including blank rows.
+	rows := strings.Count(body, "\n")
+	if rows < height {
+		return Frame{}, errors.New("incomplete terminal frame")
+	}
+	cut := 0
+	for i := 0; i < rows-height; i++ {
+		cut += strings.IndexByte(body[cut:], '\n') + 1
+	}
+	f := Frame{Screen: body[cut:], Cursor: Cursor{X: x, Y: y, Visible: visible != 0}}
+	if alternate == 0 {
+		f.History = body[:cut]
+	}
+	return f, nil
+}
+
+func (m *Manager) capture(id string, args ...string) (string, error) {
 	if !m.Available() {
 		return "", ErrUnavailable
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out, err := m.runner.run("capture-pane", "-p", "-e", "-t", target(id))
-	if err != nil {
-		if !m.hasLocked(id) {
-			return "", ErrNotOpen
-		}
-		return "", err
+	out, err := m.runner.run(args...)
+	if err != nil && !m.hasLocked(id) {
+		return "", ErrNotOpen
 	}
-	return out, nil
+	return out, err
 }
 
 // Submit pastes text and presses Enter.
@@ -159,10 +205,9 @@ func (m *Manager) Submit(id, requestID, text string) error {
 	return nil
 }
 
-// Type pastes text WITHOUT pressing Enter — keystroke-driven typing, as
-// opposed to Submit's whole-line command. No bracketed-paste wrap: the text
-// reaches the pty exactly as if typed.
-func (m *Manager) Type(id, text string) error {
+// Type forwards text without Enter. Clipboard data uses bracketed paste
+// when the foreground program supports it, ordinary typing never does.
+func (m *Manager) Type(id, text string, paste bool) error {
 	if !m.Available() {
 		return ErrUnavailable
 	}
@@ -175,7 +220,11 @@ func (m *Manager) Type(id, text string) error {
 	if _, err := m.runner.runStdin(text, "load-buffer", "-b", buf, "-"); err != nil {
 		return fmt.Errorf("load terminal input: %w", err)
 	}
-	if _, err := m.runner.run("paste-buffer", "-d", "-b", buf, "-t", target(id)); err != nil {
+	args := []string{"paste-buffer", "-d", "-b", buf, "-t", target(id)}
+	if paste {
+		args = append(args, "-p")
+	}
+	if _, err := m.runner.run(args...); err != nil {
 		return fmt.Errorf("type terminal input: %w", err)
 	}
 	return nil

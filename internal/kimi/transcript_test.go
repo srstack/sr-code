@@ -86,3 +86,33 @@ func TestNativeWire(t *testing.T) {
 		t.Fatalf("archive: %v", err)
 	}
 }
+
+func TestEditShowsRecordedReplacement(t *testing.T) {
+	a := (kimi.Transcript{}).NewAssembler()
+	a.FeedLine([]byte(`{"type":"context.append_loop_event","time":1000,"event":{"type":"tool.call","toolCallId":"call","name":"Edit","args":{"path":"executor/README.md","old_string":"old","new_string":"new"}}}`))
+	_, p := a.FeedLine([]byte(`{"type":"context.append_loop_event","time":1200,"event":{"type":"tool.result","toolCallId":"call","result":{"output":"Replaced 1 occurrence"}}}`))
+	if p == nil || len(p.ToolEdits) != 1 || p.ToolEdits[0].Patch != "@@ Replacement @@\n-old\n+new" || p.Content != "Replaced 1 occurrence" || p.DurationMs != 200 {
+		t.Fatalf("missing change: %+v", p)
+	}
+}
+
+func TestBackgroundTaskExitAfterLaunch(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wire.jsonl")
+	log := `{"type":"context.append_loop_event","time":1000,"event":{"type":"tool.call","toolCallId":"a","name":"Bash","args":{"command":"go test","cwd":"/repo"}}}
+{"type":"task.started","info":{"parentToolCallId":"a","status":"running"}}
+{"type":"context.append_loop_event","time":2000,"event":{"type":"tool.result","toolCallId":"a","result":{"output":"started","durationMs":12}}}
+{"type":"prompt.completed"}
+{"type":"task.terminated","info":{"parentToolCallId":"a","status":"failed","exitCode":2}}
+`
+	if err := os.WriteFile(path, []byte(log), 0600); err != nil {
+		t.Fatal(err)
+	}
+	turns, _, err := (kimi.Transcript{}).ReadTurns(path, 0)
+	if err != nil || len(turns) != 1 || len(turns[0].Parts) != 1 {
+		t.Fatal(turns, err)
+	}
+	p := turns[0].Parts[0]
+	if !p.Failed || p.DurationMs != 12 || p.Content != "started" || p.ToolDetail != "Background task · failed · Exit 2 · In /repo" {
+		t.Fatal(p)
+	}
+}

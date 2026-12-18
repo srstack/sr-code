@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/nexustar/usher/internal/acp"
+	"github.com/nexustar/usher/internal/acpsession"
 	"github.com/nexustar/usher/internal/backend"
 	"github.com/nexustar/usher/internal/core"
 	"github.com/nexustar/usher/internal/hook"
@@ -89,9 +90,7 @@ func (r *Runtime) acpArgs(id string) []string {
 // spawnWorker starts a kiro ACP child for cwd.
 func (r *Runtime) spawnWorker(ctx context.Context, id, cwd string) (*worker, error) {
 	w := &worker{id: id, cwd: cwd, lastUsed: time.Now()}
-	conn, err := acp.StartWorker(r.cmd, r.acpArgs(id), cwd, func(reqID json.RawMessage, m acp.ServerRequest) {
-		r.handleServerRequest(w, reqID, m)
-	})
+	conn, err := acp.StartWorker(r.cmd, r.acpArgs(id), cwd, r.hooks)
 	if err != nil {
 		return nil, err
 	}
@@ -203,6 +202,7 @@ func (r *Runtime) Start(ctx context.Context, req backend.StartRequest) (string, 
 	r.workers[id] = w
 	r.evictIdleLocked()
 	r.mu.Unlock()
+	req.PrepareSession(id)
 	return id, r.runTurn(ctx, w, req.Prompt, true), nil
 }
 
@@ -321,9 +321,25 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 		}
 
 		var usagePct float64
+		var answer acpsession.AnswerStream
+		tools := make(map[string]acp.Update)
 		observed, err := w.conn.StreamPrompt(ctx, w.id, prompt, func(u acp.Update) {
 			if pct := u.ContextUsagePct(); pct > 0 {
 				usagePct = pct
+			}
+			if answer.Feed(u, emit) {
+				return
+			}
+			if u.SessionUpdate == "tool_call_update" && u.ToolCallID != "" {
+				cur := tools[u.ToolCallID]
+				cur.MergeTool(u)
+				cur.SessionUpdate = u.SessionUpdate
+				if cur.Status != "completed" && cur.Status != "failed" {
+					tools[u.ToolCallID] = cur
+					return
+				}
+				delete(tools, u.ToolCallID)
+				u = cur
 			}
 			if ev := translateUpdate(w.id, u); ev != nil {
 				emit(*ev)
@@ -332,6 +348,7 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 		if ctx.Err() != nil {
 			return
 		}
+		answer.Flush(emit)
 		if err != nil {
 			if tail := strings.TrimSpace(w.conn.StderrTail()); tail != "" {
 				r.logger.Warn("kiro acp stderr", "session", w.id, "tail", tail)
@@ -372,11 +389,6 @@ func translateUpdate(sessionID string, u acp.Update) *backend.Event {
 	case "agent_thought_chunk":
 		ev := backend.ThinkingStatus()
 		return &ev
-	case "agent_message_chunk":
-		if text := u.Text(); text != "" {
-			ev := backend.TextDelta(text)
-			return &ev
-		}
 	case "tool_call":
 		var raw json.RawMessage
 		if legacy {
@@ -404,64 +416,6 @@ func translateUpdate(sessionID string, u acp.Update) *backend.Event {
 		return &backend.Event{Type: "kiro", Raw: raw}
 	}
 	return nil
-}
-
-// handleServerRequest relays session/request_permission to usher's
-// interaction UI and answers with the chosen option.
-func (r *Runtime) handleServerRequest(w *worker, reqID json.RawMessage, m acp.ServerRequest) {
-	if m.Method != "session/request_permission" {
-		_ = w.conn.RespondError(reqID, -32601, "unsupported request: "+m.Method)
-		return
-	}
-	var p acp.PermissionParams
-	if json.Unmarshal(m.Params, &p) != nil {
-		_ = w.conn.RespondError(reqID, -32602, "invalid permission params")
-		return
-	}
-	allowAlways := false
-	for _, o := range p.Options {
-		if o.Kind == "allow_always" {
-			allowAlways = true
-		}
-	}
-	input := p.ToolCall.RawInput
-	if len(input) == 0 {
-		input, _ = json.Marshal(map[string]any{"title": p.ToolCall.Title, "kind": p.ToolCall.Kind})
-	}
-	resp, err := r.hooks.Submit(context.Background(), hook.Event{
-		SessionID:   w.id,
-		ToolUseID:   p.ToolCall.ToolCallID,
-		Event:       "PermissionRequest",
-		ToolName:    p.ToolCall.Title,
-		ToolInput:   input,
-		Cwd:         w.cwd,
-		AllowAlways: allowAlways,
-	})
-	if err != nil {
-		_ = w.conn.RespondError(reqID, -32000, err.Error())
-		return
-	}
-	kind := "reject_once"
-	if resp.Behavior == "allow" {
-		if resp.Scope == "session" {
-			kind = "allow_always"
-		} else {
-			kind = "allow_once"
-		}
-	}
-	optionID := ""
-	for _, o := range p.Options {
-		if o.Kind == kind {
-			optionID = o.OptionID
-			break
-		}
-	}
-	if optionID == "" && len(p.Options) > 0 {
-		optionID = p.Options[0].OptionID
-	}
-	_ = w.conn.Respond(reqID, map[string]any{
-		"outcome": map[string]any{"outcome": "selected", "optionId": optionID},
-	})
 }
 
 // runtimeOf reads the session's model/effort from session.json (v3); legacy

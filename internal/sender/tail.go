@@ -26,6 +26,9 @@ type tailConfig struct {
 	turnComplete    func(line []byte) bool
 	skipCompletions int // completed turns already ahead of this queued send
 	turnAborted     func(line []byte) bool
+	// Headless workers can append a background turn's marker before the
+	// requested turn finishes. Continue tailing until its own result arrives.
+	protocolDone <-chan struct{}
 }
 
 func (c tailConfig) withDefaults() tailConfig {
@@ -48,8 +51,8 @@ func (c tailConfig) withDefaults() tailConfig {
 //
 // Output: each complete jsonl line becomes a StreamEvent{Type, Raw} (Type is
 // the line's "type" field). When Claude Code logs its end-of-turn marker (a
-// "system/turn_duration" event — see isTurnComplete), the tailer emits a
-// synthesized "subprocess.exit" and closes the channel.
+// "system/turn_duration" event — see isTurnComplete), the tailer waits for
+// the optional protocol result before emitting "subprocess.exit".
 //
 // The channel also closes on ctx cancellation, or if the file never appears
 // within cfg.appearWait (brand-new sessions create their jsonl lazily). Process
@@ -101,6 +104,8 @@ func tailTurn(ctx context.Context, path string, byteOffset int64, logger *slog.L
 
 		reader := bufio.NewReader(f)
 		var pending []byte // partial trailing line not yet terminated by '\n'
+		var complete, aborted bool
+		standalone := cfg.protocolDone == nil
 		ticker := time.NewTicker(cfg.poll)
 		defer ticker.Stop()
 
@@ -137,28 +142,51 @@ func tailTurn(ctx context.Context, path string, byteOffset int64, logger *slog.L
 						_ = sendEvent(context.Background(), out, ev)
 						continue
 					}
-					emitExit()
-					return
+					complete, aborted = true, false
+					if standalone {
+						break
+					}
+					continue
 				}
 				if cfg.turnAborted != nil && cfg.turnAborted(line) {
 					ev := StreamEvent{Type: lineType(line), Raw: append(json.RawMessage(nil), line...)}
 					_ = sendEvent(context.Background(), out, ev)
-					errRaw, _ := json.Marshal(map[string]string{"message": "turn aborted before completion"})
-					_ = sendEvent(context.Background(), out, StreamEvent{Type: backend.EventError, Raw: errRaw})
-					emitExitReason("turn_aborted")
-					return
+					complete, aborted = true, true
+					if standalone {
+						break
+					}
+					continue
 				}
 				ev := StreamEvent{Type: lineType(line), Raw: append(json.RawMessage(nil), line...)}
+				// New prompt or assistant content supersedes a prior marker.
+				// The matching final records can still lag the RPC result.
+				switch ev.Type {
+				case "user", "assistant", "response_item":
+					complete, aborted = false, false
+				}
 				if !sendEvent(ctx, out, ev) {
 					emitExit() // ctx cancelled mid-stream
 					return
 				}
 			}
 
+			if complete && cfg.protocolDone == nil {
+				if aborted {
+					errRaw, _ := json.Marshal(map[string]string{"message": "turn aborted before completion"})
+					_ = sendEvent(context.Background(), out, StreamEvent{Type: backend.EventError, Raw: errRaw})
+					emitExitReason("turn_aborted")
+				} else {
+					emitExit()
+				}
+				return
+			}
 			select {
 			case <-ctx.Done():
 				emitExit()
 				return
+			case <-cfg.protocolDone:
+				// Re-read through EOF once more before publishing the exit.
+				cfg.protocolDone = nil
 			case <-ticker.C:
 			}
 		}

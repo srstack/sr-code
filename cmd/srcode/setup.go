@@ -13,7 +13,7 @@ import (
 )
 
 // runSetup wires usher into ~/.claude/settings.json by adding a PreToolUse
-// hook that runs `usher hook PreToolUse`. Existing user-defined hooks are
+// hook that runs `srcode hook PreToolUse`. Existing user-defined hooks are
 // preserved; previous usher entries (identified by command suffix) are
 // replaced so re-running is idempotent.
 //
@@ -25,8 +25,8 @@ import (
 // (terminal/IDE) sessions fail open.
 func runSetup(args []string) error {
 	fs := flag.NewFlagSet("setup", flag.ExitOnError)
-	dataDir := fs.String("data-dir", defaultDataDir(), "usher data directory (XDG_DATA_HOME/usher); hook socket is <data-dir>/hook.sock")
-	remove := fs.Bool("remove", false, "remove the usher hook from settings.json")
+	dataDir := fs.String("data-dir", defaultDataDir(), "SR Code data directory (XDG_DATA_HOME/usher); hook socket is <data-dir>/hook.sock")
+	remove := fs.Bool("remove", false, "remove the srcode hook from settings.json")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -79,7 +79,7 @@ func runSetup(args []string) error {
 	}
 
 	if !*remove {
-		fmt.Println("usher setup no longer installs hooks; managed sessions receive hooks inline.")
+		fmt.Println("srcode setup no longer installs hooks; managed sessions receive hooks inline.")
 		fmt.Println("Run with --remove to clean up hooks installed by older releases.")
 	}
 	return nil
@@ -130,9 +130,9 @@ func setupClaudeHook(home, exe, sock string, remove bool) error {
 		return err
 	}
 	if remove {
-		fmt.Printf("removed usher hook from %s\n", settingsPath)
+		fmt.Printf("removed srcode hook from %s\n", settingsPath)
 	} else {
-		fmt.Printf("installed usher hook in %s\n", settingsPath)
+		fmt.Printf("installed srcode hook in %s\n", settingsPath)
 		fmt.Printf("  command: %s hook PreToolUse\n", exe)
 		fmt.Printf("  timeout: 604800s (7d — web UI resolves permissions)\n")
 	}
@@ -173,14 +173,14 @@ func setupCodexHook(home, exe, sock string, remove bool) error {
 		if err := writeCodexConfig(configPath, content); err != nil {
 			return err
 		}
-		fmt.Printf("removed usher hook from %s\n", configPath)
+		fmt.Printf("removed srcode hook from %s\n", configPath)
 		return nil
 	}
 
 	// A single-table [hooks.PermissionRequest] can't coexist with our
 	// array-of-tables append — refuse rather than write invalid TOML.
 	if hasBareTable(content, "[hooks.PermissionRequest]") {
-		return fmt.Errorf("%s already defines [hooks.PermissionRequest]; add the usher hook manually", configPath)
+		return fmt.Errorf("%s already defines [hooks.PermissionRequest]; add the srcode hook manually", configPath)
 	}
 
 	cmd := exe + " hook PermissionRequest"
@@ -211,13 +211,13 @@ func setupCodexHook(home, exe, sock string, remove bool) error {
 	if err := writeCodexConfig(configPath, content); err != nil {
 		return err
 	}
-	fmt.Printf("installed usher hook in %s\n", configPath)
+	fmt.Printf("installed srcode hook in %s\n", configPath)
 	fmt.Printf("  command: %s hook PermissionRequest\n", exe)
 	if autoTrust {
 		fmt.Printf("  trust: persisted (no bypass flag needed)\n")
 	} else {
 		fmt.Printf("  trust: NOT auto-set (existing codex hooks/state) — trust it once in\n" +
-			"         codex's /hooks, or run usher with --codex-args=--dangerously-bypass-hook-trust.\n")
+			"         codex's /hooks, or run srcode with --codex-args=--dangerously-bypass-hook-trust.\n")
 	}
 	return nil
 }

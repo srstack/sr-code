@@ -348,3 +348,68 @@ func TestRequestUserInputDenied(t *testing.T) {
 		t.Fatalf("response = %s", out.String())
 	}
 }
+
+func TestResolvedRequestWithdrawsQuestion(t *testing.T) {
+	h := hook.New("")
+	c := New("unused", h, nil, nil, nil, nil)
+	pending, stop := h.SubscribePending()
+	defer stop()
+	c.dispatch(rpcMessage{ID: json.RawMessage(`42`), Method: "item/tool/requestUserInput", Params: json.RawMessage(`{"threadId":"t","questions":[{"id":"q","question":"Choose"}]}`)})
+	select {
+	case <-pending:
+	case <-time.After(time.Second):
+		t.Fatal("missing question")
+	}
+	c.dispatch(rpcMessage{Method: "serverRequest/resolved", Params: json.RawMessage(`{"threadId":"t","requestId":42}`)})
+	deadline := time.Now().Add(time.Second)
+	for len(h.List()) > 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if len(h.List()) > 0 {
+		t.Fatal("resolved question still pending")
+	}
+}
+
+func TestRepeatedQuestionTitlesUseIDs(t *testing.T) {
+	h := hook.New("")
+	c := New("unused", h, nil, nil, nil, nil)
+	out := new(testWriteCloser)
+	c.in = out
+	go answerFirstPending(t, h, hook.Response{Behavior: "allow", Values: map[string][]string{"a": {"A"}, "b": {"B"}}})
+	c.requestUserInput(rpcMessage{ID: json.RawMessage(`1`), Params: json.RawMessage(`{"threadId":"t","questions":[{"id":"a","question":"Which?"},{"id":"b","question":"Which?"}]}`)})
+	if !strings.Contains(out.String(), `"a":{"answers":["A"]},"b":{"answers":["B"]}`) {
+		t.Fatal(out.String())
+	}
+}
+
+func TestSteerUsesNativeTurnID(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	c := New("", nil, nil, nil, nil, nil)
+	c.in = w
+	m := &Manager{workers: map[string]*worker{"s": {busy: true, client: c}}}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- m.Steer(ctx, "s", "turn-id", "A") }()
+	_ = r.SetReadDeadline(time.Now().Add(time.Second))
+	var msg rpcMessage
+	if err := json.NewDecoder(r).Decode(&msg); err != nil {
+		t.Fatal(err)
+	}
+	c.dispatch(rpcMessage{ID: msg.ID, Result: json.RawMessage(`{}`)})
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if msg.Method != "turn/steer" || string(msg.Params) != `{"expectedTurnId":"turn-id","input":[{"text":"A","text_elements":[],"type":"text"}],"threadId":"s"}` {
+		t.Fatalf("request %s %s", msg.Method, msg.Params)
+	}
+	m.workers["s"].busy = false
+	if err := m.Steer(ctx, "s", "turn-id", "A"); err == nil {
+		t.Fatal("steered idle worker")
+	}
+}

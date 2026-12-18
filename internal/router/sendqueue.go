@@ -34,6 +34,8 @@ type QueueItem struct {
 
 type SendState struct {
 	Revision     uint64      `json:"revision"`
+	Preview      string      `json:"preview,omitempty"` // only sent on initial SSE subscription
+	AnswerParts  []string    `json:"answer_parts,omitempty"`
 	Active       string      `json:"active"`
 	ActivePrompt string      `json:"active_prompt,omitempty"`
 	Stopping     bool        `json:"stopping"`
@@ -44,6 +46,26 @@ type SendState struct {
 func (r *Router) SendState(id string) SendState {
 	r.sendMu.Lock()
 	defer r.sendMu.Unlock()
+	return r.sendStateLocked(id)
+}
+
+// SubscribeWithState returns an in-flight answer only to the session's
+// viewer, never in the sidebar, queue responses or global event stream.
+func (r *Router) SubscribeWithState(id string) (<-chan broker.Event, func(), SendState) {
+	r.sendMu.Lock()
+	defer r.sendMu.Unlock()
+	s := r.sendStateLocked(id)
+	if tok := r.activeSend[id]; tok != nil {
+		tok.previewMu.Lock()
+		defer tok.previewMu.Unlock()
+		s.Preview = tok.preview.String()
+		s.AnswerParts = append([]string(nil), tok.answerParts...)
+	}
+	ch, cancel := r.broker.Subscribe(id)
+	return ch, cancel, s
+}
+
+func (r *Router) sendStateLocked(id string) SendState {
 	q := r.sendQueue[id]
 	s := SendState{Revision: r.sendRevision, Queue: make([]QueueItem, len(q))}
 	tok := r.activeSend[id]
@@ -70,6 +92,9 @@ func (r *Router) sendChangedLocked(id string) {
 // Reserve the next owner before releasing sendMu. No other send can slip
 // between a terminal event and its successor, even during an interrupt RPC.
 func (r *Router) reserveLocked(id string, sess core.Session, p pendingSend) func() {
+	if p.question == "" && r.hooks != nil {
+		r.hooks.WithdrawQuestions(id)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	tok := &sendToken{id: p.ID, backend: sess.Backend, cancel: cancel}
 	if p.web {
@@ -186,6 +211,10 @@ func (r *Router) submit(id, after string, p pendingSend) (bool, error) {
 	p.ID = rand.Text()
 	r.sendMu.Lock()
 	tok := r.activeSend[id]
+	if p.question != "" && (tok != nil || !r.hooks.Pending(p.question) || len(r.sendQueue[id]) > 0) {
+		r.sendMu.Unlock()
+		return false, ErrTurnChanged
+	}
 	if after != "" && (tok == nil || tok.id != after) {
 		r.sendMu.Unlock()
 		return false, ErrTurnChanged
@@ -255,6 +284,9 @@ func (r *Router) releaseSend(id string, tok *sendToken) {
 		tok.hold = true
 	}
 	delete(r.activeSend, id)
+	if tok.stopping && r.hooks != nil {
+		r.hooks.WithdrawQuestions(id)
+	}
 	if tok.stopped != nil {
 		close(tok.stopped)
 	}

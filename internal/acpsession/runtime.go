@@ -26,6 +26,8 @@ type Profile struct {
 	EffortID    string
 	TextDeltas  bool
 	ModelChoice func(group, item Choice) backend.Model
+	// AfterPrompt runs after a successful RPC with streaming still attached.
+	AfterPrompt func(ctx context.Context, conn *acp.Conn, id string, fresh bool) error
 }
 
 type Runtime struct {
@@ -41,15 +43,13 @@ type Runtime struct {
 }
 
 type worker struct {
-	profile         Profile
-	conn            *acp.Conn
-	id              string
-	cwd             string
-	busy            bool
-	lastUsed        time.Time
-	config          sessionConfig
-	permissions     context.Context
-	stopPermissions context.CancelFunc
+	profile  Profile
+	conn     *acp.Conn
+	id       string
+	cwd      string
+	busy     bool
+	lastUsed time.Time
+	config   sessionConfig
 }
 
 // NewRuntime limits the total number of warm and busy sessions.
@@ -103,11 +103,6 @@ func (r *Runtime) closeWorker(w *worker) {
 	if w == nil || w.conn == nil {
 		return
 	}
-	r.mu.Lock()
-	if w.stopPermissions != nil {
-		w.stopPermissions()
-	}
-	r.mu.Unlock()
 	if w.id != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = w.conn.SessionClose(ctx, w.id)
@@ -118,9 +113,7 @@ func (r *Runtime) closeWorker(w *worker) {
 
 func (r *Runtime) spawn(ctx context.Context, id, cwd string) (*worker, error) {
 	w := &worker{profile: r.profile, id: id, cwd: cwd, lastUsed: time.Now()}
-	conn, err := acp.StartWorker(r.cmd, r.profile.Args, cwd, func(reqID json.RawMessage, m acp.ServerRequest) {
-		r.handleServerRequest(w, reqID, m)
-	})
+	conn, err := acp.StartWorker(r.cmd, r.profile.Args, cwd, r.hooks)
 	if err != nil {
 		return nil, err
 	}
@@ -218,6 +211,7 @@ func (r *Runtime) Start(ctx context.Context, req backend.StartRequest) (string, 
 	w.busy = true
 	r.workers[w.id] = w
 	r.mu.Unlock()
+	req.PrepareSession(w.id)
 	return w.id, r.runTurn(ctx, w, req.Prompt, true), nil
 }
 
@@ -248,12 +242,6 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 	tr.runtime.Model = w.config.model
 	tr.runtime.Effort = w.config.effort
 
-	// Permission prompts belong to this turn. A cancelled request must
-	// not leave a prompt in the next turn's interaction bar.
-	permissions, stopPermissions := context.WithCancel(ctx)
-	r.mu.Lock()
-	w.permissions, w.stopPermissions = permissions, stopPermissions
-	r.mu.Unlock()
 	go func() {
 		defer close(out)
 		emit := func(ev backend.Event) bool {
@@ -266,9 +254,7 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 		}
 		finished := false
 		defer func() {
-			stopPermissions()
 			r.mu.Lock()
-			w.permissions, w.stopPermissions = nil, nil
 			w.busy = false
 			w.lastUsed = time.Now()
 			r.mu.Unlock()
@@ -296,31 +282,14 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 		if tr.runtime.Model != "" {
 			emit(tr.runtimeEvent())
 		}
-		// Deltas drive the live preview. Commit one part per answer so
-		// chat collectors and the UI agree even across tool calls.
-		var answer strings.Builder
-		var since time.Time
-		flush := func() {
-			if answer.Len() > 0 {
-				emit(partEvent(core.TurnPart{Type: "text", Content: answer.String(), Time: since}))
-				answer.Reset()
-			}
+		var answer AnswerStream
+		var settle func(context.Context) error
+		if after := r.profile.AfterPrompt; after != nil {
+			settle = func(ctx context.Context) error { return after(ctx, w.conn, w.id, fresh) }
 		}
-		observed, err := w.conn.StreamPrompt(ctx, w.id, prompt, func(u acp.Update) {
-			if r.profile.TextDeltas {
-				switch u.SessionUpdate {
-				case "agent_message_chunk":
-					if text := u.Text(); text != "" {
-						if answer.Len() == 0 {
-							since = time.Now().UTC()
-						}
-						answer.WriteString(text)
-						emit(backend.TextDelta(text))
-					}
-					return
-				case "tool_call", "agent_thought_chunk":
-					flush()
-				}
+		observed, err := w.conn.StreamPromptUntil(ctx, w.id, prompt, func(u acp.Update) {
+			if r.profile.TextDeltas && answer.Feed(u, emit) {
+				return
 			}
 			if u.SessionUpdate == "config_option_update" {
 				var options []ConfigOption
@@ -336,17 +305,49 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 			for _, ev := range tr.translate(u) {
 				emit(ev)
 			}
-		})
+		}, settle)
 		if ctx.Err() != nil {
 			return
 		}
-		flush()
+		answer.Flush(emit)
 		if err != nil {
 			emitErr(r.profile.Name+" turn failed: "+err.Error(), !observed)
 		}
 		finished = true
 	}()
 	return out
+}
+
+// AnswerStream turns Kimi and Kiro text chunks into both live previews
+// and completed parts for reconnects and main-chat relay collectors.
+type AnswerStream struct {
+	text  strings.Builder
+	since time.Time
+}
+
+// Feed consumes answer chunks. Other updates still need normal translation.
+func (a *AnswerStream) Feed(u acp.Update, emit func(backend.Event) bool) bool {
+	switch u.SessionUpdate {
+	case "agent_message_chunk":
+		if text := u.Text(); text != "" {
+			if a.text.Len() == 0 {
+				a.since = time.Now().UTC()
+			}
+			a.text.WriteString(text)
+			emit(backend.TextDelta(text))
+		}
+		return true
+	case "tool_call", "agent_thought_chunk":
+		a.Flush(emit)
+	}
+	return false
+}
+
+func (a *AnswerStream) Flush(emit func(backend.Event) bool) {
+	if a.text.Len() > 0 {
+		emit(partEvent(core.TurnPart{Type: "text", Content: a.text.String(), Time: a.since}))
+		a.text.Reset()
+	}
 }
 
 // updateTranslator tracks in-flight tool calls within one turn so ACP's
@@ -371,39 +372,47 @@ func (t *updateTranslator) translate(u acp.Update) []backend.Event {
 		if text := u.Text(); text != "" {
 			return []backend.Event{partEvent(core.TurnPart{Type: "text", Content: text, Time: time.Now().UTC()})}
 		}
-	case "tool_call":
-		name := u.Title
-		if name == "" {
-			name = "tool"
+	case "tool_call", "tool_call_update":
+		part, known := t.tools[u.ToolCallID]
+		if !known {
+			name := u.Name
+			if name == "" {
+				name = u.Title
+			}
+			if name == "" {
+				name = "tool"
+			}
+			part = core.TurnPart{Type: "tool", ToolName: name, ToolUseID: u.ToolCallID, Time: time.Now().UTC()}
 		}
-		part := core.TurnPart{
-			Type:       "tool",
-			ToolName:   name,
-			ToolTarget: ToolTarget(name, string(u.RawInput)),
-			ToolUseID:  u.ToolCallID,
-			Time:       time.Now().UTC(),
+		if len(u.RawInput) > 0 {
+			if target := ToolTarget(part.ToolName, string(u.RawInput)); target != "" {
+				part.ToolTarget = target
+			}
+			part.RecordToolInput(u.RawInput)
 		}
-		if u.ToolCallID != "" {
-			t.tools[u.ToolCallID] = part
-		}
-		return []backend.Event{partEvent(part)}
-	case "tool_call_update":
-		if part, ok := t.tools[u.ToolCallID]; ok && part.ToolTarget == "" && len(u.RawInput) > 0 {
-			part.ToolTarget = ToolTarget(part.ToolName, string(u.RawInput))
-			t.tools[u.ToolCallID] = part
-		}
-		if u.Status != "completed" && u.Status != "failed" {
-			return nil
-		}
-		part, ok := t.tools[u.ToolCallID]
-		if !ok {
-			part = core.TurnPart{Type: "tool", ToolName: u.Title, ToolUseID: u.ToolCallID, Time: time.Now().UTC()}
-			if part.ToolName == "" {
-				part.ToolName = "tool"
+		edits := u.ToolEdits()
+		if len(edits) > 0 {
+			part.ToolEdits = edits
+			if edits[0].Path != "" {
+				part.ToolTarget = edits[0].Path
 			}
 		}
+		if text := u.ToolOutputText(); text != "" {
+			part.Content = core.ToolOutput(text)
+		}
+		if u.Status != "completed" && u.Status != "failed" {
+			if u.ToolCallID != "" {
+				t.tools[u.ToolCallID] = part
+			}
+			// Keep the last content snapshot for a status-only completion.
+			// A pending card must not look complete while the tool runs.
+			part.Content = ""
+			if u.SessionUpdate == "tool_call" || len(u.RawInput) > 0 || len(edits) > 0 {
+				return []backend.Event{partEvent(part)}
+			}
+			return nil
+		}
 		part.DurationMs = time.Since(part.Time).Milliseconds()
-		part.Content = u.ToolOutputText()
 		part.Failed = u.Status == "failed"
 		if part.Content == "" {
 			if u.Status == "failed" {
@@ -438,79 +447,6 @@ func partEvent(p core.TurnPart) backend.Event {
 	return backend.Event{Type: backend.EventPart, Raw: raw}
 }
 
-// handleServerRequest relays session/request_permission to usher's
-// interaction UI and answers with the chosen option.
-func (r *Runtime) handleServerRequest(w *worker, reqID json.RawMessage, m acp.ServerRequest) {
-	if m.Method != "session/request_permission" {
-		_ = w.conn.RespondError(reqID, -32601, "unsupported request: "+m.Method)
-		return
-	}
-	var p acp.PermissionParams
-	if json.Unmarshal(m.Params, &p) != nil {
-		_ = w.conn.RespondError(reqID, -32602, "invalid permission params")
-		return
-	}
-	r.mu.Lock()
-	ctx := w.permissions
-	r.mu.Unlock()
-	cancelled := map[string]any{"outcome": map[string]string{"outcome": "cancelled"}}
-	if ctx == nil || ctx.Err() != nil || r.hooks == nil {
-		_ = w.conn.Respond(reqID, cancelled)
-		return
-	}
-	allowAlways := false
-	for _, o := range p.Options {
-		if o.Kind == "allow_always" {
-			allowAlways = true
-		}
-	}
-	input := p.ToolCall.RawInput
-	if len(input) == 0 {
-		input, _ = json.Marshal(map[string]any{"title": p.ToolCall.Title, "kind": p.ToolCall.Kind})
-	}
-	resp, err := r.hooks.Submit(ctx, hook.Event{
-		SessionID:   w.id,
-		ToolUseID:   p.ToolCall.ToolCallID,
-		Event:       "PermissionRequest",
-		ToolName:    p.ToolCall.Title,
-		ToolInput:   input,
-		Cwd:         w.cwd,
-		AllowAlways: allowAlways,
-	})
-	if ctx.Err() != nil {
-		_ = w.conn.Respond(reqID, cancelled)
-		return
-	}
-	if err != nil {
-		_ = w.conn.RespondError(reqID, -32000, err.Error())
-		return
-	}
-	kind := "reject_once"
-	if resp.Behavior == "allow" {
-		if resp.Scope == "session" {
-			kind = "allow_always"
-		} else {
-			kind = "allow_once"
-		}
-	}
-	optionID := ""
-	for _, o := range p.Options {
-		if o.Kind == kind {
-			optionID = o.OptionID
-			break
-		}
-	}
-	// Never substitute an unrelated choice (in particular an approval)
-	// when the requested behavior isn't available.
-	if optionID == "" {
-		_ = w.conn.Respond(reqID, cancelled)
-		return
-	}
-	_ = w.conn.Respond(reqID, map[string]any{
-		"outcome": map[string]any{"outcome": "selected", "optionId": optionID},
-	})
-}
-
 func (r *Runtime) Has(sessionID string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -531,21 +467,13 @@ func (r *Runtime) LiveSessions() []string {
 func (r *Runtime) Interrupt(sessionID string) error {
 	r.mu.Lock()
 	w := r.workers[sessionID]
+	r.mu.Unlock()
 	if w == nil {
-		r.mu.Unlock()
 		return nil
 	}
-	stop := w.stopPermissions
-	r.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := w.conn.Cancel(ctx, sessionID); err != nil {
-		return err
-	}
-	if stop != nil {
-		stop()
-	}
-	return nil
+	return w.conn.Cancel(ctx, sessionID)
 }
 
 func (r *Runtime) Kill(sessionID string) error {

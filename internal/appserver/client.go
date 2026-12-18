@@ -12,7 +12,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
-	"sort"
+
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +23,7 @@ import (
 )
 
 type rpcMessage struct {
+	ctx     context.Context
 	JSONRPC string          `json:"jsonrpc,omitempty"`
 	ID      json.RawMessage `json:"id,omitempty"`
 	Method  string          `json:"method,omitempty"`
@@ -30,6 +31,14 @@ type rpcMessage struct {
 	Result  json.RawMessage `json:"result,omitempty"`
 	Error   *rpcError       `json:"error,omitempty"`
 }
+
+func (m rpcMessage) context() context.Context {
+	if m.ctx != nil {
+		return m.ctx
+	}
+	return context.Background()
+}
+
 type rpcError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
@@ -53,13 +62,18 @@ type Delta struct {
 }
 
 type turnStream struct {
-	done   chan TurnResult
-	deltas chan Delta
+	interactions context.Context
+	cancel       context.CancelFunc
+	done         chan TurnResult
+	deltas       chan Delta
 }
 
 // finish closes deltas before done, so a receiver of done may safely abandon
 // deltas. Unread tail deltas are superseded by the canonical transcript.
 func (s *turnStream) finish(r TurnResult) {
+	if s.cancel != nil {
+		s.cancel()
+	}
 	close(s.deltas)
 	s.done <- r
 	close(s.done)
@@ -82,6 +96,7 @@ type Client struct {
 	cmd      *exec.Cmd
 	in       io.WriteCloser
 	pending  map[string]chan response
+	requests map[string]context.CancelFunc // outstanding server requests by JSON-RPC id
 	turns    map[string]*turnStream
 	active   map[string]string // thread id -> turn id required by turn/interrupt
 	threads  map[string]string // thread id -> cwd
@@ -97,7 +112,7 @@ func New(bin string, hooks *hook.Manager, sandbox, config map[string]any, env []
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Client{bin: bin, hooks: hooks, sandbox: cloneMap(sandbox), config: cloneMap(config), env: append([]string(nil), env...), logger: logger, pending: map[string]chan response{}, turns: map[string]*turnStream{}, active: map[string]string{}, threads: map[string]string{}}
+	return &Client{bin: bin, hooks: hooks, sandbox: cloneMap(sandbox), config: cloneMap(config), env: append([]string(nil), env...), logger: logger, pending: map[string]chan response{}, requests: map[string]context.CancelFunc{}, turns: map[string]*turnStream{}, active: map[string]string{}, threads: map[string]string{}}
 }
 
 func scrubEnv() []string {
@@ -155,7 +170,10 @@ func (c *Client) ensure(ctx context.Context) error {
 	var init struct {
 		UserAgent string `json:"userAgent"`
 	}
-	if err := c.call(ctx, "initialize", map[string]any{"clientInfo": map[string]any{"name": "usher", "version": "1"}}, &init); err != nil {
+	if err := c.call(ctx, "initialize", map[string]any{
+		"clientInfo":   map[string]any{"name": "usher", "version": "1"},
+		"capabilities": map[string]any{"experimentalApi": true},
+	}, &init); err != nil {
 		err = fmt.Errorf("initialize app-server: %w", err)
 		c.finishInit(cmd, err)
 		c.stopProcess(cmd, err)
@@ -262,7 +280,45 @@ func (c *Client) dispatch(m rpcMessage) {
 		return
 	}
 	if len(m.ID) > 0 && m.Method != "" {
-		go c.handleServerRequest(m)
+		// Bind the request before the next wire message can complete the turn.
+		var p struct {
+			ThreadID       string `json:"threadId"`
+			ConversationID string `json:"conversationId"`
+		}
+		_ = json.Unmarshal(m.Params, &p)
+		if p.ThreadID == "" {
+			p.ThreadID = p.ConversationID
+		}
+		c.mu.Lock()
+		parent := context.Background()
+		if stream := c.turns[p.ThreadID]; stream != nil && stream.interactions != nil {
+			parent = stream.interactions
+		}
+		key := string(m.ID)
+		ctx, cancel := context.WithCancel(parent)
+		m.ctx = ctx
+		c.requests[key] = cancel
+		c.mu.Unlock()
+		go func() {
+			defer cancel()
+			c.handleServerRequest(m)
+			c.mu.Lock()
+			delete(c.requests, key)
+			c.mu.Unlock()
+		}()
+		return
+	}
+	if m.Method == "serverRequest/resolved" {
+		var p struct {
+			RequestID json.RawMessage `json:"requestId"`
+		}
+		if json.Unmarshal(m.Params, &p) == nil {
+			c.mu.Lock()
+			if cancel := c.requests[string(p.RequestID)]; cancel != nil {
+				cancel()
+			}
+			c.mu.Unlock()
+		}
 		return
 	}
 	if m.Method == "turn/started" {
@@ -365,104 +421,25 @@ func (c *Client) handleServerRequest(m rpcMessage) {
 // answers go back as the elicitation content.
 func (c *Client) mcpElicitation(m rpcMessage) {
 	var p struct {
-		ThreadID        string `json:"threadId"`
-		ServerName      string `json:"serverName"`
-		Mode            string `json:"mode"`
-		Message         string `json:"message"`
-		RequestedSchema struct {
-			Required   []string `json:"required"`
-			Properties map[string]struct {
-				Type        string   `json:"type"`
-				Title       string   `json:"title"`
-				Description string   `json:"description"`
-				Enum        []string `json:"enum"`
-			} `json:"properties"`
-		} `json:"requestedSchema"`
+		hook.Form
+		ThreadID   string `json:"threadId"`
+		ServerName string `json:"serverName"`
 	}
-	if err := json.Unmarshal(m.Params, &p); err != nil {
+	if json.Unmarshal(m.Params, &p) != nil {
 		c.replyError(m.ID, -32602, "invalid MCP elicitation parameters")
 		return
 	}
-
 	c.mu.Lock()
-	h := c.hooks
-	cwd := c.threads[p.ThreadID]
+	h, cwd := c.hooks, c.threads[p.ThreadID]
 	c.mu.Unlock()
-
 	tool := "MCP"
 	if p.ServerName != "" {
 		tool += ": " + p.ServerName
 	}
-	isForm := p.Mode == "form" || p.Mode == "openai/form"
-	action := "decline"
-	var content any
-
-	switch {
-	case isForm && len(p.RequestedSchema.Properties) > 0 && h != nil:
-		// Input form: one question per schema property.
-		keys := make([]string, 0, len(p.RequestedSchema.Properties))
-		for k := range p.RequestedSchema.Properties {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		questions := make([]map[string]any, 0, len(keys))
-		for _, k := range keys {
-			prop := p.RequestedSchema.Properties[k]
-			text := prop.Title
-			if text == "" {
-				text = k
-			}
-			if prop.Description != "" {
-				text += " — " + prop.Description
-			}
-			var opts []map[string]any
-			for _, e := range prop.Enum {
-				opts = append(opts, map[string]any{"label": e})
-			}
-			questions = append(questions, map[string]any{
-				"question": text, "header": tool, "multiSelect": false, "options": opts,
-			})
-		}
-		input, _ := json.Marshal(map[string]any{"questions": questions})
-		r, err := h.Submit(context.Background(), hook.Event{
-			SessionID: p.ThreadID,
-			Event:     "PermissionRequest",
-			ToolName:  "AskUserQuestion",
-			ToolInput: input,
-			Cwd:       cwd,
-		})
-		if err == nil && r.Behavior == "allow" {
-			action = "accept"
-			content = map[string]any{}
-			for _, k := range keys {
-				prop := p.RequestedSchema.Properties[k]
-				text := prop.Title
-				if text == "" {
-					text = k
-				}
-				if prop.Description != "" {
-					text += " — " + prop.Description
-				}
-				if a := r.Answers[text]; a != "" {
-					content.(map[string]any)[k] = a
-				}
-			}
-		}
-	case isForm && h != nil:
-		// Confirmation-only form: plain allow/deny.
-		r, err := h.Submit(context.Background(), hook.Event{
-			SessionID: p.ThreadID,
-			Event:     "PermissionRequest",
-			ToolName:  tool,
-			ToolInput: json.RawMessage(m.Params),
-			Cwd:       cwd,
-		})
-		if err == nil && r.Behavior == "allow" {
-			action = "accept"
-			content = map[string]any{}
-		}
+	result := h.Elicit(m.context(), hook.Event{SessionID: p.ThreadID, Event: "PermissionRequest", ToolName: tool, Cwd: cwd, ToolInput: m.Params}, p.Form)
+	if m.context().Err() == nil {
+		c.replyResult(m.ID, result)
 	}
-	c.replyResult(m.ID, map[string]any{"action": action, "content": content})
 }
 
 // requestUserInput brokers codex's question tool through usher's interaction
@@ -475,6 +452,7 @@ func (c *Client) requestUserInput(m rpcMessage) {
 			ID       string `json:"id"`
 			Header   string `json:"header"`
 			Question string `json:"question"`
+			IsSecret bool   `json:"isSecret"`
 			Options  []struct {
 				Label       string `json:"label"`
 				Description string `json:"description"`
@@ -502,24 +480,29 @@ func (c *Client) requestUserInput(m rpcMessage) {
 			opts = append(opts, map[string]any{"label": o.Label, "description": o.Description})
 		}
 		questions = append(questions, map[string]any{
-			"question": q.Question, "header": q.Header, "multiSelect": false, "options": opts,
+			"id": q.ID, "secret": q.IsSecret, "question": q.Question, "header": q.Header, "multiSelect": false, "options": opts,
 		})
 	}
 	input, _ := json.Marshal(map[string]any{"questions": questions})
-	r, err := h.Submit(context.Background(), hook.Event{
+	r, err := h.Submit(m.context(), hook.Event{
 		SessionID: p.ThreadID,
 		Event:     "PermissionRequest",
 		ToolName:  "AskUserQuestion",
 		ToolInput: input,
 		Cwd:       cwd,
 	})
+	if m.context().Err() != nil {
+		return
+	}
 	if err != nil || r.Behavior != "allow" {
 		c.replyError(m.ID, -32000, "the user declined to answer")
 		return
 	}
 	answers := map[string]any{}
 	for _, q := range p.Questions {
-		if a := r.Answers[q.Question]; a != "" {
+		if v := r.Values[q.ID]; len(v) > 0 {
+			answers[q.ID] = map[string]any{"answers": v}
+		} else if a := r.Answers[q.Question]; a != "" {
 			answers[q.ID] = map[string]any{"answers": []string{a}}
 		}
 	}
@@ -555,7 +538,7 @@ func (c *Client) permissionsApproval(m rpcMessage) {
 
 	result := map[string]any{"permissions": map[string]any{}}
 	if h != nil {
-		r, err := h.Submit(context.Background(), hook.Event{
+		r, err := h.Submit(m.context(), hook.Event{
 			SessionID:   p.ThreadID,
 			Event:       "PermissionRequest",
 			ToolName:    "Permissions",
@@ -575,7 +558,9 @@ func (c *Client) permissionsApproval(m rpcMessage) {
 			}
 		}
 	}
-	c.replyResult(m.ID, result)
+	if m.context().Err() == nil {
+		c.replyResult(m.ID, result)
+	}
 }
 
 func (c *Client) approval(m rpcMessage) {
@@ -583,6 +568,9 @@ func (c *Client) approval(m rpcMessage) {
 	_ = json.Unmarshal(m.Params, &p)
 	var sid, cwd, command string
 	_ = json.Unmarshal(p["threadId"], &sid)
+	if sid == "" {
+		_ = json.Unmarshal(p["conversationId"], &sid)
+	}
 	_ = json.Unmarshal(p["cwd"], &cwd)
 	_ = json.Unmarshal(p["command"], &command)
 	tool := "Bash"
@@ -597,12 +585,16 @@ func (c *Client) approval(m rpcMessage) {
 	c.mu.Unlock()
 	input := json.RawMessage(m.Params)
 	if tool == "Bash" && command != "" {
-		input, _ = json.Marshal(map[string]any{"command": command})
+		details := map[string]any{"command": command}
+		if reason := p["reason"]; len(reason) > 0 {
+			details["reason"] = reason
+		}
+		input, _ = json.Marshal(details)
 	}
 	decision := "decline"
 	if h != nil {
 		allowAlways := supportsAllowAlways(m.Method, p["availableDecisions"])
-		if r, err := h.Submit(context.Background(), hook.Event{SessionID: sid, Event: "PermissionRequest", ToolName: tool, ToolInput: input, Cwd: cwd, AllowAlways: allowAlways}); err == nil && r.Behavior == "allow" {
+		if r, err := h.Submit(m.context(), hook.Event{SessionID: sid, Event: "PermissionRequest", ToolName: tool, ToolInput: input, Cwd: cwd, AllowAlways: allowAlways}); err == nil && r.Behavior == "allow" {
 			if r.Scope == "session" && allowAlways {
 				decision = "acceptForSession"
 			} else {
@@ -620,7 +612,9 @@ func (c *Client) approval(m rpcMessage) {
 			decision = "denied"
 		}
 	}
-	c.replyResult(m.ID, map[string]any{"decision": decision})
+	if m.context().Err() == nil {
+		c.replyResult(m.ID, map[string]any{"decision": decision})
+	}
 }
 
 func supportsAllowAlways(method string, availableDecisions json.RawMessage) bool {
@@ -663,6 +657,9 @@ func (c *Client) failProcess(cmd *exec.Cmd, err error) {
 	c.cmd = nil
 	c.in = nil
 	c.waitDone = nil
+	for _, cancel := range c.requests {
+		cancel()
+	}
 	pending := c.pending
 	turns := c.turns
 	c.pending = map[string]chan response{}
@@ -792,7 +789,8 @@ func (c *Client) StartTurnWithModel(ctx context.Context, id, prompt, cwd, model 
 		c.threads[id] = cwd
 		c.mu.Unlock()
 	}
-	stream := &turnStream{done: make(chan TurnResult, 1), deltas: make(chan Delta, 256)}
+	interactions, cancel := context.WithCancel(ctx)
+	stream := &turnStream{interactions: interactions, cancel: cancel, done: make(chan TurnResult, 1), deltas: make(chan Delta, 256)}
 	c.mu.Lock()
 	c.turns[id] = stream
 	c.mu.Unlock()
@@ -815,6 +813,7 @@ func (c *Client) StartTurnWithModel(ctx context.Context, id, prompt, cwd, model 
 		} `json:"turn"`
 	}
 	if err := c.call(ctx, "turn/start", params, &started); err != nil {
+		cancel()
 		c.mu.Lock()
 		delete(c.turns, id)
 		c.mu.Unlock()

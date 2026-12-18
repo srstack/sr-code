@@ -1,6 +1,6 @@
-// usher-lark mirrors usher's Claude Code sessions into a Lark/Feishu group
-// chat, one thread per session. It is an out-of-process usher plugin: it
-// consumes the Router through usher's plugin socket and talks to Lark through
+// srcode-lark mirrors SR Code's Claude Code sessions into a Lark/Feishu group
+// chat, one thread per session. It is an out-of-process SR Code plugin: it
+// consumes the Router through SR Code's plugin socket and talks to Lark through
 // the official SDK's websocket long connection (no public endpoint needed).
 //
 // Setup (Lark developer console):
@@ -53,13 +53,13 @@ func main() {
 		return
 	}
 	if err := run(os.Args[1:]); err != nil {
-		fmt.Fprintln(os.Stderr, "usher-lark:", err)
+		fmt.Fprintln(os.Stderr, "srcode-lark:", err)
 		os.Exit(1)
 	}
 }
 
 func run(args []string) error {
-	fs := flag.NewFlagSet("usher-lark", flag.ExitOnError)
+	fs := flag.NewFlagSet("srcode-lark", flag.ExitOnError)
 	appID := fs.String("app-id", "", "Lark app id (cli_...)")
 	chatID := fs.String("chat-id", "", "group chat id to mirror sessions into (oc_...)")
 	allowedUsers := fs.String("allowed-user-ids", "",
@@ -67,7 +67,7 @@ func run(args []string) error {
 	domain := fs.String("domain", "feishu",
 		`API domain: "feishu" (open.feishu.cn), "lark" (open.larksuite.com), or a full base URL`)
 	socket := fs.String("usher-socket", defaultPluginSocket(),
-		"path to usher's plugin API socket (usher serve creates it in its data dir)")
+		"path to SR Code's plugin API socket (srcode serve creates it in its data dir)")
 	statePath := fs.String("state", defaultStatePath(),
 		"session→thread map file; threads are re-adopted across restarts")
 	defaultCwd := fs.String("default-cwd", "/tmp",
@@ -105,7 +105,7 @@ func run(args []string) error {
 	err = router.Ping(pingCtx)
 	pingCancel()
 	if err != nil {
-		return fmt.Errorf("usher plugin socket %s unreachable (is usher serve running?): %w", *socket, err)
+		return fmt.Errorf("SR Code plugin socket %s unreachable (is srcode serve running?): %w", *socket, err)
 	}
 
 	hub, err := NewHub(newLarkClient(*appID, secret, baseURL), router, Config{
@@ -139,7 +139,7 @@ func run(args []string) error {
 		).Start(ctx)
 	}()
 
-	logger.Info("usher-lark started", "chat", *chatID, "domain", baseURL, "socket", *socket)
+	logger.Info("srcode-lark started", "chat", *chatID, "domain", baseURL, "socket", *socket)
 
 	hubErr := make(chan error, 1)
 	go func() { hubErr <- hub.Run(ctx) }()
@@ -181,7 +181,7 @@ func splitIDs(s string) []string {
 	return ids
 }
 
-// defaultPluginSocket derives the socket path the same way `usher serve`
+// defaultPluginSocket derives the socket path the same way `srcode serve`
 // does — pluginapi owns the rendezvous, so the two binaries can't drift.
 func defaultPluginSocket() string {
 	if dir := pluginapi.DefaultDataDir(); dir != "" {
@@ -190,7 +190,7 @@ func defaultPluginSocket() string {
 	return ""
 }
 
-// defaultStatePath keeps the thread map next to usher's other state.
+// defaultStatePath keeps the thread map next to SR Code's other state.
 func defaultStatePath() string {
 	if dir := pluginapi.DefaultDataDir(); dir != "" {
 		return filepath.Join(dir, "lark-threads.json")

@@ -16,6 +16,8 @@ import (
 	"os/exec"
 	"sync"
 	"time"
+
+	"github.com/nexustar/usher/internal/hook"
 )
 
 // Conn is one ACP child process's stdio transport.
@@ -28,7 +30,9 @@ type Conn struct {
 	nextID  int64
 
 	onUpdate  func(Update)
-	onRequest func(id json.RawMessage, m ServerRequest) // server→client requests (permissions)
+	hooks     *hook.Manager
+	cwd       string
+	turn      *interactionTurn // guarded by updateMu
 	writeMu   sync.Mutex
 	writeErr  error
 	done      chan struct{}
@@ -94,32 +98,26 @@ type ServerRequest struct {
 
 // PermissionParams is the session/request_permission payload.
 type PermissionParams struct {
-	SessionID string `json:"sessionId"`
-	ToolCall  struct {
-		ToolCallID string          `json:"toolCallId"`
-		Name       string          `json:"name"`
-		Title      string          `json:"title"`
-		Kind       string          `json:"kind"`
-		RawInput   json.RawMessage `json:"rawInput"`
-	} `json:"toolCall"`
-	Options []struct {
-		OptionID string `json:"optionId"`
-		Name     string `json:"name"`
-		Kind     string `json:"kind"` // allow_once | allow_always | reject_once | reject_always
-	} `json:"options"`
+	SessionID string        `json:"sessionId"`
+	ToolCall  Update        `json:"toolCall"`
+	Options   []hook.Option `json:"options"`
 }
 
 // StartWorker starts a reusable session process. A turn's context only
 // governs its own RPCs. Cancelling it after the turn must not kill the
 // process already handling the next queued prompt. The owner calls Close.
-func StartWorker(name string, args []string, dir string, onRequest func(json.RawMessage, ServerRequest)) (*Conn, error) {
-	return Start(context.Background(), name, args, dir, nil, onRequest)
+func StartWorker(name string, args []string, dir string, hooks *hook.Manager) (*Conn, error) {
+	return start(context.Background(), name, args, dir, nil, nil, hooks)
 }
 
 // Start launches cmd and reads its stdout as the ACP stream. onUpdate receives
 // session/update notifications; onRequest receives server→client requests and
 // must answer via Respond.
 func Start(ctx context.Context, name string, args []string, dir string, onUpdate func(Update), onRequest func(id json.RawMessage, m ServerRequest)) (*Conn, error) {
+	return start(ctx, name, args, dir, onUpdate, onRequest, nil)
+}
+
+func start(ctx context.Context, name string, args []string, dir string, onUpdate func(Update), onRequest func(id json.RawMessage, m ServerRequest), hooks *hook.Manager) (*Conn, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	if dir != "" {
 		cmd.Dir = dir
@@ -140,11 +138,14 @@ func Start(ctx context.Context, name string, args []string, dir string, onUpdate
 		return nil, err
 	}
 	c := &Conn{
-		in:      stdin,
-		process: cmd.Process,
-		out:     bufio.NewScanner(stdout),
-		pending: map[int64]chan rpcResult{},
-		done:    make(chan struct{}),
+		in:       stdin,
+		hooks:    hooks,
+		cwd:      dir,
+		onUpdate: onUpdate,
+		process:  cmd.Process,
+		out:      bufio.NewScanner(stdout),
+		pending:  map[int64]chan rpcResult{},
+		done:     make(chan struct{}),
 	}
 	c.out.Buffer(make([]byte, 64<<10), 32<<20)
 	// Agent logs (diagnostics) — drain so the child never blocks on stderr;
@@ -152,7 +153,7 @@ func Start(ctx context.Context, name string, args []string, dir string, onUpdate
 	var errTail tailBuffer
 	go io.Copy(&errTail, stderr)
 	c.errTail = &errTail
-	go c.readLoop(onUpdate, onRequest)
+	go c.readLoop(onRequest)
 	go func() {
 		_ = cmd.Wait()
 		close(c.done)
@@ -160,7 +161,7 @@ func Start(ctx context.Context, name string, args []string, dir string, onUpdate
 	return c, nil
 }
 
-func (c *Conn) readLoop(onUpdate func(Update), onRequest func(id json.RawMessage, m ServerRequest)) {
+func (c *Conn) readLoop(onRequest func(id json.RawMessage, m ServerRequest)) {
 	for c.out.Scan() {
 		line := c.out.Bytes()
 		if len(line) == 0 {
@@ -196,8 +197,14 @@ func (c *Conn) readLoop(onUpdate func(Update), onRequest func(id json.RawMessage
 			}
 		case hasID && head.Method != "":
 			// server→client request
+			req := ServerRequest{ID: head.ID, Method: head.Method, Params: head.Params}
 			if onRequest != nil {
-				go onRequest(head.ID, ServerRequest{ID: head.ID, Method: head.Method, Params: head.Params})
+				go onRequest(head.ID, req)
+			} else {
+				c.updateMu.RLock()
+				turn := c.turn
+				c.updateMu.RUnlock()
+				c.dispatchInteraction(turn, req)
 			}
 		case head.Method == "session/update":
 			var m struct {
@@ -207,11 +214,15 @@ func (c *Conn) readLoop(onUpdate func(Update), onRequest func(id json.RawMessage
 				} `json:"params"`
 			}
 			c.updateMu.RLock()
-			h := c.onUpdate
+			h, turn := c.onUpdate, c.turn
 			c.updateMu.RUnlock()
 			if json.Unmarshal(line, &m) == nil && h != nil {
-				m.Params.Update.SessionID = m.Params.SessionID
-				h(m.Params.Update)
+				u := m.Params.Update
+				u.SessionID = m.Params.SessionID
+				if turn != nil && turn.id == u.SessionID {
+					turn.observe(u)
+				}
+				h(u)
 			}
 		}
 	}
@@ -219,6 +230,8 @@ func (c *Conn) readLoop(onUpdate func(Update), onRequest func(id json.RawMessage
 
 // Done closes when the child process exits.
 func (c *Conn) Done() <-chan struct{} { return c.done }
+
+func (c *Conn) PID() int { return c.process.Pid }
 
 // Call issues one request and waits for its response.
 func (c *Conn) Call(ctx context.Context, method string, params any) (json.RawMessage, error) {
@@ -287,6 +300,11 @@ func (c *Conn) RespondError(id json.RawMessage, code int, message string) error 
 func (c *Conn) Close() error {
 	var err error
 	c.closeOnce.Do(func() {
+		c.updateMu.RLock()
+		if c.turn != nil {
+			c.turn.stop()
+		}
+		c.updateMu.RUnlock()
 		go func() {
 			select {
 			case <-c.done:
@@ -303,9 +321,13 @@ func (c *Conn) Close() error {
 
 // Initialize performs the ACP handshake.
 func (c *Conn) Initialize(ctx context.Context) error {
+	caps := map[string]any{"fs": map[string]any{"readTextFile": false, "writeTextFile": false}}
+	if c.hooks != nil {
+		caps["elicitation"] = map[string]any{"form": map[string]any{}}
+	}
 	_, err := c.Call(ctx, "initialize", map[string]any{
 		"protocolVersion":    1,
-		"clientCapabilities": map[string]any{"fs": map[string]any{"readTextFile": false, "writeTextFile": false}},
+		"clientCapabilities": caps,
 	})
 	return err
 }
@@ -434,6 +456,12 @@ func (c *Conn) Prompt(ctx context.Context, sessionID, text string) (string, erro
 // The bool reports whether the agent started producing output. Without
 // that evidence a failed RPC may have rejected the prompt before execution.
 func (c *Conn) StreamPrompt(ctx context.Context, id, text string, consume func(Update)) (bool, error) {
+	return c.StreamPromptUntil(ctx, id, text, consume, nil)
+}
+
+// StreamPromptUntil keeps updates and permission requests attached while an
+// agent finishes work it started independently of the prompt RPC.
+func (c *Conn) StreamPromptUntil(ctx context.Context, id, text string, consume func(Update), settle func(context.Context) error) (bool, error) {
 	// If the caller abandons an unfinished RPC (for example, a relay
 	// timeout), retire the worker so its output cannot enter a later turn.
 	// A normal stop uses session/cancel and waits for the RPC to finish.
@@ -452,7 +480,10 @@ func (c *Conn) StreamPrompt(ctx context.Context, id, text string, consume func(U
 	}
 	updates := make(chan Update, 256)
 	stop := make(chan struct{})
-	c.SetUpdateHandler(func(u Update) {
+	permissions, cancelPermissions := context.WithCancel(ctx)
+	c.updateMu.Lock()
+	c.turn = &interactionTurn{id: id, ctx: permissions, stop: cancelPermissions, tools: map[string]Update{}}
+	c.onUpdate = func(u Update) {
 		if u.SessionID != id {
 			return
 		}
@@ -461,27 +492,42 @@ func (c *Conn) StreamPrompt(ctx context.Context, id, text string, consume func(U
 		case <-stop:
 		case <-ctx.Done():
 		}
-	})
-	defer c.SetUpdateHandler(nil)
+	}
+	c.updateMu.Unlock()
+	defer func() {
+		cancelPermissions()
+		c.updateMu.Lock()
+		c.turn, c.onUpdate = nil, nil
+		c.updateMu.Unlock()
+	}()
 	defer close(stop)
 
-	done := make(chan error, 1)
+	type result struct {
+		accepted bool
+		err      error
+	}
+	done := make(chan result, 1)
 	go func() {
 		_, err := c.Prompt(ctx, id, text)
-		done <- err
+		accepted := err == nil
+		if err == nil && settle != nil {
+			err = settle(permissions)
+		}
+		done <- result{accepted, err}
 	}()
 	for {
 		select {
 		case u := <-updates:
 			deliver(u)
-		case err := <-done:
+		case res := <-done:
 			for range len(updates) {
 				if ctx.Err() != nil {
 					return observed, ctx.Err()
 				}
 				deliver(<-updates)
 			}
-			return observed, err
+			// A failure while settling must never requeue an accepted prompt.
+			return observed || (res.accepted && res.err != nil), res.err
 		case <-ctx.Done():
 			return observed, ctx.Err()
 		}
@@ -496,5 +542,14 @@ func (c *Conn) Cancel(ctx context.Context, sessionID string) error {
 	if err != nil {
 		return err
 	}
-	return c.writeLine(body)
+	c.updateMu.RLock()
+	turn := c.turn
+	c.updateMu.RUnlock()
+	if err := c.writeLine(body); err != nil {
+		return err
+	}
+	if turn != nil && turn.id == sessionID {
+		turn.stop()
+	}
+	return nil
 }

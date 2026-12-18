@@ -186,7 +186,7 @@ export function renderSidebarSessions(allSessions) {
       <ul class="sidebar-list">${rows.sort(byRecent).map(s => renderItem(s, true)).join('')}</ul>
     </section>` : '');
   };
-  paintSection('sidebar-review', 'Needs approval', review);
+  paintSection('sidebar-review', 'Needs attention', review);
   paintSection('sidebar-running', 'Running', running);
   paintSection('sidebar-pinned', 'Pinned', pinned);
 

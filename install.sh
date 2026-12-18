@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
-# Install usher from a GitHub release binary.
+# Install SR Code from a GitHub release binary.
 #
-#   curl -fsSL https://raw.githubusercontent.com/nexustar/usher/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/srstack/sr-code/main/install.sh | bash
 #
 # What it does:
-#   1. Downloads the latest release binary to ~/.local/bin/usher (override with USHER_INSTALL_DIR)
+#   1. Downloads the latest release binary to ~/.local/bin/srcode (override with SRCODE_INSTALL_DIR)
 #   2. Installs a user-level service (launchd on macOS, systemd on Linux)
 #
 # To uninstall:
-#   usher setup --remove
-#   # macOS:  launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/io.github.nexustar.usher.plist
-#   # Linux:  systemctl --user disable --now usher
-#   rm ~/.local/bin/usher
+#   srcode setup --remove
+#   # macOS:  launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/io.github.srstack.srcode.plist
+#   # Linux:  systemctl --user disable --now srcode
+#   rm ~/.local/bin/srcode
 
 set -euo pipefail
 
-REPO="nexustar/usher"
-INSTALL_DIR="${USHER_INSTALL_DIR:-$HOME/.local/bin}"
+REPO="srstack/sr-code"
+INSTALL_DIR="${SRCODE_INSTALL_DIR:-${USHER_INSTALL_DIR:-$HOME/.local/bin}}"
 
 # --- helpers ----------------------------------------------------------------
 
@@ -51,16 +51,21 @@ detect_platform() {
 
 # --- download ---------------------------------------------------------------
 
-download_binary() {
+download_binary() (
   need curl
 
-  local url="https://github.com/${REPO}/releases/latest/download/usher-${PLATFORM}"
+  local url="https://github.com/${REPO}/releases/latest/download/srcode-${PLATFORM}"
   mkdir -p "$INSTALL_DIR"
 
-  info "Downloading usher-${PLATFORM} → ${INSTALL_DIR}/usher"
-  curl -fSL --progress-bar "$url" -o "${INSTALL_DIR}/usher"
-  chmod +x "${INSTALL_DIR}/usher"
-}
+  info "Downloading srcode-${PLATFORM} → ${INSTALL_DIR}/srcode"
+  # Replace a running binary only after the download completes.
+  local tmp
+  tmp="$(mktemp "${INSTALL_DIR}/.srcode.XXXXXX")"
+  trap 'rm -f "$tmp"' EXIT
+  curl -fSL --progress-bar "$url" -o "$tmp"
+  chmod 755 "$tmp"
+  mv -f "$tmp" "${INSTALL_DIR}/srcode"
+)
 
 # --- ensure PATH ------------------------------------------------------------
 
@@ -93,19 +98,13 @@ ensure_path() {
 
 install_service_darwin() {
   local plist_dir="$HOME/Library/LaunchAgents"
-  local plist="${plist_dir}/io.github.nexustar.usher.plist"
-  local bin="${INSTALL_DIR}/usher"
+  local plist="${plist_dir}/io.github.srstack.srcode.plist"
+  local bin="${INSTALL_DIR}/srcode"
 
   mkdir -p "$plist_dir"
 
-  # Collect PATH dirs that contain claude / codex / usher.
-  local svc_path=""
-  for cmd in claude codex; do
-    local p
-    p="$(command -v "$cmd" 2>/dev/null || true)"
-    [ -n "$p" ] && svc_path="${svc_path:+${svc_path}:}$(dirname "$p")"
-  done
-  svc_path="${svc_path:+${svc_path}:}${INSTALL_DIR}:/usr/bin:/bin"
+  local svc_path
+  svc_path="$(service_path)"
 
   cat > "$plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -114,7 +113,7 @@ install_service_darwin() {
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>io.github.nexustar.usher</string>
+  <string>io.github.srstack.srcode</string>
   <key>ProgramArguments</key>
   <array>
     <string>${bin}</string>
@@ -125,9 +124,9 @@ install_service_darwin() {
   <key>KeepAlive</key>
   <true/>
   <key>StandardOutPath</key>
-  <string>/tmp/usher.log</string>
+  <string>/tmp/srcode.log</string>
   <key>StandardErrorPath</key>
-  <string>/tmp/usher.err</string>
+  <string>/tmp/srcode.err</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
@@ -140,52 +139,54 @@ EOF
   launchctl bootout "gui/$(id -u)" "$plist" 2>/dev/null || true
   launchctl bootstrap "gui/$(id -u)" "$plist"
   info "LaunchAgent installed and started"
-  info "  Logs: /tmp/usher.log"
+  info "  Logs: /tmp/srcode.log"
   info "  Stop: launchctl bootout gui/$(id -u) ${plist}"
+}
+
+service_path() {
+  local svc_path="" cmd p
+  for cmd in claude codex kimi dsh opencode2 agy kiro-cli pi tmux; do
+    p="$(command -v "$cmd" 2>/dev/null || true)"
+    [ -n "$p" ] && svc_path="${svc_path:+${svc_path}:}$(dirname "$p")"
+  done
+  printf '%s' "${svc_path:+${svc_path}:}${INSTALL_DIR}:/usr/bin:/bin"
 }
 
 install_service_linux() {
   local unit_dir="$HOME/.config/systemd/user"
-  local unit="${unit_dir}/usher.service"
-  local bin="${INSTALL_DIR}/usher"
+  local unit="${unit_dir}/srcode.service"
+  local bin="${INSTALL_DIR}/srcode"
 
   need systemctl
-
-  # Collect PATH dirs that contain claude / codex / usher.
-  local svc_path=""
-  for cmd in claude codex; do
-    local p
-    p="$(command -v "$cmd" 2>/dev/null || true)"
-    [ -n "$p" ] && svc_path="${svc_path:+${svc_path}:}$(dirname "$p")"
-  done
-  svc_path="${svc_path:+${svc_path}:}${INSTALL_DIR}:/usr/bin:/bin"
+  local svc_path
+  svc_path="$(service_path)"
 
   mkdir -p "$unit_dir"
 
   cat > "$unit" <<EOF
 [Unit]
-Description=usher — Claude/Codex session router
+Description=SR Code — coding agent workspace
 After=network.target
 
 [Service]
 Type=simple
-ExecStart=${bin} serve
+ExecStart="${bin}" serve
 Restart=on-failure
 RestartSec=3
-Environment=PATH=${svc_path}
+Environment="PATH=${svc_path}"
 
 [Install]
 WantedBy=default.target
 EOF
 
   systemctl --user daemon-reload
-  systemctl --user enable --now usher
+  systemctl --user enable --now srcode
   if [ "$(loginctl show-user "$USER" --property=Linger 2>/dev/null)" != "Linger=yes" ]; then
-    info "To keep usher running after logout: sudo loginctl enable-linger $USER"
+    info "To keep srcode running after logout: sudo loginctl enable-linger $USER"
   fi
   info "systemd user service installed and started"
-  info "  Logs: journalctl --user -u usher -f"
-  info "  Stop: systemctl --user disable --now usher"
+  info "  Logs: journalctl --user -u srcode -f"
+  info "  Stop: systemctl --user disable --now srcode"
 }
 
 install_service() {
@@ -201,11 +202,21 @@ main() {
   detect_platform
   download_binary
   ensure_path
+
+  # Preserve custom flags and avoid starting two servers on the same port.
+  local service
+  for service in "$HOME/.config/systemd/user/"{srcode,usher}.service \
+                 "$HOME/Library/LaunchAgents/io.github."{srstack.srcode,nexustar.usher}.plist; do
+    if [ -e "$service" ]; then
+      info "Kept existing service $service. Check its executable path and restart it to use ${INSTALL_DIR}/srcode."
+      return
+    fi
+  done
   install_service
 
   echo
-  info "Done! usher is running on http://127.0.0.1:7777"
-  info "Set a password for remote access: usher set-password"
+  info "Done! srcode is running on http://127.0.0.1:7777"
+  info "Set a password for remote access: srcode set-password"
 }
 
 main "$@"

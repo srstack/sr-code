@@ -258,6 +258,12 @@ func TestReadTurnsPartContentCap(t *testing.T) {
 		t.Fatalf("turns = %+v, want user + assistant with 2 parts", turns)
 	}
 	for i, part := range turns[1].Parts {
+		if part.Type == "tool" {
+			if len(part.Content) != capBytes || !strings.Contains(part.Content, "… (truncated) …") || !strings.HasSuffix(part.Content, "xxx") {
+				t.Errorf("tool output should preserve its tail within %d bytes", capBytes)
+			}
+			continue
+		}
 		if len(part.Content) != capBytes+len("\n… (truncated)") {
 			t.Errorf("part %d content is %d bytes, want capped at %d", i, len(part.Content), capBytes)
 		}

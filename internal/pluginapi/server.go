@@ -69,7 +69,7 @@ func (s *Server) Run(ctx context.Context, path string) error {
 	}
 	errCh := make(chan error, 1)
 	go func() {
-		s.logger.Info("usher plugin api listening", "socket", path)
+		s.logger.Info("SR Code plugin API listening", "socket", path)
 		errCh <- srv.Serve(ln)
 	}()
 	shutdown := func() {
@@ -318,7 +318,7 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 }
 
 // DefaultDataDir resolves usher's data directory ($XDG_DATA_HOME/usher,
-// falling back to ~/.local/share/usher) — the same resolution `usher serve`
+// falling back to ~/.local/share/usher) — the same resolution `srcode serve`
 // uses for its --data-dir default. Exported so out-of-process plugins derive
 // the identical socket rendezvous instead of duplicating the logic.
 func DefaultDataDir() string {
@@ -333,7 +333,7 @@ func DefaultDataDir() string {
 }
 
 // SocketPath returns the plugin API socket path inside dataDir. The one
-// definition both `usher serve` and plugins use.
+// definition both `srcode serve` and plugins use.
 func SocketPath(dataDir string) string {
 	return filepath.Join(dataDir, "plugin.sock")
 }

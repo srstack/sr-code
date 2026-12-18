@@ -12,9 +12,18 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 )
+
+// Option retains the native decision ID. Multiple choices can share a kind.
+type Option struct {
+	OptionID string `json:"optionId"`
+	Name     string `json:"name"`
+	Kind     string `json:"kind"`
+}
 
 // Pending describes a permission request waiting for a user decision.
 type Pending struct {
@@ -27,12 +36,15 @@ type Pending struct {
 	// AllowAlways is true only when the originating backend advertised a
 	// native rule or repeated-approval decision for this request.
 	AllowAlways bool      `json:"allow_always"`
+	Options     []Option  `json:"options,omitempty"`
 	CreatedAt   time.Time `json:"created_at"`
 }
 
 type pendingEntry struct {
 	Pending
-	response chan Response
+	response   chan Response
+	deliver    func(string, Response) error
+	delivering bool
 }
 
 // Response is the user's decision on a pending interaction.
@@ -48,6 +60,10 @@ type Response struct {
 	// updatedInput so claude proceeds with the answer instead of blocking on
 	// the pane TUI selector. Behavior is "allow" in this case.
 	Answers map[string]string `json:"answers,omitempty"`
+	// Values preserves field identity and boundaries even for repeated titles
+	// or labels containing commas. Answers remains compatible with Claude and IM.
+	Values   map[string][]string `json:"values,omitempty"`
+	OptionID string              `json:"option_id,omitempty"`
 }
 
 // Event is the input usher receives from `usher hook` and forwards to Submit.
@@ -59,6 +75,7 @@ type Event struct {
 	ToolInput   json.RawMessage
 	Cwd         string
 	AllowAlways bool
+	Options     []Option
 }
 
 // Manager owns pending interactions and the per-session blanket auto-approve
@@ -159,6 +176,43 @@ func (m *Manager) persistAutoApprove() {
 	}
 }
 
+// UpdatedInput preserves Claude's original fields when returning a tool answer.
+func (r Response) UpdatedInput(raw json.RawMessage) json.RawMessage {
+	if len(r.Answers) == 0 {
+		return raw
+	}
+	var input map[string]json.RawMessage
+	if json.Unmarshal(raw, &input) != nil || input == nil {
+		input = make(map[string]json.RawMessage)
+	}
+	input["answers"], _ = json.Marshal(r.Answers)
+	updated, _ := json.Marshal(input)
+	return updated
+}
+
+func IsQuestion(name string) bool {
+	switch strings.ToLower(strings.ReplaceAll(name, "_", "")) {
+	case "askuserquestion", "askuser", "requestuserinput":
+		return true
+	}
+	return false
+}
+
+// NeedsChoice reports when a generic allow/deny action loses the user's intent.
+func NeedsChoice(name string, options []Option) bool {
+	if IsQuestion(name) {
+		return true
+	}
+	seen := map[string]bool{}
+	for _, opt := range options {
+		if seen[opt.Kind] {
+			return true
+		}
+		seen[opt.Kind] = true
+	}
+	return len(options) > 0 && !seen["allow_once"]
+}
+
 // QuickDecide settles ev from blanket auto-approve without UI; returns
 // (zero, false) when input is needed.
 func (m *Manager) QuickDecide(ev Event) (Response, bool) {
@@ -166,7 +220,7 @@ func (m *Manager) QuickDecide(ev Event) (Response, bool) {
 	// from blanket auto-approve would let the tool run and block on the pane TUI
 	// selector — the very thing usher routes around.
 	// Always defer it to the web UI for an explicit per-call choice.
-	if ev.ToolName == "AskUserQuestion" {
+	if NeedsChoice(ev.ToolName, ev.Options) {
 		return Response{}, false
 	}
 	if m.IsAutoApprove(ev.SessionID) {
@@ -211,11 +265,7 @@ func (m *Manager) Submit(ctx context.Context, ev Event) (Response, error) {
 	}
 }
 
-func (m *Manager) submit(ctx context.Context, ev Event) (Response, error) {
-	if resp, ok := m.QuickDecide(ev); ok {
-		return resp, nil
-	}
-
+func (m *Manager) register(ev Event, deliver func(string, Response) error) *pendingEntry {
 	p := &pendingEntry{
 		Pending: Pending{
 			ID:          newID(),
@@ -225,15 +275,47 @@ func (m *Manager) submit(ctx context.Context, ev Event) (Response, error) {
 			ToolInput:   ev.ToolInput,
 			Cwd:         ev.Cwd,
 			AllowAlways: ev.AllowAlways,
+			Options:     ev.Options,
 			CreatedAt:   time.Now().UTC(),
 		},
-		response: make(chan Response, 1),
+		response: make(chan Response, 1), deliver: deliver,
 	}
 	m.mu.Lock()
 	m.pending[p.ID] = p
 	m.mu.Unlock()
 	m.notifyPending(p.Pending)
 
+	return p
+}
+
+// OfferQuestion leaves a nonblocking question visible until the answer is
+// delivered, skipped, or withdrawn. Delivery errors keep the form retryable.
+func (m *Manager) OfferQuestion(session string, input json.RawMessage, deliver func(string, Response) error) {
+	m.register(Event{SessionID: session, Event: "AsyncQuestion", ToolName: "AskUserQuestion", ToolInput: input}, deliver)
+}
+
+func (m *Manager) WithdrawQuestions(session string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, p := range m.pending {
+		if p.SessionID == session && p.deliver != nil {
+			delete(m.pending, id)
+		}
+	}
+}
+
+func (m *Manager) Pending(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.pending[id] != nil
+}
+
+func (m *Manager) submit(ctx context.Context, ev Event) (Response, error) {
+	if resp, ok := m.QuickDecide(ev); ok {
+		return resp, nil
+	}
+
+	p := m.register(ev, nil)
 	defer func() {
 		m.mu.Lock()
 		delete(m.pending, p.ID)
@@ -256,6 +338,13 @@ func (m *Manager) List() []Pending {
 	for _, p := range m.pending {
 		out = append(out, p.Pending)
 	}
+	sort.Slice(out, func(i, j int) bool {
+		// Surface blocking prompts before optional async questions.
+		if (out[i].Event == "AsyncQuestion") != (out[j].Event == "AsyncQuestion") {
+			return out[j].Event == "AsyncQuestion"
+		}
+		return out[i].CreatedAt.Before(out[j].CreatedAt)
+	})
 	return out
 }
 
@@ -284,14 +373,10 @@ func (m *Manager) SubscribePending() (<-chan Pending, func()) {
 
 func (m *Manager) notifyPending(p Pending) {
 	m.subMu.Lock()
-	chans := make([]chan Pending, 0, len(m.pendingSubs))
-	for s := range m.pendingSubs {
-		chans = append(chans, s.ch)
-	}
-	m.subMu.Unlock()
-	for _, ch := range chans {
+	defer m.subMu.Unlock()
+	for sub := range m.pendingSubs {
 		select {
-		case ch <- p:
+		case sub.ch <- p:
 		default:
 		}
 	}
@@ -301,10 +386,13 @@ func (m *Manager) notifyPending(p Pending) {
 // Returns an error if the ID is unknown or the entry has already been resolved.
 func (m *Manager) Respond(id string, r Response) error {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	p, ok := m.pending[id]
-	m.mu.Unlock()
 	if !ok {
 		return errors.New("interaction not found")
+	}
+	if r.Behavior == "allow" && r.OptionID == "" && NeedsChoice(p.ToolName, p.Options) && r.Answers == nil && r.Values == nil {
+		return errors.New("this interaction requires a choice")
 	}
 	if r.Scope == "session" {
 		if r.Behavior != "allow" {
@@ -314,8 +402,27 @@ func (m *Manager) Respond(id string, r Response) error {
 			return errors.New("session approval is not available for this interaction")
 		}
 	}
+	if p.deliver != nil {
+		if p.delivering {
+			return errors.New("already submitting")
+		}
+		if r.Behavior == "deny" {
+			delete(m.pending, id)
+			return nil
+		}
+		p.delivering = true
+		m.mu.Unlock()
+		err := p.deliver(id, r)
+		m.mu.Lock()
+		p.delivering = false
+		if err == nil {
+			delete(m.pending, id)
+		}
+		return err
+	}
 	select {
 	case p.response <- r:
+		delete(m.pending, id)
 		return nil
 	default:
 		return errors.New("already resolved")

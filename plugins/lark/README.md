@@ -1,21 +1,21 @@
-# usher-lark
+# srcode-lark
 
-Mirrors usher's sessions into a Lark / Feishu (飞书) group chat, one thread
+Mirrors SR Code's sessions into a Lark / Feishu (飞书) group chat, one thread
 per session: assistant replies stream into the thread, typing in the thread
 sends to that session, and permission prompts are interactive cards with
 Allow / Deny buttons.
 
-This is an out-of-process **usher plugin**. It lives in its own Go module so
-the Lark SDK's dependency tree (websocket, protobuf) never enters usher's
-`go.mod`, and talks to a running `usher serve` through the plugin socket
+This is an out-of-process **SR Code plugin**. It lives in its own Go module so
+the Lark SDK's dependency tree (websocket, protobuf) never enters SR Code's
+`go.mod`, and talks to a running `srcode serve` through the plugin socket
 (`<data-dir>/plugin.sock`). Events arrive over the SDK's websocket long
-connection — no public HTTPS endpoint is needed, matching usher's
+connection — no public HTTPS endpoint is needed, matching SR Code's
 loopback/Tailscale deployment model.
 
 ## Build
 
 ```sh
-make lark          # from the repo root; builds ./usher-lark
+make lark          # from the repo root; builds ./srcode-lark
 ```
 
 ## Lark app setup (once)
@@ -38,15 +38,15 @@ make lark          # from the repo root; builds ./usher-lark
 
 ```sh
 export LARK_APP_SECRET=...       # from the app's credentials page
-./usher-lark \
+./srcode-lark \
   --app-id cli_xxx \
   --chat-id oc_xxx \
   --allowed-user-ids ou_xxx      # your open_id; empty = any canonical chat member, disables guest sessions
 ```
 
 `--domain lark` switches to open.larksuite.com (default is feishu).
-`usher serve` must already be running on the same machine; the plugin fails
-fast when the socket is unreachable and reconnects automatically if usher
+`srcode serve` must already be running on the same machine; the plugin fails
+fast when the socket is unreachable and reconnects automatically if SR Code
 restarts.
 
 ## Guest sessions
@@ -58,7 +58,7 @@ bot in any Lark group where the bot is present:
 @bot [--cwd /path] [--backend backend-name] [--model model-name] instruction
 ```
 
-The first mention creates a new usher session rooted at that Lark message.
+The first mention creates a new SR Code session rooted at that Lark message.
 Later mentions in the same thread are turn boundaries: messages between
 mentions are pulled from Lark history and included as background context, but
 they are not sent as prompts by themselves.

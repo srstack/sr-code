@@ -134,6 +134,7 @@ func (a *LegacyAssembler) FeedLineParts(raw []byte) ([]core.Turn, []*core.TurnPa
 				p = core.TurnPart{Type: "thinking", Content: d.Text, Time: ts}
 			case "toolUse":
 				var d struct {
+					ToolEdits []core.ToolEdit `json:"toolEdits"`
 					ToolUseID string          `json:"toolUseId"`
 					Name      string          `json:"name"`
 					Input     json.RawMessage `json:"input"`
@@ -142,6 +143,10 @@ func (a *LegacyAssembler) FeedLineParts(raw []byte) ([]core.Turn, []*core.TurnPa
 					continue
 				}
 				p = core.TurnPart{Type: "tool", ToolName: d.Name, ToolUseID: d.ToolUseID, ToolTarget: toolTarget(d.Input), Time: ts}
+				p.RecordToolInput(d.Input)
+				if len(d.ToolEdits) > 0 {
+					p.ToolEdits = d.ToolEdits
+				}
 			default:
 				continue
 			}
@@ -159,7 +164,9 @@ func (a *LegacyAssembler) FeedLineParts(raw []byte) ([]core.Turn, []*core.TurnPa
 				continue
 			}
 			var d struct {
-				ToolUseID string `json:"toolUseId"`
+				ToolEdits []core.ToolEdit `json:"toolEdits"`
+				ToolUseID string          `json:"toolUseId"`
+				Status    string          `json:"status"`
 				Content   []struct {
 					Kind string          `json:"kind"` // text | json
 					Data json.RawMessage `json:"data"`
@@ -172,6 +179,12 @@ func (a *LegacyAssembler) FeedLineParts(raw []byte) ([]core.Turn, []*core.TurnPa
 			joined := false
 			for i := len(a.cur.Parts) - 1; i >= 0; i-- {
 				if a.cur.Parts[i].ToolUseID == d.ToolUseID {
+					if len(d.ToolEdits) > 0 {
+						a.cur.Parts[i].ToolEdits = d.ToolEdits
+					}
+					a.cur.Parts[i].Failed = d.Status == "error" || d.Status == "failed"
+					a.cur.Parts[i].DurationMs = max(0, ts.Sub(a.cur.Parts[i].Time).Milliseconds())
+					a.cur.Parts[i].ToolFenced = terminalOutputTool(a.cur.Parts[i].ToolName)
 					a.cur.Parts[i].Content = renderToolResult(a.cur.Parts[i].ToolName, body)
 					p := a.cur.Parts[i]
 					parts = append(parts, &p)

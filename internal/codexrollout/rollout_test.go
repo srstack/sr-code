@@ -469,7 +469,7 @@ func TestTurnReviewPreservesStructuredEditsAndFailures(t *testing.T) {
 	a.Feed([]byte(`{"type":"event_msg","payload":{"type":"exec_command_end","command":["test"],"exit_code":1}}`))
 	a.Feed([]byte(`{"type":"event_msg","payload":{"type":"patch_apply_end","success":false,"stderr":"not applied"}}`))
 	turn := a.Flush()
-	if turn == nil || len(turn.Parts) != 3 || len(turn.Parts[0].ToolEdits) != 2 || !turn.Parts[1].Failed || !turn.Parts[2].Failed {
+	if turn == nil || len(turn.Parts) != 3 || len(turn.Parts[0].ToolEdits) != 2 || turn.Parts[1].ToolDetail != "Exit 1" || !turn.Parts[1].Failed || !turn.Parts[2].Failed {
 		t.Fatalf("persisted tool results = %+v", turn)
 	}
 }
@@ -642,5 +642,22 @@ func TestReadSessionMetaUsesLatestCodexUsageSnapshot(t *testing.T) {
 	u := meta.Runtime
 	if u.ContextTokens != 14 || u.ContextWindow != 100 || u.Model != "gpt-5.5" || u.Effort != "high" {
 		t.Fatalf("usage = %+v", u)
+	}
+}
+
+func TestCommandEnvelopeAndEmptyCompletion(t *testing.T) {
+	a := NewAssembler()
+	a.Feed([]byte(`{"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"call","arguments":"{\"cmd\":\"go test\",\"workdir\":\"/repo\"}"}}`))
+	_, p := a.Feed([]byte(`{"type":"response_item","payload":{"type":"function_call_output","call_id":"call","output":"Chunk ID: abc\nWall time: 1.25 seconds\nProcess exited with code 2\nOutput:\n  fail\nProcess exited with code 0"}}`))
+	if p == nil || !p.Failed || p.DurationMs != 1250 || p.ToolDetail != "Exit 2 · In /repo" || !p.ToolFenced || !strings.Contains(p.Content, "\n  fail\nProcess exited with code 0") {
+		t.Fatalf("wrong exit: %+v", p)
+	}
+	_, p = a.Feed([]byte(`{"type":"event_msg","payload":{"type":"exec_command_end","command":["true"],"exit_code":0}}`))
+	if p == nil || p.Failed || p.Content != "(no output)" || p.ToolDetail != "Exit 0" {
+		t.Fatal(p)
+	}
+	_, p = a.Feed([]byte(`{"type":"event_msg","payload":{"type":"mcp_tool_call_end","call_id":"e","invocation":{"tool":"read"},"result":{"Err":{"message":"missing"}}}}`))
+	if p == nil || !p.Failed || !strings.Contains(p.Content, "missing") {
+		t.Fatal(p)
 	}
 }

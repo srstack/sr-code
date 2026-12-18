@@ -267,6 +267,9 @@ func TestReadTurns_RichToolResults(t *testing.T) {
 	}
 
 	edit := tools[0]
+	if len(edit.ToolEdits) != 1 || !strings.HasPrefix(edit.ToolEdits[0].Patch, "@@ -1,1 +1,2 @@") {
+		t.Fatalf("missing native patch: %+v", edit.ToolEdits)
+	}
 	if edit.ToolName != "Edit" {
 		t.Errorf("edit.ToolName = %q", edit.ToolName)
 	}
@@ -289,7 +292,7 @@ func TestReadTurns_RichToolResults(t *testing.T) {
 	if bash.ToolName != "Bash" {
 		t.Errorf("bash.ToolName = %q", bash.ToolName)
 	}
-	if bash.ToolTarget != "go test ./..." {
+	if bash.ToolTarget != "go test ./..." || bash.ToolCommand != "go test ./...\nsecond line" {
 		t.Errorf("bash.ToolTarget = %q", bash.ToolTarget)
 	}
 	if !strings.Contains(bash.Content, "ok  usher  0.01s") {
@@ -301,7 +304,8 @@ func TestRenderToolResult_FallbackUnknownShape(t *testing.T) {
 	// A tool with no special-cased toolUseResult shape falls back to the inline
 	// tool_result text.
 	ev, _ := ParseLine([]byte(`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"g1","content":"match.go\nother.go"}]},"toolUseResult":{"mode":"files_with_matches","numFiles":2}}`))
-	if body := renderToolResult(ev); !strings.Contains(body, "match.go") {
+	_, part := NewAssembler().Feed(ev)
+	if body := part.Content; !strings.Contains(body, "match.go") {
 		t.Errorf("fallback body = %q", body)
 	}
 }
@@ -663,5 +667,15 @@ func TestStreamingToolsPreserveMessageOrder(t *testing.T) {
 	turn := a.Flush()
 	if len(parts) != 1 || parts[0].ToolUseID != "c" || len(turn.Parts) != 6 || turn.Parts[4].Content != "" || turn.Parts[5].Content != "done" {
 		t.Fatalf("wrong pending card updated: %+v", turn)
+	}
+}
+
+func TestParallelResultsSameRecord(t *testing.T) {
+	a := NewAssembler()
+	a.FeedLineParts([]byte(`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"Read","input":{"file_path":"a"}},{"type":"tool_use","id":"b","name":"Bash","input":{"command":"false"}}]}}`))
+	_, parts := a.FeedLineParts([]byte(`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"b","content":"exit 1","is_error":true},{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"hello"},{"type":"image","data":"secret"}]}]},"toolUseResult":{"stdout":"ambiguous"}}`))
+	turn := a.Flush()
+	if len(parts) != 2 || parts[0].ToolUseID != "b" || !parts[0].Failed || parts[1].ToolUseID != "a" || parts[1].Failed || len(turn.Parts) != 2 || turn.Parts[0].Content != "hello\n[Image]" || turn.Parts[1].Content != "exit 1" {
+		t.Fatalf("lost or misattributed a result: %+v", turn)
 	}
 }

@@ -25,6 +25,7 @@ type toolState struct {
 }
 
 type toolMeta struct {
+	Exit  *int   `json:"exit"`
 	Patch string `json:"patch"`
 	Diff  string `json:"diff"`
 }
@@ -80,19 +81,29 @@ func toolResultLine(sessionID, cwd string, p partPayload, ts time.Time) json.Raw
 	body := p.State.Output
 	if p.State.Status == "error" {
 		if p.State.Error != "" {
-			body = p.State.Error
+			if body != "" && body != p.State.Error {
+				body += "\n" + p.State.Error
+			} else {
+				body = p.State.Error
+			}
 		}
 		if body == "" {
 			body = "tool call failed"
 		}
 	}
+	var exit *int
 	if p.State.Metadata != nil {
+		exit = p.State.Metadata.Exit
 		diff := p.State.Metadata.Patch
 		if diff == "" {
 			diff = p.State.Metadata.Diff
 		}
 		if diff != "" {
-			body = fenceDiff(stripDiffHeader(diff))
+			patch := fenceDiff(stripDiffHeader(diff))
+			if body != "" && body != diff && body != patch {
+				patch += "\n" + body
+			}
+			body = patch
 		}
 	}
 	if body == "" {
@@ -109,6 +120,8 @@ func toolResultLine(sessionID, cwd string, p partPayload, ts time.Time) json.Raw
 			"content": []map[string]any{{
 				"type":        "tool_result",
 				"tool_use_id": p.CallID,
+				"is_error":    p.State.Status == "error" || exit != nil && *exit != 0,
+				"exitCode":    exit,
 				"content":     body,
 			}},
 		},

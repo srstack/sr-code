@@ -119,7 +119,7 @@ async function removeSelected() {
           <a :href="'#/s/' + encodeURIComponent(session.id)" class="td-active-card" :class="{ 'needs-review': session.review }">
             <span class="td-active-card-top">
               <span aria-hidden="true" class="session-agent-icon" v-html="backendIcon(session.backend)"></span>
-              <span class="td-active-status">{{ session.review ? 'Needs approval' : 'Running' }}</span>
+              <span class="td-active-status">{{ session.review ? 'Needs attention' : 'Running' }}</span>
             </span>
             <strong class="td-active-title">{{ session.title }}</strong>
             <span class="td-active-meta">{{ session.backendLabel }}<span v-if="session.cwd"> · {{ session.cwd }}</span></span>
@@ -159,7 +159,7 @@ async function removeSelected() {
               </span>
             </span>
             <span class="td-workspace-row-tail">
-              <Tag v-if="session.review" theme="warning" variant="light" size="small">Needs approval</Tag>
+              <Tag v-if="session.review" theme="warning" variant="light" size="small">Needs attention</Tag>
               <Tag v-else-if="session.status === 'running'" theme="primary" variant="light" size="small">Running</Tag>
               <time v-if="session.last_event_at" :datetime="session.last_event_at">{{ timeLabel(session.last_event_at) }}</time>
             </span>
@@ -172,7 +172,7 @@ async function removeSelected() {
       </ul>
       <p v-else class="td-workspace-empty" role="status">
         {{ loading ? 'Loading sessions…' : error || (search || folder ? 'No sessions match these filters.' :
-          filter === 'review' ? 'No sessions need approval.' : filter === 'active' ? 'No sessions are active.' :
+          filter === 'review' ? 'No sessions need attention.' : filter === 'active' ? 'No sessions are active.' :
             filter === 'archived' ? 'No archived sessions.' : spotlight.length ? 'All recent sessions are in progress.' : 'No sessions yet.') }}
       </p>
     </section>

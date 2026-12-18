@@ -1,3 +1,5 @@
+import { promptSummary } from './state.js';
+
 // Remember a content block, not a percentage of the transcript. The dock,
 // older pages and Markdown changes can all move the text above the reader.
 export function readingPosition(chat) {
@@ -32,27 +34,33 @@ function relativeFile(path, cwd) {
   return path.split('/').some(s => !s || s === '..' || s === '.') ? '' : path;
 }
 
-function toolKind(name) {
+export function toolKind(name) {
   switch (name.toLowerCase().replace(/[_-]/g, '')) {
-    case 'read': case 'readfile': case 'viewfile': return 'read';
+    case 'read': case 'readfile': case 'viewfile': case 'fsread': return 'read';
     case 'edit': case 'multiedit': case 'write': case 'editfile': case 'writefile':
-    case 'replaceinfile': case 'applypatch': return 'edit';
+    case 'replaceinfile': case 'applypatch': case 'strreplacefile': case 'strreplace':
+    case 'strreplaceeditor': case 'fswrite': case 'replacefilecontent': case 'multireplacefilecontent':
+    case 'writetofile': return 'edit';
     case 'shell': case 'bash': case 'localshell': case 'exec': case 'execcommand':
-    case 'execute': case 'runcommand': return 'command';
-    case 'glob': case 'grep': case 'search': case 'websearch': case 'searchfiles': return 'search';
+    case 'execute': case 'runcommand': case 'executebash': return 'command';
+    case 'glob': case 'grep': case 'search': case 'grepsearch': case 'searchfiles':
+    case 'find': case 'findbyname': case 'websearch': case 'searchweb': return 'search';
+    case 'webfetch': case 'fetchurl': case 'readurlcontent': case 'fetch': return 'fetch';
+    case 'task': case 'tasklist': case 'taskoutput': case 'taskcreate': case 'taskget':
+    case 'taskstop': case 'taskupdate': case 'todolist': case 'todowrite': case 'updateplan': return 'task';
     default: return 'other';
   }
 }
 
 function summarizeActivity(parts, cwd, live) {
-  const counts = {read: 0, edit: 0, command: 0, search: 0, other: 0};
+  const counts = {read: 0, edit: 0, command: 0, search: 0, fetch: 0, task: 0, other: 0};
   const reads = new Set();
   const files = new Map();
   let pending = 0, thinking = false, failed = 0;
   for (const p of parts) {
     if (p.type === 'thinking') thinking = true;
     if (p.type !== 'tool' || (p.toolTarget && /(^|__)show_image$/.test(p.toolName))) continue;
-    const kind = toolKind(p.toolName || '');
+    const kind = p.toolEdits?.length ? 'edit' : toolKind(p.toolName || '');
     if (p.failed) failed++;
     if (live && !p.content && !p.failed) {
       pending++;
@@ -77,6 +85,8 @@ function summarizeActivity(parts, cwd, live) {
     labels.push(count(counts.edit, 'edit') + (name ? ' in ' + name : ''));
   }
   if (counts.search) labels.push(`${counts.search} ${counts.search === 1 ? 'search' : 'searches'}`);
+  if (counts.fetch) labels.push(`${counts.fetch} web ${counts.fetch === 1 ? 'fetch' : 'fetches'}`);
+  if (counts.task) labels.push(count(counts.task, 'task operation'));
   if (counts.command) labels.push(count(counts.command, 'command'));
   if (counts.other) labels.push(count(counts.other, 'tool call'));
   if (failed) labels.push(`${failed} failed`);
@@ -302,7 +312,7 @@ export function setupOutline(chat) {
       const button = document.createElement('button');
       button.type = 'button';
       button.dataset.index = i;
-      const title = prompt.querySelector('.content')?.dataset.raw?.trim().replace(/\s+/g, ' ') || 'Message';
+      const title = promptSummary(prompt.querySelector('.content')?.dataset.raw).trim().replace(/\s+/g, ' ') || 'Message';
       button.title = title.slice(0, 400);
       const number = document.createElement('span');
       number.textContent = String(i + 1).padStart(2, '0');

@@ -269,3 +269,19 @@ func (m *Manager) Shutdown() {
 		w.client.Shutdown()
 	}
 }
+
+// Steer delivers an async answer to the specific turn that asked for it.
+// An old answer must never be injected into a newer turn on the same thread.
+func (m *Manager) Steer(ctx context.Context, id, turnID, text string) error {
+	m.mu.Lock()
+	w := m.workers[id]
+	if w == nil || w.ready != nil || !w.busy || turnID == "" {
+		m.mu.Unlock()
+		return fmt.Errorf("Codex turn ended, retry when the session settles")
+	}
+	m.mu.Unlock()
+	return w.client.call(ctx, "turn/steer", map[string]any{
+		"threadId": id, "expectedTurnId": turnID,
+		"input": []map[string]any{{"type": "text", "text": text, "text_elements": []any{}}},
+	}, nil)
+}

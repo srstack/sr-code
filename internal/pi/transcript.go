@@ -141,6 +141,8 @@ func (a *Assembler) FeedLineParts(raw []byte) ([]core.Turn, []*core.TurnPart) {
 			case "toolCall":
 				p.Type, p.ToolName, p.ToolUseID = "tool", b.Name, b.ID
 				p.ToolTarget = toolTarget(b.Name, b.Arguments)
+				p.Time = ts
+				p.RecordToolInput(b.Arguments)
 			default:
 				continue
 			}
@@ -165,6 +167,9 @@ func (a *Assembler) FeedLineParts(raw []byte) ([]core.Turn, []*core.TurnPart) {
 			if a.cur.Parts[i].ToolName == "" {
 				a.cur.Parts[i].ToolName = m.ToolName
 			}
+			a.cur.Parts[i].Failed = m.IsError
+			a.cur.Parts[i].DurationMs = max(0, ts.Sub(a.cur.Parts[i].Time).Milliseconds())
+			a.cur.Parts[i].ToolFenced = terminalOutputTool(a.cur.Parts[i].ToolName)
 			a.cur.Parts[i].Content = renderToolResult(a.cur.Parts[i].ToolName, content)
 			p := a.cur.Parts[i]
 			a.cur.Touch(ts)
@@ -172,7 +177,7 @@ func (a *Assembler) FeedLineParts(raw []byte) ([]core.Turn, []*core.TurnPart) {
 		}
 		// Preserve orphaned results as a tool part rather than leaking raw tool
 		// output into the assistant prose stream.
-		p := core.TurnPart{Type: "tool", Content: renderToolResult(m.ToolName, content), ToolName: m.ToolName, ToolUseID: m.ToolCallID}
+		p := core.TurnPart{Type: "tool", ToolFenced: terminalOutputTool(m.ToolName), Content: renderToolResult(m.ToolName, content), ToolName: m.ToolName, ToolUseID: m.ToolCallID, Failed: m.IsError, Time: ts}
 		a.cur.Parts = append(a.cur.Parts, p)
 		a.cur.Touch(ts)
 		return nil, []*core.TurnPart{&p}
@@ -183,9 +188,9 @@ func (a *Assembler) FeedLineParts(raw []byte) ([]core.Turn, []*core.TurnPart) {
 // renderToolResult fences terminal-style output before shared Markdown rendering.
 func renderToolResult(name, body string) string {
 	if body == "" || !terminalOutputTool(name) {
-		return body
+		return core.ToolOutput(body)
 	}
-	return fence(clampBody(body))
+	return fence(core.ToolOutput(body))
 }
 
 func terminalOutputTool(name string) bool {
@@ -211,18 +216,6 @@ func fence(body string) string {
 	}
 	ticks := strings.Repeat("`", max(3, longest+1))
 	return ticks + "\n" + body + "\n" + ticks
-}
-
-func clampBody(s string) string {
-	const maxBytes = 32 * 1024
-	const maxLines = 400
-	if len(s) > maxBytes {
-		s = s[:maxBytes] + "\n… (truncated)"
-	}
-	if lines := strings.Split(s, "\n"); len(lines) > maxLines {
-		s = strings.Join(append(lines[:maxLines], "… (truncated)"), "\n")
-	}
-	return s
 }
 
 func toolTarget(name string, args json.RawMessage) string {

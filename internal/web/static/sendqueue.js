@@ -1,6 +1,6 @@
 // The router owns the FIFO. A queued prompt is never a transcript message
 // until the backend actually starts it and emits turn.user.
-import { esc, appendDraft, clearDraft, growPrompt, pushSendHistory, resetHistoryNav } from './state.js';
+import { esc, promptSummary, promptText, draftFiles, appendDraft, clearDraft, growPrompt, pushSendHistory, resetHistoryNav } from './state.js';
 import { appendChatMessage } from './render.js';
 import { loadSidebar } from './sidebar.js';
 import { readingPosition, restoreReadingPosition } from './conversation.js';
@@ -29,7 +29,10 @@ export function setupSendQueue(id, chat, model, initial) {
   function setPhase(next) {
     phase = next;
     const label = state.stopping || cancelling ? 'Stopping…' : phase;
-    if (progress.textContent !== label) progress.textContent = label;
+    if (progress.textContent !== label) {
+      progress.textContent = label;
+      progress.title = label;
+    }
   }
 
   function render(running = streaming) {
@@ -37,15 +40,15 @@ export function setupSendQueue(id, chat, model, initial) {
     const busy = !!state.active || streaming;
     const queued = busy || state.queue.length > 0;
     const stopping = state.stopping || cancelling;
-    const hasText = !!input.value.trim();
+    const hasMessage = !!input.value.trim() || draftFiles(draftKey).length > 0;
     activity.dataset.running = String(busy);
     setPhase(running ? phase : 'Waiting for agent');
     stop.hidden = !busy;
     stop.disabled = !state.active || stopping;
     stop.title = state.queue.length ? 'Stop this turn and pause the queue' : 'Stop this turn';
     stop.setAttribute('aria-label', stop.title);
-    send.hidden = busy && !hasText;
-    send.disabled = posting || stopping || !hasText;
+    send.hidden = busy && !hasMessage;
+    send.disabled = posting || stopping || !!input.dataset.uploading || !hasMessage;
     const label = queued ? 'Queue message' : 'Send';
     if (send.title !== label) {
       send.title = label;
@@ -71,7 +74,7 @@ export function setupSendQueue(id, chat, model, initial) {
       <div class="queue-title"><span>${state.paused ? 'Queue paused' : 'Queued'} · ${items.length}</span>${resume}</div>
       ${warning}
       <ol>${items.map((item,i) => `<li data-index="${i}">
-        <span class="queue-text" title="${esc(item.text)}">${esc(item.text)}</span>
+        <span class="queue-text" title="${esc(promptSummary(item.text))}">${esc(promptSummary(item.text))}</span>
         <button type="button" data-action="edit" title="Move to input" aria-label="Move message ${i+1} to input">${icon('<path d="M3 10l8-8 3 3-8 8-4 1 1-4ZM9 4l3 3"/>')}</button>
         <button type="button" data-action="remove" title="Remove from queue" aria-label="Remove message ${i+1}">${icon('<path d="M4 4l8 8m0-8-8 8"/>')}</button>
       </li>`).join('')}</ol>` : '';
@@ -102,16 +105,13 @@ export function setupSendQueue(id, chat, model, initial) {
   }
 
   async function submit() {
-    const text = input.value;
-    if (!text.trim() || posting || cancelling || state.stopping) return;
+    const text = promptText(draftKey, input.value);
+    if (!text.trim() || input.dataset.uploading || posting || cancelling || state.stopping) return;
     posting = true;
     input.value = '';
     clearDraft();
     resetHistoryNav();
     growPrompt(input);
-    const chips = document.getElementById('attach-chips');
-    chips.replaceChildren();
-    chips.hidden = true;
     render();
     let echo;
     if (!streaming && !state.active && !state.queue.length) {
@@ -173,6 +173,7 @@ export function setupSendQueue(id, chat, model, initial) {
   send.addEventListener('click', submit);
   stop.addEventListener('click', cancel);
   input.addEventListener('input', () => render());
+  input.addEventListener('attachmentschange', () => render());
   input.addEventListener('keydown', e => {
     if (e.isComposing || e.key !== 'Enter' || e.shiftKey) return;
     e.preventDefault();

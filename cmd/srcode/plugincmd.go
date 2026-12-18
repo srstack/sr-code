@@ -19,7 +19,7 @@ import (
 func pluginDialer() (*http.Client, string, error) {
 	sockPath := pluginapi.SocketPath(pluginapi.DefaultDataDir())
 	if _, err := os.Stat(sockPath); err != nil {
-		return nil, "", fmt.Errorf("usher is not running (no plugin socket at %s)", sockPath)
+		return nil, "", fmt.Errorf("srcode is not running (no plugin socket at %s)", sockPath)
 	}
 	client := &http.Client{
 		Timeout: 30 * time.Second,
@@ -36,7 +36,7 @@ func pluginDialer() (*http.Client, string, error) {
 // runSendCommand sends a message to a session via the plugin socket.
 func runSendCommand(args []string) error {
 	if len(args) < 2 {
-		return fmt.Errorf("usage: usher send <session-id> <text>")
+		return fmt.Errorf("usage: srcode send <session-id> <text>")
 	}
 	id := args[0]
 	text := strings.Join(args[1:], " ")
@@ -64,7 +64,7 @@ func runSendCommand(args []string) error {
 // runInterruptCommand interrupts a running session via the plugin socket.
 func runInterruptCommand(args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("usage: usher interrupt <session-id>")
+		return fmt.Errorf("usage: srcode interrupt <session-id>")
 	}
 	id := args[0]
 

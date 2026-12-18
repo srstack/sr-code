@@ -436,3 +436,32 @@ func TestChangedSelectionResumesIdleProcess(t *testing.T) {
 		t.Fatalf("launches: %s", raw)
 	}
 }
+
+func TestCanUseToolReturnsQuestionAnswers(t *testing.T) {
+	h := hook.New("")
+	h.SetAutoApprove("sid", true)
+	pending, stop := h.SubscribePending()
+	defer stop()
+	m := New("", "", "", nil, 2, h, nil)
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	p := &process{id: "sid", cwd: "/work", in: w}
+	m.handleControlRequest(p, []byte(`{"type":"control_request","request_id":"req","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","tool_use_id":"q","input":{"questions":[{"question":"Pick?"}]}}}`))
+	select {
+	case q := <-pending:
+		if err := h.Respond(q.ID, hook.Response{Behavior: "allow", Answers: map[string]string{"Pick?": "Blue"}}); err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("auto approved question")
+	}
+	_ = r.SetReadDeadline(time.Now().Add(time.Second))
+	b, err := bufio.NewReader(r).ReadString('\n')
+	if err != nil || !strings.Contains(b, `"answers":{"Pick?":"Blue"}`) || !strings.Contains(b, `"questions":[{"question":"Pick?"}]`) {
+		t.Fatalf("%s %v", b, err)
+	}
+}

@@ -42,7 +42,7 @@ type Sender struct {
 	tail     tailConfig
 }
 
-// claudeMCPConfigArgs writes an MCP config registering `usher mcp-stdio` next to
+// claudeMCPConfigArgs writes an MCP config registering `srcode mcp-stdio` next to
 // the hook socket and returns the `--mcp-config` flags to load it. Returns nil
 // (disabling the feature, not erroring) if the executable can't be resolved, so
 // a write hiccup never blocks spawns.
@@ -55,7 +55,7 @@ func claudeMCPConfigArgs(hookSock string, logger *slog.Logger) []string {
 		exe, err = filepath.Abs(exe)
 	}
 	if err != nil {
-		logger.Warn("mcp config: cannot resolve usher executable; show_image disabled", "err", err)
+		logger.Warn("mcp config: cannot resolve srcode executable; show_image disabled", "err", err)
 		return nil
 	}
 	// alwaysLoad exempts the server from Claude Code's Tool Search deferral so the
@@ -113,7 +113,7 @@ func claudeHookSettings(hookSock string, logger *slog.Logger) string {
 		exe, err = filepath.Abs(exe)
 	}
 	if err != nil {
-		logger.Warn("claude hook: cannot resolve usher executable", "err", err)
+		logger.Warn("claude hook: cannot resolve srcode executable", "err", err)
 		return ""
 	}
 	hookCommand := func(event string) string {
@@ -146,7 +146,7 @@ func codexMCPConfig(logger *slog.Logger) map[string]any {
 		exe, err = filepath.Abs(exe)
 	}
 	if err != nil {
-		logger.Warn("codex mcp: cannot resolve usher executable; show_image disabled", "err", err)
+		logger.Warn("codex mcp: cannot resolve srcode executable; show_image disabled", "err", err)
 		return nil
 	}
 	return map[string]any{
@@ -260,6 +260,7 @@ func (s *Sender) SendWithModel(ctx context.Context, sessionID, prompt, cwd, mode
 func (s *Sender) Start(ctx context.Context, req backend.StartRequest) (string, <-chan StreamEvent, error) {
 	if s.claude != nil {
 		id := newSessionID()
+		req.PrepareSession(id)
 		ch, err := s.claudeTurn(ctx, id, req.Prompt, req.Cwd, req.Model, false)
 		return id, ch, err
 	}
@@ -268,6 +269,7 @@ func (s *Sender) Start(ctx context.Context, req backend.StartRequest) (string, <
 		if err != nil {
 			return "", nil, err
 		}
+		req.PrepareSession(id)
 		ch, err := s.appTurnModel(ctx, id, req.Prompt, req.Cwd, req.Model, true)
 		return id, ch, err
 	}
@@ -530,4 +532,11 @@ func sendEvent(ctx context.Context, ch chan<- StreamEvent, ev StreamEvent) bool 
 func emitError(ctx context.Context, out chan<- StreamEvent, msg string) {
 	raw, _ := json.Marshal(backend.ErrorPayload{Message: msg})
 	sendEvent(ctx, out, StreamEvent{Type: backend.EventError, Raw: raw})
+}
+
+func (s *Sender) Steer(ctx context.Context, id, turnID, text string) error {
+	if s.app == nil {
+		return errors.New("turn steering requires Codex")
+	}
+	return s.app.Steer(ctx, id, turnID, text)
 }

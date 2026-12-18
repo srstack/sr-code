@@ -139,9 +139,7 @@ func workerOwnsShadow(w *worker) bool {
 
 func (r *Runtime) spawn(ctx context.Context, id, cwd string) (*worker, error) {
 	w := &worker{id: id, cwd: cwd, lastUsed: time.Now()}
-	conn, err := acp.StartWorker(r.cmd, []string{"acp"}, cwd, func(reqID json.RawMessage, m acp.ServerRequest) {
-		r.handleServerRequest(w, reqID, m)
-	})
+	conn, err := acp.StartWorker(r.cmd, []string{"acp"}, cwd, r.hooks)
 	if err != nil {
 		return nil, err
 	}
@@ -305,6 +303,7 @@ func (r *Runtime) Start(ctx context.Context, req backend.StartRequest) (string, 
 	w.busy = true
 	r.workers[id] = w
 	r.mu.Unlock()
+	req.PrepareSession(id)
 	return id, r.runTurn(ctx, w, req.Prompt, true), nil
 }
 
@@ -411,7 +410,7 @@ func (t *liveTurn) feed(u acp.Update) {
 	case "tool_call":
 		t.flushAssistant()
 		cur := t.tools[u.ToolCallID]
-		mergeToolUpdate(&cur, u)
+		cur.MergeTool(u)
 		t.tools[u.ToolCallID] = cur
 		if cur.Status == "completed" || cur.Status == "failed" {
 			t.emitTool(u.ToolCallID)
@@ -419,7 +418,7 @@ func (t *liveTurn) feed(u acp.Update) {
 	case "tool_call_update":
 		t.flushAssistant()
 		cur := t.tools[u.ToolCallID]
-		mergeToolUpdate(&cur, u)
+		cur.MergeTool(u)
 		t.tools[u.ToolCallID] = cur
 		if cur.Status == "completed" || cur.Status == "failed" {
 			t.emitTool(u.ToolCallID)
@@ -562,68 +561,6 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 		}
 	}()
 	return out
-}
-
-// handleServerRequest relays session/request_permission to usher's
-// interaction UI and answers with the chosen option.
-func (r *Runtime) handleServerRequest(w *worker, reqID json.RawMessage, m acp.ServerRequest) {
-	if m.Method != "session/request_permission" {
-		_ = w.conn.RespondError(reqID, -32601, "unsupported request: "+m.Method)
-		return
-	}
-	var p acp.PermissionParams
-	if json.Unmarshal(m.Params, &p) != nil {
-		_ = w.conn.RespondError(reqID, -32602, "invalid permission params")
-		return
-	}
-	allowAlways := false
-	for _, o := range p.Options {
-		if o.Kind == "allow_always" {
-			allowAlways = true
-		}
-	}
-	input := p.ToolCall.RawInput
-	if len(input) == 0 {
-		input, _ = json.Marshal(map[string]any{"title": p.ToolCall.Title, "kind": p.ToolCall.Kind})
-	}
-	toolName := p.ToolCall.Name
-	if toolName == "" {
-		toolName = p.ToolCall.Title
-	}
-	resp, err := r.hooks.Submit(context.Background(), hook.Event{
-		SessionID:   w.id,
-		ToolUseID:   p.ToolCall.ToolCallID,
-		Event:       "PermissionRequest",
-		ToolName:    toolName,
-		ToolInput:   input,
-		Cwd:         w.cwd,
-		AllowAlways: allowAlways,
-	})
-	if err != nil {
-		_ = w.conn.RespondError(reqID, -32000, err.Error())
-		return
-	}
-	kind := "reject_once"
-	if resp.Behavior == "allow" {
-		if resp.Scope == "session" {
-			kind = "allow_always"
-		} else {
-			kind = "allow_once"
-		}
-	}
-	optionID := ""
-	for _, o := range p.Options {
-		if o.Kind == kind {
-			optionID = o.OptionID
-			break
-		}
-	}
-	if optionID == "" && len(p.Options) > 0 {
-		optionID = p.Options[0].OptionID
-	}
-	_ = w.conn.Respond(reqID, map[string]any{
-		"outcome": map[string]any{"outcome": "selected", "optionId": optionID},
-	})
 }
 
 func (r *Runtime) Has(sessionID string) bool {

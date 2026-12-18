@@ -306,10 +306,7 @@ func truncate(s string, n int) string {
 
 // ---------- Turn (grouped, display-ready projection) ----------
 
-type toolInfo struct {
-	name   string
-	target string
-}
+type toolInfo = core.TurnPart
 
 type TurnPart = core.TurnPart
 type Turn = core.Turn
@@ -348,6 +345,14 @@ func NewAssembler() *Assembler {
 // publishes (it is a copy; later Feeds don't mutate it). Events that are not
 // user/assistant lines are ignored.
 func (a *Assembler) Feed(ev Event) (completed []Turn, part *TurnPart) {
+	completed, parts := a.feed(ev)
+	if len(parts) > 0 {
+		return completed, parts[0]
+	}
+	return completed, nil
+}
+
+func (a *Assembler) feed(ev Event) (completed []Turn, parts []*TurnPart) {
 	if ev.Type == "system" && ev.Subtype == "compact_boundary" {
 		if t := a.Flush(); t != nil {
 			completed = append(completed, *t)
@@ -362,7 +367,10 @@ func (a *Assembler) Feed(ev Event) (completed []Turn, part *TurnPart) {
 		return nil, nil
 	}
 
-	if ev.Type == "user" && !hasToolResult(ev.Message) && !(ev.IsMeta && ev.SourceToolUseID != "") {
+	if ev.Type == "user" && !(ev.IsMeta && ev.SourceToolUseID != "") {
+		if results := toolResults(ev.Message); len(results) > 0 {
+			return nil, a.feedResults(ev, results)
+		}
 		// Real user prompt — flush any in-progress assistant turn.
 		if t := a.Flush(); t != nil {
 			completed = append(completed, *t)
@@ -394,24 +402,49 @@ func (a *Assembler) Feed(ev Event) (completed []Turn, part *TurnPart) {
 		if ev.SourceToolUseID != "" {
 			for i := len(a.cur.Parts) - 1; i >= 0; i-- {
 				if a.cur.Parts[i].Type == "tool" && a.cur.Parts[i].ToolUseID == ev.SourceToolUseID {
-					a.cur.Parts[i].Content += "\n" + text
-					return nil, &a.cur.Parts[i]
+					a.cur.Parts[i].Content = core.ToolOutput(a.cur.Parts[i].Content + "\n" + text)
+					return nil, []*TurnPart{&a.cur.Parts[i]}
 				}
 			}
 		}
 		ti := a.toolMap[ev.SourceToolUseID]
 		p := TurnPart{
 			Type:       "tool",
-			Content:    text,
-			ToolName:   ti.name,
-			ToolTarget: ti.target,
+			Content:    core.ToolOutput(text),
+			ToolName:   ti.ToolName,
+			ToolTarget: ti.ToolTarget,
 			ToolUseID:  ev.SourceToolUseID,
 			Time:       ev.Timestamp,
 		}
 		a.cur.Parts = append(a.cur.Parts, p)
-		return nil, &p
+		return nil, []*TurnPart{&p}
 	}
 
+	a.touchAssistant(ev)
+	addUsage(a.cur, ev.Message)
+	// Collect tool_use id→info for later matching, and stand up an empty
+	// card for each call so long-running tools are visible while running
+	// instead of appearing only when they finish.
+	collectToolUses(ev.Message, a.toolMap)
+	before := len(a.cur.Parts)
+	for _, block := range assistantContentBlocks(ev.Message) {
+		if block.kind == "tool_use" {
+			a.appendToolPlaceholder(block.id, ev.Timestamp)
+		}
+	}
+	// Append a text part (skip tool_use/thinking-only messages).
+	if text := extractAssistantText(ev.Message); text != "" {
+		p := TurnPart{Type: "text", Content: text, Time: ev.Timestamp}
+		a.cur.Parts = append(a.cur.Parts, p)
+		return nil, []*TurnPart{&p}
+	}
+	if len(a.cur.Parts) > before {
+		return nil, []*TurnPart{&a.cur.Parts[before]}
+	}
+	return nil, nil
+}
+
+func (a *Assembler) touchAssistant(ev Event) {
 	// Start a new assistant turn if needed (tool_result lines carry no model;
 	// messageModel simply yields "" for them).
 	if a.cur == nil {
@@ -429,61 +462,87 @@ func (a *Assembler) Feed(ev Event) (completed []Turn, part *TurnPart) {
 		a.cur.UUID = ev.UUID
 	}
 	a.cur.Touch(ev.Timestamp)
+}
 
-	if ev.Type == "assistant" {
-		addUsage(a.cur, ev.Message)
-		// Collect tool_use id→info for later matching, and stand up an empty
-		// card for each call so long-running tools are visible while running
-		// instead of appearing only when they finish.
-		collectToolUses(ev.Message, a.toolMap)
-		before := len(a.cur.Parts)
-		for _, block := range assistantContentBlocks(ev.Message) {
-			if block.kind == "tool_use" {
-				a.appendToolPlaceholder(block.id, ev.Timestamp)
+// A user record can return several parallel calls, in any order. Only
+// attach a record-level rich payload if it belongs to one unambiguous call.
+func (a *Assembler) feedResults(ev Event, results []resultBlock) []*TurnPart {
+	a.touchAssistant(ev)
+	var rich toolUseResultData
+	if len(results) == 1 && len(ev.ToolUseResult) > 0 {
+		_ = json.Unmarshal(ev.ToolUseResult, &rich)
+	}
+	var parts []*TurnPart
+	for _, b := range results {
+		p := a.toolMap[b.ID]
+		delete(a.toolMap, b.ID)
+		p.Type, p.Time, p.ToolUseID, p.Failed = "tool", ev.Timestamp, b.ID, b.Failed
+		if b.ExitCode != nil {
+			p.RecordExit(*b.ExitCode)
+		}
+		if len(rich.StructuredPatch) > 0 {
+			change := core.RecordedPatch(p.ToolTarget, patchBody(rich.StructuredPatch))
+			p.ToolEdits = []core.ToolEdit{change}
+			p.Content = fence("diff", change.Patch)
+		} else if out := rich.render(); out != "" {
+			p.Content = out
+			p.ToolFenced = true
+		} else {
+			body := flattenToolResult(b.Content)
+			if patch, rest, ok := resultPatch(p.ToolName, body); ok {
+				change := core.RecordedPatch(p.ToolTarget, patch)
+				p.ToolEdits = []core.ToolEdit{change}
+				// Keep legacy readers' diff fence in sync with the preview.
+				p.Content = fence("diff", change.Patch)
+				if rest != "" {
+					p.Content += "\n" + core.ToolOutput(rest)
+				}
+			} else {
+				if body == "" && b.ID == "" {
+					continue
+				}
+				p.Content = core.ToolOutput(body)
 			}
 		}
-		// Append a text part (skip tool_use/thinking-only messages).
-		if text := extractAssistantText(ev.Message); text != "" {
-			p := TurnPart{Type: "text", Content: text, Time: ev.Timestamp}
-			a.cur.Parts = append(a.cur.Parts, p)
-			return nil, &p
-		}
-		if len(a.cur.Parts) > before {
-			return nil, &a.cur.Parts[before]
-		}
-		return nil, nil
+		parts = append(parts, a.finishTool(p, ev.Timestamp))
 	}
+	return parts
+}
 
-	// user event carrying a tool_result: fill the matching placeholder card
-	// (append only when the call predates this assembler's window).
-	content := renderToolResult(ev)
-	if content == "" {
-		return nil, nil
+// OpenCode's shadow format puts a native patch before accompanying output.
+// Only recognize this on edit operations. A Read may contain a literal diff.
+func resultPatch(name, body string) (string, string, bool) {
+	switch strings.ToLower(name) {
+	case "edit", "write", "apply_patch", "multiedit":
+	default:
+		return "", "", false
 	}
-	ti, tuID := matchToolInfo(ev.Message, a.toolMap)
-	p := TurnPart{
-		Type:       "tool",
-		Content:    content,
-		ToolName:   ti.name,
-		ToolTarget: ti.target,
-		ToolUseID:  tuID,
-		Time:       ev.Timestamp,
+	head, rest, ok := strings.Cut(body, "\n")
+	ticks, lang := strings.CutSuffix(head, "diff")
+	if !ok || !lang || len(ticks) < 3 || strings.Trim(ticks, "`") != "" || !strings.HasPrefix(rest, "@@") {
+		return "", "", false
 	}
+	patch, out, ok := strings.Cut(rest, "\n"+ticks)
+	return patch, strings.TrimPrefix(out, "\n"), ok
+}
+
+func (a *Assembler) finishTool(p TurnPart, at time.Time) *TurnPart {
+	tuID := p.ToolUseID
 	if idx, ok := a.pendingTool[tuID]; ok && idx < len(a.cur.Parts) {
 		delete(a.pendingTool, tuID)
 		// Fill the placeholder in place, keeping the call's start time so the
 		// card can show how long the tool ran.
 		if start := a.cur.Parts[idx].Time; !start.IsZero() {
 			p.Time = start
-			if d := ev.Timestamp.Sub(start); d > 0 {
+			if d := at.Sub(start); d > 0 {
 				p.DurationMs = d.Milliseconds()
 			}
 		}
 		a.cur.Parts[idx] = p
-		return nil, &a.cur.Parts[idx]
+		return &a.cur.Parts[idx]
 	}
 	a.cur.Parts = append(a.cur.Parts, p)
-	return nil, &p
+	return &p
 }
 
 // A tool's result replaces the pending part in its original position.
@@ -493,9 +552,8 @@ func (a *Assembler) appendToolPlaceholder(id string, ts time.Time) {
 	}
 	ti := a.toolMap[id]
 	a.pendingTool[id] = len(a.cur.Parts)
-	a.cur.Parts = append(a.cur.Parts, TurnPart{
-		Type: "tool", ToolName: ti.name, ToolTarget: ti.target, ToolUseID: id, Time: ts,
-	})
+	ti.Type, ti.ToolUseID, ti.Time = "tool", id, ts
+	a.cur.Parts = append(a.cur.Parts, ti)
 }
 
 // FeedLineParts is the multi-part entry point: one record can carry several
@@ -507,36 +565,14 @@ func (a *Assembler) FeedLineParts(raw []byte) (completed []Turn, parts []*TurnPa
 		return nil, nil
 	}
 	if ev.Type != "assistant" {
-		completed, part := a.Feed(ev)
-		if part != nil {
-			parts = []*TurnPart{part}
-		}
-		return completed, parts
+		return a.feed(ev)
 	}
-	// Assistant line: yield one part per content block class (thinking, text),
-	// preserving block order, so reasoning stays visible ahead of the reply.
 	blocks := assistantContentBlocks(ev.Message)
 	if len(blocks) == 0 {
-		completed, part := a.Feed(ev)
-		if part != nil {
-			parts = []*TurnPart{part}
-		}
-		return completed, parts
+		return a.feed(ev)
 	}
-	if a.cur == nil {
-		a.cur = &Turn{
-			Role:  "assistant",
-			Time:  ev.Timestamp,
-			Model: messageModel(ev.Message),
-		}
-	} else if m := messageModel(ev.Message); m != "" && a.cur.Model == "" {
-		a.cur.Model = m
-	}
+	a.touchAssistant(ev)
 	collectToolUses(ev.Message, a.toolMap)
-	if ev.UUID != "" {
-		a.cur.UUID = ev.UUID
-	}
-	a.cur.Touch(ev.Timestamp)
 	addUsage(a.cur, ev.Message)
 	// Preserve wire order. Publishing a tool before its preceding text
 	// would split the live preview before the matching text can replace it.
@@ -677,42 +713,24 @@ func collectToolUses(msg json.RawMessage, dst map[string]toolInfo) {
 		ID    string          `json:"id"`
 		Name  string          `json:"name"`
 		Input json.RawMessage `json:"input"`
+		Edits []core.ToolEdit `json:"toolEdits"`
 	}
 	if err := json.Unmarshal(m.Content, &blocks); err != nil {
 		return
 	}
 	for _, b := range blocks {
 		if b.Type == "tool_use" && b.ID != "" && b.Name != "" {
-			dst[b.ID] = toolInfo{
-				name:   b.Name,
-				target: toolTarget(b.Input),
+			part := toolInfo{ToolName: b.Name, ToolTarget: toolTarget(b.Input)}
+			part.RecordToolInput(b.Input)
+			if len(b.Edits) > 0 {
+				part.ToolEdits = b.Edits
+				if b.Edits[0].Path != "" {
+					part.ToolTarget = b.Edits[0].Path
+				}
 			}
+			dst[b.ID] = part
 		}
 	}
-}
-
-// matchToolInfo looks up the tool name+target for the first tool_result block.
-// It also returns the tool_use_id for isMeta follow-up matching.
-func matchToolInfo(msg json.RawMessage, names map[string]toolInfo) (toolInfo, string) {
-	var m struct {
-		Content json.RawMessage `json:"content"`
-	}
-	if err := json.Unmarshal(msg, &m); err != nil {
-		return toolInfo{}, ""
-	}
-	var blocks []struct {
-		Type      string `json:"type"`
-		ToolUseID string `json:"tool_use_id"`
-	}
-	if err := json.Unmarshal(m.Content, &blocks); err != nil {
-		return toolInfo{}, ""
-	}
-	for _, b := range blocks {
-		if b.Type == "tool_result" && b.ToolUseID != "" {
-			return names[b.ToolUseID], b.ToolUseID
-		}
-	}
-	return toolInfo{}, ""
 }
 
 // compactTaskNotification rewrites Claude Code's self-injected
@@ -827,44 +845,28 @@ func hasToolResult(msg json.RawMessage) bool {
 	return false
 }
 
-// renderToolResult produces the display body for a tool_result ("tool") turn.
-// It is built from the line-level toolUseResult, which carries the rich payload
-// (Edit/Write diff, Read file content, Bash stdout/stderr) that the inline
-// message.content does not; tools whose shape we do not special-case fall back
-// to the inline tool_result text.
-func renderToolResult(ev Event) string {
-	var tur toolUseResultData
-	if len(ev.ToolUseResult) > 0 {
-		_ = json.Unmarshal(ev.ToolUseResult, &tur)
-	}
-	if body := tur.render(); body != "" {
-		return body
-	}
-	return clampBody(flattenToolResult(firstToolResultContent(ev.Message)))
+type resultBlock struct {
+	ExitCode *int            `json:"exitCode"`
+	Type     string          `json:"type"`
+	ID       string          `json:"tool_use_id"`
+	Failed   bool            `json:"is_error"`
+	Content  json.RawMessage `json:"content"`
 }
 
-// firstToolResultContent returns the raw content of the first tool_result block
-// in a message body.
-func firstToolResultContent(msg json.RawMessage) json.RawMessage {
+func toolResults(msg json.RawMessage) []resultBlock {
 	var m struct {
-		Content json.RawMessage `json:"content"`
+		Content []resultBlock `json:"content"`
 	}
-	if err := json.Unmarshal(msg, &m); err != nil {
+	if json.Unmarshal(msg, &m) != nil {
 		return nil
 	}
-	var blocks []struct {
-		Type    string          `json:"type"`
-		Content json.RawMessage `json:"content"`
-	}
-	if err := json.Unmarshal(m.Content, &blocks); err != nil {
-		return nil
-	}
-	for _, b := range blocks {
+	results := m.Content[:0]
+	for _, b := range m.Content {
 		if b.Type == "tool_result" {
-			return b.Content
+			results = append(results, b)
 		}
 	}
-	return nil
+	return results
 }
 
 func flattenToolResult(raw json.RawMessage) string {
@@ -882,8 +884,13 @@ func flattenToolResult(raw json.RawMessage) string {
 	if err := json.Unmarshal(raw, &blocks); err == nil {
 		var parts []string
 		for _, b := range blocks {
-			if b.Type == "text" {
+			switch b.Type {
+			case "text":
 				parts = append(parts, b.Text)
+			case "image":
+				parts = append(parts, "[Image]")
+			case "document":
+				parts = append(parts, "[Document]")
 			}
 		}
 		return strings.Join(parts, "\n")
@@ -918,19 +925,17 @@ type toolUseResultData struct {
 // the shape is not one we special-case (caller falls back to inline text).
 func (t toolUseResultData) render() string {
 	switch {
-	case len(t.StructuredPatch) > 0:
-		return fence("diff", clampBody(patchBody(t.StructuredPatch)))
 	case t.File != nil && t.File.Content != "":
-		return fence("", clampBody(t.File.Content))
+		return fence("", core.ToolOutput(t.File.Content))
 	case t.Stdout != "" || t.Stderr != "":
 		out := t.Stdout
 		if t.Stderr != "" {
 			if out != "" {
 				out += "\n"
 			}
-			out += t.Stderr
+			out += "[stderr]\n" + t.Stderr
 		}
-		return fence("", clampBody(out))
+		return fence("", core.ToolOutput(out))
 	}
 	return ""
 }
@@ -1005,18 +1010,4 @@ func fence(lang, body string) string {
 	}
 	ticks := strings.Repeat("`", max(3, longest+1))
 	return ticks + lang + "\n" + body + "\n" + ticks
-}
-
-// clampBody caps a tool body so one huge file or output cannot bloat the
-// transcript payload. Generous, because the block is collapsed by default.
-func clampBody(s string) string {
-	const maxBytes = 32 * 1024
-	const maxLines = 400
-	if len(s) > maxBytes {
-		s = s[:maxBytes] + "\n… (truncated)"
-	}
-	if lines := strings.Split(s, "\n"); len(lines) > maxLines {
-		s = strings.Join(append(lines[:maxLines], "… (truncated)"), "\n")
-	}
-	return s
 }

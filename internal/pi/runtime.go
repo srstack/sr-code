@@ -38,6 +38,7 @@ type client struct {
 	mu      sync.Mutex
 	seq     uint64
 	pending map[string]chan rpcResponse
+	onUI    func(json.RawMessage)
 	events  chan json.RawMessage
 	done    chan struct{}
 	err     error
@@ -104,6 +105,16 @@ func (c *client) readLoop(r io.Reader) {
 				close(ch)
 			}
 			continue
+		}
+		// An extension may wait for the UI before acknowledging prompt.
+		if head.Type == "extension_ui_request" {
+			c.mu.Lock()
+			fn := c.onUI
+			c.mu.Unlock()
+			if fn != nil {
+				go fn(raw)
+				continue
+			}
 		}
 		c.events <- raw
 	}
@@ -384,11 +395,15 @@ func (r *Runtime) refreshModels(ctx context.Context, c *client) {
 }
 
 type extensionUIRequest struct {
-	Type    string   `json:"type"`
-	ID      string   `json:"id"`
-	Method  string   `json:"method"`
-	Title   string   `json:"title"`
-	Options []string `json:"options"`
+	Type        string   `json:"type"`
+	ID          string   `json:"id"`
+	Method      string   `json:"method"`
+	Title       string   `json:"title"`
+	Options     []string `json:"options"`
+	Message     string   `json:"message"`
+	Placeholder string   `json:"placeholder"`
+	Prefill     string   `json:"prefill"`
+	Timeout     int      `json:"timeout"`
 }
 
 var piPermissionSystemOptions = []string{"Allow Once", "Allow Always", "Reject", "Reject with Reason"}
@@ -421,10 +436,19 @@ func (r *Runtime) handleExtensionUI(ctx context.Context, sessionID string, w *wo
 			r.logger.Warn("pi extension UI response failed", "session", sessionID, "err", err)
 		}
 	}
-	if !isPiPermissionSystemRequest(req) || r.hooks == nil {
+	if req.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(req.Timeout)*time.Millisecond)
+		defer cancel()
+	}
+	if r.hooks == nil {
 		// Unsupported extension dialogs must be resolved, otherwise pi waits
 		// forever for an RPC client response that usher will never render.
 		respond(map[string]any{"cancelled": true})
+		return
+	}
+	if !isPiPermissionSystemRequest(req) {
+		respond(r.answerDialog(ctx, sessionID, w.cwd, req))
 		return
 	}
 	input, _ := json.Marshal(map[string]string{"request": req.Title})
@@ -449,6 +473,46 @@ func (r *Runtime) handleExtensionUI(ctx context.Context, sessionID string, w *wo
 		}
 	}
 	respond(map[string]any{"value": value})
+}
+
+func (r *Runtime) answerDialog(ctx context.Context, id, cwd string, req extensionUIRequest) map[string]any {
+	cancelled := map[string]any{"cancelled": true}
+	title := req.Title
+	if title == "" {
+		title = "Reply"
+	}
+	q := map[string]any{"id": req.ID, "question": title}
+	switch req.Method {
+	case "select", "confirm":
+		if req.Method == "confirm" {
+			req.Options = []string{"Yes", "No"}
+		}
+		if len(req.Options) == 0 {
+			return cancelled
+		}
+		var opts []map[string]string
+		for _, v := range req.Options {
+			opts = append(opts, map[string]string{"label": v})
+		}
+		q["options"], q["custom"] = opts, false
+	case "input", "editor":
+		q["multiline"], q["placeholder"], q["prefill"] = req.Method == "editor", req.Placeholder, req.Prefill
+	default:
+		return cancelled
+	}
+	input, _ := json.Marshal(map[string]any{"message": req.Message, "questions": []any{q}})
+	resp, err := r.hooks.Submit(ctx, hook.Event{SessionID: id, Cwd: cwd, ToolUseID: req.ID, Event: "PermissionRequest", ToolName: "AskUserQuestion", ToolInput: input})
+	if err != nil || resp.Behavior != "allow" {
+		return cancelled
+	}
+	value := resp.Answers[title]
+	if vs := resp.Values[req.ID]; len(vs) > 0 {
+		value = vs[0]
+	}
+	if req.Method == "confirm" {
+		return map[string]any{"confirmed": value == "Yes"}
+	}
+	return map[string]any{"value": value}
 }
 
 type rpcState struct {
@@ -522,6 +586,7 @@ func (r *Runtime) Start(ctx context.Context, req backend.StartRequest) (string, 
 		c.stop()
 		return "", nil, err
 	}
+	req.PrepareSession(state.SessionID)
 	ch, err := r.prompt(ctx, state.SessionID, w, req.Prompt, true, "", state.runtime())
 	if err != nil {
 		r.mu.Lock()
@@ -585,7 +650,18 @@ func (r *Runtime) prompt(ctx context.Context, id string, w *worker, text string,
 	if info, err := os.Stat(w.path); err == nil {
 		offset = info.Size()
 	}
+	uiCtx, cancel := context.WithCancel(ctx)
+	w.c.mu.Lock()
+	w.c.onUI = func(raw json.RawMessage) { r.handleExtensionUI(uiCtx, id, w, raw) }
+	w.c.mu.Unlock()
+	clearUI := func() {
+		cancel()
+		w.c.mu.Lock()
+		w.c.onUI = nil
+		w.c.mu.Unlock()
+	}
 	if _, err := w.c.request(ctx, "prompt", map[string]any{"message": text}); err != nil {
+		clearUI()
 		r.mu.Lock()
 		w.busy = false
 		r.mu.Unlock()
@@ -595,6 +671,7 @@ func (r *Runtime) prompt(ctx context.Context, id string, w *worker, text string,
 	go func() {
 		defer close(out)
 		defer func() {
+			clearUI()
 			r.mu.Lock()
 			if r.workers[id] == w {
 				w.busy = false
@@ -610,12 +687,23 @@ func (r *Runtime) prompt(ctx context.Context, id string, w *worker, text string,
 		}
 		ticker := time.NewTicker(100 * time.Millisecond)
 		defer ticker.Stop()
+		// The web view and relay collectors treat EventError as terminal.
+		// Pi can keep streaming after extension and compaction failures.
+		warn := func(msg string) {
+			raw, _ := json.Marshal(backend.TurnStatusPayload{Status: "warning", Message: msg})
+			out <- backend.Event{Type: backend.EventTurnStatus, Raw: raw}
+		}
+		var finalError, tailError string
 		emitTail := func() bool {
 			grew, err := tailPiJSONL(ctx, w.path, &offset, out)
 			if err != nil {
-				r.logger.Warn("pi session tail", "session", id, "err", err)
-				raw, _ := json.Marshal(backend.ErrorPayload{Message: "pi session tail: " + err.Error()})
-				out <- backend.Event{Type: backend.EventError, Raw: raw}
+				if msg := "pi session tail: " + err.Error(); msg != tailError {
+					r.logger.Warn("pi session tail", "session", id, "err", err)
+					tailError = msg
+					warn(msg)
+				}
+			} else {
+				tailError = ""
 			}
 			return grew
 		}
@@ -689,6 +777,13 @@ func (r *Runtime) prompt(ctx context.Context, id string, w *worker, text string,
 					}
 				case "agent_settled":
 					settle()
+					if finalError == "" {
+						finalError = tailError
+					}
+					if finalError != "" {
+						raw, _ := json.Marshal(backend.ErrorPayload{Message: finalError})
+						out <- backend.Event{Type: backend.EventError, Raw: raw}
+					}
 					emitExit("")
 					return
 				case "extension_error":
@@ -696,8 +791,7 @@ func (r *Runtime) prompt(ctx context.Context, id string, w *worker, text string,
 					if msg == "" {
 						msg = "pi extension error"
 					}
-					b, _ := json.Marshal(backend.ErrorPayload{Message: msg})
-					out <- backend.Event{Type: backend.EventError, Raw: b}
+					warn(msg)
 				case "auto_retry_start":
 					b, _ := json.Marshal(backend.TurnStatusPayload{Status: "retrying"})
 					out <- backend.Event{Type: backend.EventTurnStatus, Raw: b}
@@ -706,15 +800,14 @@ func (r *Runtime) prompt(ctx context.Context, id string, w *worker, text string,
 					out <- backend.Event{Type: backend.EventTurnStatus, Raw: b}
 				case "auto_retry_end":
 					out <- backend.Event{Type: backend.EventTurnStatus, Raw: json.RawMessage(`{"status":"waiting"}`)}
-					if !e.Success && e.FinalError != "" {
-						b, _ := json.Marshal(backend.ErrorPayload{Message: e.FinalError})
-						out <- backend.Event{Type: backend.EventError, Raw: b}
+					finalError = ""
+					if !e.Success {
+						finalError = e.FinalError
 					}
 				case "compaction_end":
 					out <- backend.Event{Type: backend.EventTurnStatus, Raw: json.RawMessage(`{"status":"waiting"}`)}
 					if e.ErrorMessage != "" {
-						b, _ := json.Marshal(backend.ErrorPayload{Message: e.ErrorMessage})
-						out <- backend.Event{Type: backend.EventError, Raw: b}
+						warn(e.ErrorMessage)
 					}
 				}
 			}

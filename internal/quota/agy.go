@@ -134,7 +134,6 @@ func parseAgyUsage(raw []byte) (Snapshot, error) {
 	}
 	return Snapshot{
 		Title:     "Antigravity",
-		Plan:      "Gemini",
 		Windows:   windows,
 		UpdatedAt: time.Now(),
 	}, nil

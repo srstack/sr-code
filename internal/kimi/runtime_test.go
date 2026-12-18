@@ -75,3 +75,23 @@ done
 		t.Fatal("invalid effort must not dispatch a turn or retain a busy slot")
 	}
 }
+
+func TestWaitForIdleStopsAtWorkerBoundary(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session_demo.lock")
+	if err := os.WriteFile(path, []byte(`{"pid":123}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan struct{})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := waitForIdle(ctx, path, 123, exited); err != context.Canceled {
+		t.Fatalf("ignored cancellation: %v", err)
+	}
+	close(exited)
+	if err := waitForIdle(t.Context(), path, 123, exited); err == nil {
+		t.Fatal("worker exited with a stale lock but turn reported success")
+	}
+	if err := waitForIdle(t.Context(), path, 456, exited); err != nil {
+		t.Fatalf("waited for a different client: %v", err)
+	}
+}

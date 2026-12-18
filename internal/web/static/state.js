@@ -31,9 +31,11 @@ let sessionListRequest = null;
 export function fetchSessions() {
   if (!sessionListRequest) {
     sessionListRequest = fetch('/api/sessions?include_archived=1&include_subagents=1')
-      .then(response => {
+      .then(async response => {
         if (!response.ok) throw new Error('HTTP ' + response.status);
-        return response.json();
+        const sessions = await response.json();
+        for (const s of sessions || []) s.title = displaySessionTitle(s.title);
+        return sessions;
       })
       .finally(() => { sessionListRequest = null; });
   }
@@ -62,17 +64,39 @@ export let editorUrl = '';
 export function setEditorUrl(v) { editorUrl = v; }
 
 // --- model catalogs -------------------------------------------------------
-// Fetched ONCE per page load and shared by every view (new-session form,
-// per-session composer). Server-side catalogs are process-cached, so the
-// first fetch is already fast; this kills the per-session-view round trip
-// that made the model picker lag on every session switch.
+// Share the initial catalog across views. Antigravity can return a limited
+// roster on startup, so its picker can refresh just that backend in place.
 let modelCatalogData = null;
 let modelCatalogPromise = null;
+let agyRefresh = null;
+let agyCheckedAt = 0;
+export async function refreshAgyModels(force = false) {
+  if (!force && modelCatalogData && Date.now() - agyCheckedAt < 60000) return modelCatalogData;
+  if (!agyRefresh) {
+    agyRefresh = fetch('/api/models?refresh=agy', {cache: 'no-store'})
+      .then(async response => {
+        if (!response.ok) throw new Error('Model refresh failed');
+        const data = await response.json();
+        if (!data.models?.agy?.length) throw new Error('No models available');
+        if (!modelCatalogData) return data;
+        modelCatalogData.models.agy = data.models.agy;
+        modelCatalogData.defaults.agy = data.defaults.agy;
+        agyCheckedAt = Date.now();
+        return modelCatalogData;
+      })
+      .finally(() => { agyRefresh = null; });
+  }
+  return agyRefresh;
+}
+
 export function loadModelCatalogs() {
   if (modelCatalogData) return Promise.resolve(modelCatalogData);
   if (!modelCatalogPromise) {
     modelCatalogPromise = fetch('/api/models')
-      .then(r => r.ok ? r.json() : {})
+      .then(r => {
+        if (!r.ok) throw new Error('Model catalog unavailable');
+        return r.json();
+      })
       .then(d => {
         modelCatalogData = {
           backends: (d && d.backends) || [],
@@ -198,17 +222,74 @@ export function restoreDraft(promptEl) {
   if (d) { promptEl.value = d; growPrompt(promptEl); }
 }
 
+// Only serialize attachments at the agent boundary. The textarea always
+// contains the user's own text, even during upload, retry and history recall.
+const draftAttachments = new Map();
+
+export function draftFiles(key) {
+  return draftAttachments.get(key) || [];
+}
+
+export function setDraftFiles(key, files) {
+  if (files.length) draftAttachments.set(key, files);
+  else draftAttachments.delete(key);
+  if (currentDraftKey === key) {
+    document.getElementById('prompt')?.dispatchEvent(new Event('attachmentschange'));
+  }
+}
+
+export function promptText(key, text) {
+  const files = draftFiles(key);
+  if (files.some(f => !f.path)) return '';
+  return [text, ...files.map(f => '[file: ' + f.path + ']')].filter(Boolean).join('\n');
+}
+
+// Older drafts put a reference before the next words typed. New sends
+// put each reference on its own line after the user's text.
+export function splitPrompt(source) {
+  const files = [];
+  if (!source?.includes('[file: /')) return {text:source || '', files};
+  const lines = source.split('\n');
+  const body = [];
+  for (const line of lines) {
+    // Only turn references to managed uploads into chips. A user can
+    // legitimately include other file paths in a prompt or code sample.
+    const match = /^\[file: (\/(?:[^\r\n]*?\/)?attachments\/[^/\r\n]+\/[^/\r\n]+?)\](?: (.*))?\r?$/.exec(line);
+    if (!match) {
+      body.push(line);
+      continue;
+    }
+    files.push({path:match[1]});
+    if (match[2]) body.push(match[2]);
+  }
+  return {text:body.join('\n'), files};
+}
+
+export function promptSummary(source) {
+  const {text, files} = splitPrompt(source);
+  return [text, ...files.map(f => '📎 ' + f.path.split('/').pop())].filter(Boolean).join(' ');
+}
+
+// A session title derived from the first prompt can end mid-reference.
+export function displaySessionTitle(title) {
+  return title?.replace(/\[file: \/[^\n\]]*(?:\]|$)/gm, 'Attachment');
+}
+
 export function clearDraft() {
-  if (currentDraftKey) promptDrafts.delete(currentDraftKey);
+  if (!currentDraftKey) return;
+  promptDrafts.delete(currentDraftKey);
+  setDraftFiles(currentDraftKey, []);
 }
 
 // A request may finish after routing to a different conversation. Restore
 // rejected sends and edited queue items only to their original draft.
-export function appendDraft(key, text) {
+export function appendDraft(key, source) {
+  const {text, files} = splitPrompt(source);
   const input = key === currentDraftKey && document.getElementById('prompt');
   const before = input ? input.value : promptDrafts.get(key);
-  const value = before ? before + '\n\n' + text : text;
+  const value = [before, text].filter(Boolean).join('\n\n');
   promptDrafts.set(key, value);
+  if (files.length) setDraftFiles(key, [...draftFiles(key), ...files]);
   if (input) {
     input.value = value;
     input.dispatchEvent(new Event('input', {bubbles:true}));
@@ -234,13 +315,13 @@ let histNavIdx = -1;
 let histNavSaved = '';
 
 export function historyNavigate(key, promptEl, direction) {
-  if (!promptEl || !key) return;
+  if (!promptEl || !key || promptEl.dataset.uploading) return;
   const h = historyStore.get(key);
   if (!h || h.length === 0) return;
   if (histNavKey !== key) {
     histNavKey = key;
     histNavIdx = h.length;
-    histNavSaved = promptEl.value;
+    histNavSaved = promptText(key, promptEl.value);
   }
   const prev = histNavIdx;
   if (direction < 0) {
@@ -249,7 +330,10 @@ export function historyNavigate(key, promptEl, direction) {
     histNavIdx = Math.min(h.length, histNavIdx + 1);
   }
   if (histNavIdx === prev) return;
-  promptEl.value = histNavIdx < h.length ? h[histNavIdx] : histNavSaved;
+  const {text, files} = splitPrompt(histNavIdx < h.length ? h[histNavIdx] : histNavSaved);
+  promptEl.value = text;
+  promptDrafts.set(key, text);
+  setDraftFiles(key, files);
   promptEl.selectionStart = promptEl.value.length;
   promptEl.selectionEnd = promptEl.value.length;
   growPrompt(promptEl);

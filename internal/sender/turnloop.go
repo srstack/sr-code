@@ -44,13 +44,14 @@ func mergeLoggedTurn[R, D any](ctx context.Context, cfg loggedTurnConfig[R, D]) 
 		if path == "" {
 			path = cfg.locate()
 		}
-		if path == "" {
-			emitError(ctx, out, cfg.backend+" session log did not appear after prompt")
-			return
-		}
 		tailCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
-		events := tailTurn(tailCtx, path, cfg.offset, cfg.logger, cfg.tail)
+		protocolDone := make(chan struct{})
+		cfg.tail.protocolDone = protocolDone
+		var events <-chan StreamEvent
+		if path != "" {
+			events = tailTurn(tailCtx, path, cfg.offset, cfg.logger, cfg.tail)
+		}
 		deltas := cfg.deltas
 		for {
 			select {
@@ -65,20 +66,28 @@ func mergeLoggedTurn[R, D any](ctx context.Context, cfg loggedTurnConfig[R, D]) 
 				}
 			case ev, ok := <-events:
 				if !ok {
-					select {
-					case result := <-cfg.done:
-						cfg.result(ctx, out, result)
-					case <-time.After(cfg.drainWait):
-						cfg.logger.Warn(cfg.backend+" turn finalized from log backstop", cfg.idKey, cfg.id)
-					case <-ctx.Done():
-					}
-					return
+					// A broken tail must not release the worker or its queue.
+					events = nil
+					continue
 				}
 				if !sendEvent(ctx, out, ev) {
 					return
 				}
 			case result := <-cfg.done:
 				cfg.result(ctx, out, result)
+				close(protocolDone)
+				if path == "" {
+					// Some workers create the log only after their first response.
+					path = cfg.locate()
+					if path == "" {
+						emitError(ctx, out, cfg.backend+" session log did not appear after prompt")
+						return
+					}
+					events = tailTurn(tailCtx, path, cfg.offset, cfg.logger, cfg.tail)
+				}
+				if events == nil {
+					return
+				}
 				drainTail(ctx, out, events, cancel, cfg.drainWait, cfg.logger,
 					cfg.backend+" log drain timed out", cfg.idKey, cfg.id)
 				return

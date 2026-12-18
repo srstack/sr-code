@@ -200,3 +200,42 @@ IFS= read -r line
 		t.Fatalf("got %v, want %v", got, want)
 	}
 }
+
+func TestParallelEditsKeepNativeDiffAndResult(t *testing.T) {
+	tr := newUpdateTranslator()
+	for _, id := range []string{"a", "b"} {
+		tr.translate(acp.Update{SessionUpdate: "tool_call", Title: "Edit", ToolCallID: id, Status: "pending"})
+		events := tr.translate(acp.Update{SessionUpdate: "tool_call_update", ToolCallID: id, Status: "in_progress", RawInput: json.RawMessage(`{"path":"same.go","old_string":"before","new_string":"` + id + `"}`)})
+		if len(events) != 1 || len(decodePartEvent(t, events[0]).ToolEdits) != 1 {
+			t.Fatal("missing pending diff")
+		}
+	}
+	tr.translate(acp.Update{SessionUpdate: "tool_call_update", ToolCallID: "a", RawContent: json.RawMessage(`[{"type":"diff","path":"same.go","oldText":"old","newText":"updated"}]`)})
+	for _, id := range []string{"b", "a"} {
+		status := "completed"
+		want := "+updated"
+		if id == "b" {
+			status = "failed"
+			want = "+b"
+		}
+		events := tr.translate(acp.Update{SessionUpdate: "tool_call_update", ToolCallID: id, Status: status, RawContent: json.RawMessage(`[{"type":"content","content":{"type":"text","text":"result"}}]`)})
+		part := decodePartEvent(t, events[0])
+		if part.Failed != (id == "b") || part.Content != "result" || len(part.ToolEdits) != 1 || !strings.Contains(part.ToolEdits[0].Patch, want) {
+			t.Fatalf("result for %s: %+v", id, part)
+		}
+	}
+}
+
+func TestStatusOnlyCompletionKeepsOutput(t *testing.T) {
+	tr := newUpdateTranslator()
+	tr.translate(acp.Update{SessionUpdate: "tool_call", ToolCallID: "a", Name: "bash"})
+	tr.translate(acp.Update{SessionUpdate: "tool_call_update", ToolCallID: "a", Status: "in_progress", RawOutput: json.RawMessage(`{"stdout":"hello","stderr":"oops","metadata":"hidden"}`)})
+	events := tr.translate(acp.Update{SessionUpdate: "tool_call_update", ToolCallID: "a", Status: "failed"})
+	if len(events) != 1 {
+		t.Fatal(events)
+	}
+	p := decodePartEvent(t, events[0])
+	if !p.Failed || p.Content != "hello\n[stderr]\noops" {
+		t.Fatal(p)
+	}
+}

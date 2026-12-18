@@ -199,24 +199,17 @@ func toolBlocks(u acp.Update) []map[string]any {
 	}
 	input := normalizeToolInput(u.RawInput)
 	return []map[string]any{{
-		"type":  "tool_use",
-		"id":    u.ToolCallID,
-		"name":  toolName(u),
-		"input": input,
+		"type":      "tool_use",
+		"id":        u.ToolCallID,
+		"name":      toolName(u),
+		"input":     input,
+		"toolEdits": u.ToolEdits(),
 	}}
 }
 
 func toolOutput(u acp.Update) string {
 	if out := u.ToolOutputText(); out != "" {
 		return out
-	}
-	if len(u.RawOutput) > 0 {
-		var ro struct {
-			Output string `json:"output"`
-		}
-		if json.Unmarshal(u.RawOutput, &ro) == nil && ro.Output != "" {
-			return ro.Output
-		}
 	}
 	if u.Status == "failed" {
 		return "failed"
@@ -242,6 +235,7 @@ func toolResultLine(sessionID, cwd string, u acp.Update, ts time.Time, uuid stri
 			"content": []map[string]any{{
 				"type":        "tool_result",
 				"tool_use_id": u.ToolCallID,
+				"is_error":    u.Status == "failed",
 				"content":     toolOutput(u),
 			}},
 		},
@@ -423,7 +417,7 @@ func (s *replayTurnState) feed(u acp.Update) {
 		s.flushUser()
 		s.flushAssistant()
 		cur := s.tools[u.ToolCallID]
-		mergeToolUpdate(&cur, u)
+		cur.MergeTool(u)
 		s.tools[u.ToolCallID] = cur
 		if cur.Status == "completed" || cur.Status == "failed" {
 			s.emitTool(u.ToolCallID)
@@ -432,38 +426,11 @@ func (s *replayTurnState) feed(u acp.Update) {
 		s.flushUser()
 		s.flushAssistant()
 		cur := s.tools[u.ToolCallID]
-		mergeToolUpdate(&cur, u)
+		cur.MergeTool(u)
 		s.tools[u.ToolCallID] = cur
 		if cur.Status == "completed" || cur.Status == "failed" {
 			s.emitTool(u.ToolCallID)
 		}
-	}
-}
-
-func mergeToolUpdate(cur *acp.Update, u acp.Update) {
-	if u.ToolCallID != "" {
-		cur.ToolCallID = u.ToolCallID
-	}
-	if u.Name != "" {
-		cur.Name = u.Name
-	}
-	if u.Title != "" {
-		cur.Title = u.Title
-	}
-	if u.Kind != "" {
-		cur.Kind = u.Kind
-	}
-	if u.Status != "" {
-		cur.Status = u.Status
-	}
-	if len(u.RawInput) > 0 {
-		cur.RawInput = append([]byte(nil), u.RawInput...)
-	}
-	if len(u.RawContent) > 0 {
-		cur.RawContent = append([]byte(nil), u.RawContent...)
-	}
-	if len(u.RawOutput) > 0 {
-		cur.RawOutput = append([]byte(nil), u.RawOutput...)
 	}
 }
 

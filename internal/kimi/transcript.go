@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -24,7 +25,13 @@ type block struct {
 	Type, Text, Think string
 }
 
+type taskInfo struct {
+	ParentToolCallID, Status string
+	ExitCode                 *int
+}
+
 type record struct {
+	Info                       taskInfo
 	Type, AgentID              string
 	ModelAlias, ThinkingEffort string
 	Reason, UsageScope         string
@@ -39,9 +46,10 @@ type record struct {
 		Args                   json.RawMessage
 		StartedAt, DurationMs  int64
 		Result                 struct {
-			Output  json.RawMessage
-			IsError bool
-			Note    string
+			Output     json.RawMessage
+			IsError    bool
+			Note       string
+			DurationMs *int64
 		}
 	}
 }
@@ -184,7 +192,7 @@ func readMetadata(path string, tailBytes int64, meta *core.SessionMeta) error {
 }
 
 func (Transcript) ReadTurns(path string, limit int) ([]core.Turn, int, error) {
-	var a assembler
+	a := assembler{tasks: make(map[string]taskInfo)}
 	w := core.TurnWindow{Limit: limit}
 	err := scan(path, 0, func(line []byte) {
 		done, _ := a.FeedLine(line)
@@ -197,6 +205,29 @@ func (Transcript) ReadTurns(path string, limit int) ([]core.Turn, int, error) {
 		w.Add(*t)
 	}
 	turns, n := w.Result()
+	// A background command can exit several turns after a successful launch.
+	// Join only explicit task results, never infer success from the launch.
+	for _, t := range turns {
+		for j := range t.Parts {
+			p := &t.Parts[j]
+			info, ok := a.tasks[p.ToolUseID]
+			if !ok {
+				continue
+			}
+			status := "Background task · " + info.Status
+			if info.Status == "running" {
+				status = "Background task · No final status recorded"
+			}
+			if info.ExitCode != nil {
+				status += fmt.Sprintf(" · Exit %d", *info.ExitCode)
+			}
+			if p.ToolDetail != "" {
+				status += " · " + p.ToolDetail
+			}
+			p.ToolDetail = status
+			p.Failed = p.Failed || info.Status == "failed" || info.ExitCode != nil && *info.ExitCode != 0
+		}
+	}
 	return turns, n, nil
 }
 
@@ -215,6 +246,7 @@ type assembler struct {
 	rt    core.SessionRuntime
 	cur   *core.Turn
 	tools map[string]int
+	tasks map[string]taskInfo
 }
 
 func (a *assembler) Model() string { return a.rt.Model }
@@ -251,6 +283,10 @@ func (a *assembler) FeedLine(line []byte) ([]core.Turn, *core.TurnPart) {
 	at := timestamp(e.Time)
 	e.updateRuntime(&a.rt)
 	switch e.Type {
+	case "task.started", "task.terminated":
+		if a.tasks != nil && e.Info.ParentToolCallID != "" {
+			a.tasks[e.Info.ParentToolCallID] = e.Info
+		}
 	case "turn.prompt":
 		if text := e.userText(); text != "" {
 			return append(a.done(), core.Turn{Role: "user", Content: text, Time: at}), nil
@@ -309,6 +345,7 @@ func (a *assembler) loop(e *record, at time.Time) *core.TurnPart {
 	case "tool.call":
 		part.Type, part.ToolName, part.ToolUseID = "tool", ev.Name, ev.ToolCallID
 		part.ToolTarget = acpsession.ToolTarget(ev.Name, string(ev.Args))
+		part.RecordToolInput(ev.Args)
 	case "tool.result":
 		index, ok := a.tools[ev.ToolCallID]
 		if !ok {
@@ -320,13 +357,11 @@ func (a *assembler) loop(e *record, at time.Time) *core.TurnPart {
 		if p.Content == "" {
 			p.Content = ev.Result.Note
 		}
-		if p.Content == "" {
-			p.Content = "(no output)"
-		}
-		if len(p.Content) > 32<<10 {
-			p.Content = strings.ToValidUTF8(p.Content[:32<<10], "") + "…"
-		}
+		p.Content = core.ToolOutput(p.Content)
 		p.DurationMs = max(0, at.Sub(p.Time).Milliseconds())
+		if ev.Result.DurationMs != nil {
+			p.DurationMs = max(0, *ev.Result.DurationMs)
+		}
 		a.cur.Touch(at)
 		delete(a.tools, ev.ToolCallID)
 		return p

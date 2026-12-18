@@ -24,18 +24,33 @@ type SessionMeta struct {
 // ToolEdit identifies a target reported by a tool. Patch is the recorded
 // excerpt when available, never a diff inferred from the live workspace.
 type ToolEdit struct {
-	Path  string `json:"path"`
-	Patch string `json:"patch,omitempty"`
+	Path      string  `json:"path"`
+	Patch     string  `json:"patch,omitempty"`
+	Written   *string `json:"written,omitempty"`
+	Truncated bool    `json:"truncated,omitempty"`
+}
+
+// AsyncQuestion is an explicit question the model can ask without waiting
+// for a synchronous tool response. Options are suggestions, not defaults.
+type AsyncQuestion struct {
+	Title   string   `json:"title"`
+	Options []string `json:"options,omitempty"`
 }
 
 // TurnPart is one segment within a grouped assistant turn.
 type TurnPart struct {
-	Type       string     `json:"type"`
-	Content    string     `json:"content"`
-	ToolName   string     `json:"toolName,omitempty"`
-	ToolTarget string     `json:"toolTarget,omitempty"`
-	ToolEdits  []ToolEdit `json:"toolEdits,omitempty"`
-	Failed     bool       `json:"failed,omitempty"`
+	Type         string          `json:"type"`
+	Questions    []AsyncQuestion `json:"questions,omitempty"`
+	QuestionID   string          `json:"question_id,omitempty"`
+	QuestionTurn string          `json:"-"`
+	Content      string          `json:"content"`
+	ToolName     string          `json:"toolName,omitempty"`
+	ToolTarget   string          `json:"toolTarget,omitempty"`
+	ToolCommand  string          `json:"toolCommand,omitempty"`
+	ToolDetail   string          `json:"toolDetail,omitempty"`
+	ToolFenced   bool            `json:"toolFenced,omitempty"` // adapter-added code fences, not literal output
+	ToolEdits    []ToolEdit      `json:"toolEdits,omitempty"`
+	Failed       bool            `json:"failed,omitempty"`
 
 	// Time is the transcript timestamp of the record that produced the part.
 	Time time.Time `json:"ts,omitempty"`

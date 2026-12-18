@@ -1,248 +1,218 @@
-// usher SPA: permission modal + AskUserQuestion interactions.
+// Requests stay with the conversation, above the queue's message composer.
+import { esc, currentDetailId, setPendingPermissionCounts } from './state.js';
+import { readingPosition, restoreReadingPosition } from './conversation.js';
 
-import {
-  esc, currentDetailId, setPendingPermissionCounts,
-} from './state.js';
-
-// --- interaction-private state ---
-let pendingInteractions = [];
+let pending = [];
+let generation = 0, applied = 0;
 
 export async function pollInteractions() {
+  const request = ++generation;
   try {
-    const res = await fetch('/api/interactions');
+    const res = await fetch('/api/interactions', {cache:'no-store'});
     if (!res.ok) return;
     const list = (await res.json()) || [];
-    if (!sameInteractions(pendingInteractions, list)) {
-      pendingInteractions = list;
-    }
-    // Render even when only the active route changed.
+    if (request < applied) return;
+    applied = request;
+    pending = list;
     renderInteractions();
-  } catch {/* server may be down briefly */}
+  } catch { /* Keep the current form through a temporary disconnect. */ }
 }
 
-function sameInteractions(a, b) {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) if (a[i].id !== b[i].id) return false;
-  return true;
+function renderQuestion(q, i) {
+  const options = (q.options || []).map((o, j) => `
+    <button type="button" class="qopt" data-index="${j}" aria-pressed="false">
+      <span class="qopt-label">${esc(o.label)}</span>
+      ${o.description ? `<span class="qopt-desc">${esc(o.description)}</span>` : ''}
+      ${o.preview ? `<span class="qopt-preview">${esc(o.preview)}</span>` : ''}
+    </button>`).join('');
+  const type = q.secret ? 'password' : ['integer','number'].includes(q.type) ? 'number' : 'text';
+  const hint = [q.multiSelect && 'Select all that apply', q.optional && 'Optional'].filter(Boolean).join(' · ');
+  const placeholder = esc(q.placeholder || (options ? 'Or type your own answer…' : 'Type your answer…'));
+  const attrs = `class="qother" aria-labelledby="question-${i}" placeholder="${placeholder}"`;
+  const custom = q.multiline
+    ? `<textarea ${attrs} rows="4">${esc(q.prefill || '')}</textarea>`
+    : `<input ${attrs} type="${type}" step="${q.type === 'integer' ? '1' : 'any'}">`;
+  return `<div class="question" role="group" aria-labelledby="question-${i}">
+    ${q.header ? `<div class="q-header">${esc(q.header)}</div>` : ''}
+    <div class="q-text" id="question-${i}">${esc(q.question)}${hint ? ` <span class="q-multi">${hint}</span>` : ''}</div>
+    <div class="q-options">${options}</div>
+    ${q.custom === false && options ? '' : custom}
+  </div>`;
 }
 
-// AskUserQuestion surfaces as a pending interaction whose tool_input carries
-// the questions + options. We render it as a choice picker (single-select per
-// question) instead of allow/deny; the picked labels go back as `answers`,
-// which the server feeds into the tool's updatedInput so claude resolves it
-// without ever rendering its pane TUI selector. (multiSelect / free-text are
-// not handled yet — only the listed options.)
-function isAskQuestion(p) {
-  return p.tool_name === 'AskUserQuestion'
-    && p.tool_input && Array.isArray(p.tool_input.questions) && p.tool_input.questions.length > 0;
-}
-
-// previewBlock renders an option's optional `preview` as raw monospace text;
-// a tall preview just scrolls inside its box. Deliberately tiny — `preview` is
-// a rare field and not worth more than this.
-function previewBlock(preview) {
-  return preview ? `<span class="qopt-preview">${esc(preview)}</span>` : '';
-}
-
-function renderAskQuestion(p, sid) {
-  const blocks = p.tool_input.questions.map((q, qi) => {
-    const opts = (q.options || []).map((o, oi) => `
-      <button class="qopt" data-qi="${qi}" data-oi="${oi}">
-        <span class="qopt-label">${esc(o.label || '')}</span>
-        ${o.description ? `<span class="qopt-desc">${esc(o.description)}</span>` : ''}
-        ${previewBlock(o.preview)}
-      </button>`).join('');
-    return `
-      <div class="question">
-        ${q.header ? `<div class="q-header">${esc(q.header)}</div>` : ''}
-        <div class="q-text">${esc(q.question || '')}${q.multiSelect ? ' <span class="q-multi">(select all that apply)</span>' : ''}</div>
-        <div class="q-options">${opts}</div>
-        <input class="qother" data-qi="${qi}" type="text" placeholder="or type your own answer…">
-      </div>`;
-  }).join('');
-  return `
-    <div class="interaction ask" data-id="${esc(p.id)}">
-      <div class="meta"><strong>question</strong><span class="muted">session ${esc(sid)}</span></div>
-      ${blocks}
-      <div class="actions">
-        <button class="qignore">ignore</button>
-        <button class="qsubmit" disabled>answer</button>
-      </div>
-    </div>`;
-}
-
-function renderPermission(p, position, total) {
-  let inputJSON = '';
-  try { inputJSON = JSON.stringify(p.tool_input || {}, null, 2); }
-  catch { inputJSON = String(p.tool_input || ''); }
-  const always = p.allow_always
-    ? '<button class="allow secondary" data-scope="session">allow always</button>'
-    : '';
-  return `
-    <div class="interaction" data-id="${esc(p.id)}">
-      <div class="meta">
-        <strong>${esc(p.tool_name || p.event)}</strong>
-        ${total > 1 ? `<span class="muted">${position} of ${total}</span>` : ''}
-      </div>
-      <pre class="tool-input">${esc(inputJSON)}</pre>
-      <div class="actions">
-        <button class="allow primary" data-scope="once">allow</button>
-        ${always}
-        <button class="deny primary" data-scope="once">deny</button>
-      </div>
-    </div>`;
-}
-
-// wireAskQuestion drives the choice picker. Each question takes an answer that
-// is one of: a listed option, several options (when multiSelect), or free text
-// (the always-available "Other", matching the native tool) — picking options
-// clears the free text and vice-versa. multiSelect picks are joined with ", "
-// (the format the native tool emits). The answer button enables once every
-// question has an answer; "ignore" denies the tool, which claude treats as
-// "skip the question, continue in chat". Answers go back as question -> string
-// in one response.
-function wireAskQuestion(node, id) {
-  const p = pendingInteractions.find(x => x.id === id);
-  if (!p) return;
-  const qs = p.tool_input.questions;
+function wireQuestions(node, p) {
+  const {questions, message} = p.tool_input;
+  node.classList.add('ask');
+  node.innerHTML = `${message ? `<div class="q-text">${esc(message)}</div>` : ''}
+    ${questions.map(renderQuestion).join('')}
+    <div class="actions"><button type="button" class="qignore">Skip</button>
+      <button class="qsubmit" disabled>Submit answers</button></div>`;
   const submit = node.querySelector('.qsubmit');
-  const otherOf = qi => node.querySelector(`.qother[data-qi="${qi}"]`);
-  const answerOf = qi => {
-    const typed = otherOf(qi).value.trim();
-    if (typed) return typed;
-    // Join all selected labels — a single-select question has at most one.
-    return [...node.querySelectorAll(`.qopt.selected[data-qi="${qi}"]`)]
-      .map(s => (qs[+qi].options[+s.dataset.oi] || {}).label || '').join(', ');
-  };
-  const recompute = () => {
-    submit.disabled = qs.some((_, qi) => !answerOf(qi));
-  };
-  node.querySelectorAll('.qopt').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const qi = btn.dataset.qi;
-      if (qs[+qi].multiSelect) {
-        btn.classList.toggle('selected'); // multi: toggle, leave others
-      } else {
-        node.querySelectorAll(`.qopt[data-qi="${qi}"]`).forEach(b => b.classList.remove('selected'));
-        btn.classList.add('selected'); // single: radio
-      }
-      otherOf(qi).value = ''; // picking an option clears its free-text
-      recompute();
+  const fields = [...node.querySelectorAll('.question')];
+  function selections(i) {
+    const field = fields[i];
+    const value = field.querySelector('.qother')?.value;
+    const text = questions[i].multiline ? value : value?.trim();
+    if (text) return [{label:text}];
+    return [...field.querySelectorAll('.selected')].map(b => questions[i].options[b.dataset.index]);
+  }
+  function refresh() {
+    submit.disabled = questions.some((q,i) => !q.optional && !selections(i).length);
+  }
+  fields.forEach((field,i) => {
+    const input = field.querySelector('.qother');
+    const buttons = field.querySelectorAll('.qopt');
+    function select(b, active) {
+      b.classList.toggle('selected', active);
+      b.setAttribute('aria-pressed', String(active));
+    }
+    buttons.forEach(b => b.addEventListener('click', () => {
+      const selected = b.classList.contains('selected');
+      if (!questions[i].multiSelect) buttons.forEach(other => select(other, false));
+      select(b, !selected);
+      if (input) input.value = '';
+      refresh();
+    }));
+    input?.addEventListener('input', () => {
+      if (input.value.trim()) buttons.forEach(b => select(b, false));
+      refresh();
     });
   });
-  node.querySelectorAll('.qother').forEach(inp => {
-    inp.addEventListener('input', () => {
-      if (inp.value.trim()) { // typing clears the radio selection for that question
-        node.querySelectorAll(`.qopt[data-qi="${inp.dataset.qi}"]`).forEach(b => b.classList.remove('selected'));
-      }
-      recompute();
+  refresh();
+  node.querySelector('.qignore').onclick = () => respond(node,p.id,{
+    behavior:'deny', reason:'The user declined to answer. Continue in the conversation.',
+  });
+  node.onsubmit = event => {
+    event.preventDefault();
+    if (submit.disabled) return;
+    if (p.options?.length) {
+      const option = selections(0)[0];
+      return respond(node,p.id,{behavior:'allow', option_id:option.value});
+    }
+    const answers = Object.create(null), values = Object.create(null);
+    questions.forEach((q,i) => {
+      const selected = selections(i);
+      if (!selected.length) return;
+      answers[q.question] = selected.map(o => o.label).join(', ');
+      if (q.id != null) values[q.id] = selected.map(o => o.value ?? o.label);
     });
-  });
-  node.querySelector('.qignore').addEventListener('click',
-    () => respond(id, 'deny', 'once', 'The user declined to answer; continue in the conversation.'));
-  submit.addEventListener('click', () => {
-    const answers = {};
-    qs.forEach((q, qi) => { answers[q.question] = answerOf(qi); });
-    respondAnswers(id, answers);
-  });
+    respond(node,p.id,{behavior:'allow',answers,values});
+  };
+}
+
+function wirePermission(node, p) {
+  const input = p.tool_input || {};
+  const {command, message, reason, ...details} = input;
+  const info = typeof input === 'object' ? details : input;
+  const body = [message, reason, command, Object.keys(info).length ? info : null]
+    .filter(v => v != null && v !== '').map(v => typeof v === 'string' ? v : JSON.stringify(v,null,2)).join('\n');
+  const backend = document.getElementById('chat-scroll')?.dataset.backend;
+  const repeat = backend === 'codex' ? 'Allow for session' :
+    backend === 'opencode2' ? 'Allow for project' : 'Allow always';
+  const options = p.options?.length ? [...p.options] : [
+    {kind:'allow_once',name:'Allow once'},
+    ...(p.allow_always ? [{kind:'allow_always',name:repeat}] : []),
+    {kind:'reject_once',name:'Deny'},
+  ];
+  if (!options.some(o => o.kind.startsWith('reject_'))) {
+    options.push({kind:'reject_once',name:'Cancel'});
+  }
+  node.innerHTML = `<div class="meta"><strong>${esc(p.tool_name || p.event)}</strong>
+      ${p.cwd ? `<span class="muted">${esc(p.cwd)}</span>` : ''}</div>
+    ${body ? `<pre class="tool-input">${esc(body)}</pre>` : ''}
+    <div class="actions"></div>`;
+  const actions = node.querySelector('.actions');
+  for (const o of options) {
+    const allow = o.kind === 'allow_once' || o.kind === 'allow_always';
+    const always = o.kind === 'allow_always';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = (allow ? 'allow' : 'deny') + (always ? ' secondary' : ' primary');
+    btn.textContent = o.name || o.kind.replaceAll('_', ' ');
+    btn.onclick = () => respond(node,p.id,{
+      behavior:allow ? 'allow' : 'deny', scope:always ? 'session' : 'once', option_id:o.optionId,
+    });
+    actions.append(btn);
+  }
 }
 
 function renderInteractions() {
-  const permissions = pendingInteractions.filter(p => !isAskQuestion(p));
   const counts = new Map();
-  for (const p of permissions) {
-    if (p.session_id) counts.set(p.session_id, (counts.get(p.session_id) || 0) + 1);
+  for (const p of pending) {
+    if (p.session_id) counts.set(p.session_id,(counts.get(p.session_id) || 0) + 1);
   }
   setPendingPermissionCounts(counts);
-
-  // Preserve an unchanged node so polling does not reset its scroll position.
-  const here = permissions.filter(p => p.session_id === currentDetailId);
-  const composer = document.querySelector('.send-anchor > .composer');
+  const composer = document.querySelector('.session-dock > .composer');
+  if (!composer) return;
+  const here = pending.filter(p => p.session_id === currentDetailId);
   const existing = document.getElementById('session-permission');
-  const shownID = existing?.querySelector('.interaction')?.dataset.id;
-  if (!here.length || !composer) {
-    existing?.remove();
-  } else if (shownID !== here[0].id) {
-    existing?.remove();
-    const bar = document.createElement('div');
-    bar.id = 'session-permission';
-    bar.className = 'session-permission';
-    bar.innerHTML = renderPermission(here[0], 1, here.length);
-    composer.before(bar);
-    wirePermission(bar.querySelector('.interaction'));
+  const p = here[0];
+  const label = document.querySelector('.session-activity-review');
+  if (p && label) {
+    const title = p.tool_name === 'AskUserQuestion' ? 'Reply needed' : 'Approval required';
+    const text = title + (here.length > 1 ? ' · 1 of ' + here.length : '');
+    if (label.textContent !== text) label.textContent = text;
   }
-
-  // Keep AskUserQuestion in its existing modal. Only remove the modal when
-  // it's one WE created (dataset.interactions marker) — other parts of the
-  // app (confirm/prompt dialogs) use their own containers.
-  const asks = pendingInteractions.filter(isAskQuestion);
-  let modal = document.getElementById('modal');
-  if (!asks.length) {
-    if (modal && modal.dataset.interactions !== undefined) modal.remove();
-    return;
+  if (existing && existing.dataset.id === p?.id) return;
+  if (!existing && !p) return;
+  const chat = document.getElementById('chat-scroll');
+  const position = readingPosition(chat);
+  existing?.remove();
+  if (!p) return restoreReadingPosition(chat, position);
+  const node = document.createElement('form');
+  node.id = 'session-permission';
+  node.className = 'session-permission interaction';
+  node.dataset.id = p.id;
+  // ACP also carries questions as a set of one-shot permission options.
+  // Retain the exact native ID even when labels are identical.
+  const picks = p.options?.filter(o => o.kind === 'allow_once') || [];
+  if (p.tool_name === 'AskUserQuestion' && picks.length &&
+      p.options.every(o => ['allow_once','reject_once'].includes(o.kind))) {
+    const raw = p.tool_input || {};
+    const q = raw.input || raw;
+    const question = raw.message || q.question || q.questions?.[0]?.question || 'Choose an option';
+    const options = picks.map(o => ({label:o.name || o.optionId, value:o.optionId}));
+    wireQuestions(node,{...p, tool_input:{questions:[{question, options, custom:false}]}});
+  } else if (!p.options?.length && p.tool_name === 'AskUserQuestion' && p.tool_input?.questions?.length) {
+    wireQuestions(node,p);
+  } else {
+    wirePermission(node,p);
   }
-  if (!modal) {
-    modal = document.createElement('div');
-    modal.id = 'modal';
-    document.body.appendChild(modal);
-  }
-  const askKey = asks.map(p => p.id).join(',');
-  if (modal.dataset.interactions === askKey) return;
-  modal.dataset.interactions = askKey;
-  const items = asks.map(p => {
-    const sid = (p.session_id || '').slice(0, 8) || '(unknown)';
-    return renderAskQuestion(p, sid);
-  }).join('');
-  modal.innerHTML = `
-    <div class="overlay"></div>
-    <div class="dialog">
-      <h3>pending questions (${asks.length})</h3>
-      ${items}
-    </div>
-  `;
-  modal.querySelectorAll('.interaction').forEach(node => {
-    const id = node.dataset.id;
-    wireAskQuestion(node, id);
-  });
+  composer.before(node);
+  restoreReadingPosition(chat, position);
 }
 
-function wirePermission(node) {
-  if (!node) return;
-  const id = node.dataset.id;
-  node.querySelectorAll('button.allow,button.deny').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const behavior = btn.classList.contains('allow') ? 'allow' : 'deny';
-      btn.closest('.actions').querySelectorAll('button').forEach(b => { b.disabled = true; });
-      respond(id, behavior, btn.dataset.scope || 'once');
-    });
-  });
-}
-
-async function respond(id, behavior, scope, reason) {
+async function respond(node,id,decision) {
+  if (node.inert) return;
+  node.inert = true;
+  node.querySelector('[role="alert"]')?.remove();
   try {
-    await fetch('/api/interactions/' + encodeURIComponent(id) + '/respond', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ behavior, scope: scope || 'once', reason: reason || 'via usher web UI' }),
+    const res = await fetch('/api/interactions/' + encodeURIComponent(id) + '/respond', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({reason:'via usher web UI',...decision}),
     });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error || 'HTTP ' + res.status);
+    }
+    const questionId = pending.find(p => p.id === id)?.tool_input?.question_id;
+    if (questionId) {
+      for (const card of document.querySelectorAll('.async-question')) {
+        if (card.dataset.questionId === questionId) {
+          card.querySelector('strong').textContent = decision.behavior === 'allow' ? 'Answered' : 'Skipped';
+        }
+      }
+    }
+    applied = ++generation;
+    pending = pending.filter(p => p.id !== id);
+    renderInteractions();
   } catch (e) {
-    console.error('respond', e);
-  }
-  pollInteractions();
-}
-
-// respondAnswers resolves an AskUserQuestion interaction: behavior "allow"
-// plus the chosen labels (question → label), which the server merges into the
-// tool's updatedInput.
-async function respondAnswers(id, answers) {
-  try {
-    await fetch('/api/interactions/' + encodeURIComponent(id) + '/respond', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ behavior: 'allow', answers, reason: 'via usher web UI' }),
-    });
-  } catch (e) {
-    console.error('respond answers', e);
+    node.inert = false;
+    const error = document.createElement('div');
+    error.className = 'send-notice';
+    error.setAttribute('role','alert');
+    error.textContent = 'Could not submit response. ' + e.message;
+    node.querySelector('.actions').before(error);
   }
   pollInteractions();
 }

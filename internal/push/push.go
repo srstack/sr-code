@@ -227,10 +227,15 @@ func (m *Manager) notifyPermission(p hook.Pending) {
 	if p.ToolName != "" {
 		body = "Wants to use " + p.ToolName
 	}
+	kind := "permission"
+	if hook.NeedsChoice(p.ToolName, p.Options) {
+		kind = "question"
+		body = "Needs your input"
+	}
 	// Distinct per-interaction tag so concurrent prompts don't overwrite each
 	// other; high urgency + the client's sticky/actionable treatment.
 	m.fanout(notification{
-		Kind:          "permission",
+		Kind:          kind,
 		Title:         m.sessionLabel(p.SessionID),
 		Body:          body,
 		InteractionID: p.ID,

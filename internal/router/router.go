@@ -88,6 +88,9 @@ type sendToken struct {
 	restore                      bool       // failed to start or delivery could not be confirmed
 	lastStatus                   string     // deduplicate bursts of reasoning notifications
 	terminal                     bool       // written by the stream reader before releaseSend
+	previewMu                    sync.Mutex
+	preview                      strings.Builder // uncommitted answer deltas
+	answerParts                  []string        // committed public text in this turn only
 }
 
 // pendingSend is one send waiting in a session's FIFO queue behind an
@@ -96,6 +99,7 @@ type sendToken struct {
 // can subscribe with correct turn attribution. abort (optional) runs instead
 // if the queued send is dropped (session deleted, turn cancelled).
 type pendingSend struct {
+	question string // pending async reply, if any
 	QueueItem
 	web   bool
 	pre   func()
@@ -712,7 +716,37 @@ func (r *Router) publishTurn(id string, tok *sendToken, asm backendpkg.Assembler
 	if ev.Type == backendpkg.EventProcessExit || ev.Type == backendpkg.EventError {
 		tok.terminal = true
 	}
-	return r.publishStream(id, asm, ev, started)
+	// Pair the snapshot and subscription with publication. The assembler
+	// can commit text from different raw record types on each backend.
+	if isControlEvent(ev.Type) && ev.Type != backendpkg.EventPartDelta && ev.Type != backendpkg.EventPart {
+		return r.publishStream(id, asm, ev, started)
+	}
+	tok.previewMu.Lock()
+	defer tok.previewMu.Unlock()
+	if ev.Type == backendpkg.EventPartDelta {
+		var d backendpkg.PartDeltaPayload
+		if json.Unmarshal(ev.Raw, &d) == nil {
+			tok.preview.WriteString(d.Delta)
+		}
+	}
+	parts := r.publishStream(id, asm, ev, started)
+	for _, p := range parts {
+		if tok.backend == "codex" && r.hooks != nil && len(p.Questions) > 0 {
+			r.offerQuestion(id, tok.id, *p)
+		}
+		if p.Type != "text" || p.Content == "" {
+			continue
+		}
+		tok.answerParts = append(tok.answerParts, p.Content)
+		// Claude, Codex and Pi can stream the next block before the log
+		// commits the preceding one. Retain only the unmatched suffix.
+		tail, matched := strings.CutPrefix(tok.preview.String(), p.Content)
+		tok.preview.Reset()
+		if matched && tail != "" {
+			tok.preview.WriteString(tail)
+		}
+	}
+	return parts
 }
 
 // publishStream forwards one tail event to broker subscribers, deriving the
@@ -896,6 +930,9 @@ func (r *Router) flushSendQueue(sessionID string, reason error) {
 	q := r.sendQueue[sessionID]
 	delete(r.sendQueue, sessionID)
 	delete(r.creating, sessionID)
+	if r.hooks != nil {
+		r.hooks.WithdrawQuestions(sessionID)
+	}
 	tok := r.activeSend[sessionID]
 	if tok != nil {
 		tok.hold, tok.stopping = true, true
@@ -971,11 +1008,12 @@ func (r *Router) CloseTerminal(id string) error {
 	return r.terminal.Close(id)
 }
 
-func (r *Router) CaptureTerminal(id string) (string, error) {
-	if r.terminal == nil {
-		return "", terminal.ErrUnavailable
+func (r *Router) CaptureTerminal(id string, detailed bool) (terminal.Frame, error) {
+	if detailed {
+		return r.terminal.CaptureFrame(id)
 	}
-	return r.terminal.Capture(id)
+	screen, err := r.terminal.Capture(id)
+	return terminal.Frame{Screen: screen}, err
 }
 
 func (r *Router) SubmitTerminal(id, requestID, text string) error {
@@ -1003,14 +1041,14 @@ func (r *Router) SendTerminalControl(id string, keys ...string) error {
 }
 
 // SendTerminalType pastes keystroke text (no trailing Enter) into the shell.
-func (r *Router) SendTerminalType(id, text string) error {
+func (r *Router) SendTerminalType(id, text string, paste bool) error {
 	if _, ok := r.discovery.Get(id); !ok {
 		return ErrSessionNotFound
 	}
 	if r.terminal == nil {
 		return terminal.ErrUnavailable
 	}
-	return r.terminal.Type(id, text)
+	return r.terminal.Type(id, text, paste)
 }
 
 func (r *Router) ResizeTerminal(id string, cols, rows int) error {
@@ -1435,6 +1473,13 @@ func (r *Router) StartSession(cwd, initialMsg, model string) (string, error) {
 // that know which agent the selected model belongs to. Empty backend preserves
 // the legacy model-name inference for older plugin clients.
 func (r *Router) StartSessionWithBackend(backend, cwd, initialMsg, model string) (string, error) {
+	return r.StartSessionWithApproval(backend, cwd, initialMsg, model, false)
+}
+
+// StartSessionWithApproval applies the new-session composer's choice from
+// the first prompt. Existing sessions and clients without this choice keep
+// their current approval behavior.
+func (r *Router) StartSessionWithApproval(backend, cwd, initialMsg, model string, autoApprove bool) (string, error) {
 	cwd, err := validateCreateInputs(cwd, initialMsg)
 	if err != nil {
 		return "", err
@@ -1445,7 +1490,7 @@ func (r *Router) StartSessionWithBackend(backend, cwd, initialMsg, model string)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	id, ch, tok, err := r.beginNewSession(ctx, cancel, cwd, initialMsg, model, backend)
+	id, ch, tok, err := r.beginNewSession(ctx, cancel, cwd, initialMsg, model, backend, autoApprove)
 	if err != nil {
 		cancel()
 		return "", err
@@ -1485,7 +1530,7 @@ func (r *Router) resolveCreateBackend(ctx context.Context, backend, model string
 	return backend, nil
 }
 
-func (r *Router) beginNewSession(ctx context.Context, cancel context.CancelFunc, cwd, prompt, model, backendName string) (string, <-chan sender.StreamEvent, *sendToken, error) {
+func (r *Router) beginNewSession(ctx context.Context, cancel context.CancelFunc, cwd, prompt, model, backendName string, autoApprove bool) (string, <-chan sender.StreamEvent, *sendToken, error) {
 	if _, err := r.transcriptForBackend(backendName); err != nil {
 		return "", nil, nil, err
 	}
@@ -1493,10 +1538,22 @@ func (r *Router) beginNewSession(ctx context.Context, cancel context.CancelFunc,
 	if rt == nil {
 		return "", nil, nil, readOnlyError(backendName)
 	}
-	id, ch, err := rt.Start(ctx, backendpkg.StartRequest{
-		Cwd: cwd, Prompt: prompt, Model: model,
-	})
+	req := backendpkg.StartRequest{Cwd: cwd, Prompt: prompt, Model: model}
+	var enabledID string
+	if autoApprove {
+		req.OnSessionID = func(id string) {
+			if !r.hooks.IsAutoApprove(id) {
+				r.hooks.SetAutoApprove(id, true)
+				enabledID = id
+			}
+		}
+	}
+	id, ch, err := rt.Start(ctx, req)
 	if err != nil {
+		// Some runtimes allocate the session before the first send can fail.
+		if enabledID != "" {
+			r.hooks.SetAutoApprove(enabledID, false)
+		}
 		return "", nil, nil, err
 	}
 	tok := &sendToken{id: rand.Text(), backend: backendName, cancel: cancel}
@@ -1580,7 +1637,7 @@ func (r *Router) CreateSessionWithBackend(ctx context.Context, cwd, initialMsg, 
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	sessionID, ch, tok, err := r.beginNewSession(waitCtx, cancel, cwd, initialMsg, model, backend)
+	sessionID, ch, tok, err := r.beginNewSession(waitCtx, cancel, cwd, initialMsg, model, backend, false)
 	if err != nil {
 		return "", "", err
 	}
@@ -1618,7 +1675,7 @@ func (r *Router) CreateSessionRelayedWithBackend(cwd, initialMsg, backend, model
 
 	waitCtx, cancel := context.WithTimeout(context.Background(), relayWaitCeiling)
 
-	sessionID, ch, tok, err := r.beginNewSession(waitCtx, cancel, cwd, initialMsg, model, backend)
+	sessionID, ch, tok, err := r.beginNewSession(waitCtx, cancel, cwd, initialMsg, model, backend, false)
 	if err != nil {
 		cancel()
 		return "", err

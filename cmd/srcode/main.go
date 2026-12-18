@@ -1,4 +1,4 @@
-// usher is the entrypoint binary. It dispatches subcommands.
+// srcode is the entrypoint binary. It dispatches subcommands.
 package main
 
 import (
@@ -53,42 +53,42 @@ func main() {
 	switch cmd {
 	case "serve":
 		if err := serve(args); err != nil {
-			fmt.Fprintln(os.Stderr, "usher serve:", err)
+			fmt.Fprintln(os.Stderr, "srcode serve:", err)
 			os.Exit(1)
 		}
 	case "hook":
 		if err := runHook(args); err != nil {
-			fmt.Fprintln(os.Stderr, "usher hook:", err)
+			fmt.Fprintln(os.Stderr, "srcode hook:", err)
 			os.Exit(1)
 		}
 	case "setup":
 		if err := runSetup(args); err != nil {
-			fmt.Fprintln(os.Stderr, "usher setup:", err)
+			fmt.Fprintln(os.Stderr, "srcode setup:", err)
 			os.Exit(1)
 		}
 	case "set-password":
 		if err := runSetPassword(args); err != nil {
-			fmt.Fprintln(os.Stderr, "usher set-password:", err)
+			fmt.Fprintln(os.Stderr, "srcode set-password:", err)
 			os.Exit(1)
 		}
 	case "totp":
 		if err := runTotp(args); err != nil {
-			fmt.Fprintln(os.Stderr, "usher totp:", err)
+			fmt.Fprintln(os.Stderr, "srcode totp:", err)
 			os.Exit(1)
 		}
 	case "mcp-stdio":
 		if err := runMCPStdio(args); err != nil {
-			fmt.Fprintln(os.Stderr, "usher mcp-stdio:", err)
+			fmt.Fprintln(os.Stderr, "srcode mcp-stdio:", err)
 			os.Exit(1)
 		}
 	case "send":
 		if err := runSendCommand(args); err != nil {
-			fmt.Fprintln(os.Stderr, "usher send:", err)
+			fmt.Fprintln(os.Stderr, "srcode send:", err)
 			os.Exit(1)
 		}
 	case "interrupt":
 		if err := runInterruptCommand(args); err != nil {
-			fmt.Fprintln(os.Stderr, "usher interrupt:", err)
+			fmt.Fprintln(os.Stderr, "srcode interrupt:", err)
 			os.Exit(1)
 		}
 	case "version", "-v", "--version":
@@ -103,7 +103,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: usher <command> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: srcode <command> [flags]")
 	fmt.Fprintln(os.Stderr, "")
 	fmt.Fprintln(os.Stderr, "commands:")
 	fmt.Fprintln(os.Stderr, "  serve              start the web server")
@@ -120,26 +120,26 @@ func serve(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	addr := fs.String("addr", "127.0.0.1:7777", "listen address")
 	projectsDir := fs.String("projects-dir", defaultProjectsDir(), "Claude Code projects directory")
-	dataDir := fs.String("data-dir", defaultDataDir(), "usher data directory (XDG_DATA_HOME/usher)")
+	dataDir := fs.String("data-dir", defaultDataDir(), "SR Code data directory (XDG_DATA_HOME/usher)")
 	claudeCmd := fs.String("claude", "claude", "path to the claude binary")
 	codexCmd := fs.String("codex", "codex", "path to the codex binary (Codex backend)")
 	codexSessionsDir := fs.String("codex-sessions-dir", defaultCodexSessionsDir(),
 		"Codex rollout sessions directory; the Codex backend auto-enables when it exists")
 	codexArgs := fs.String("codex-args", "",
 		"extra flags for spawned codex (space-separated). Empty uses codex's own approval "+
-			"policy (usher gates whatever codex natively escalates); e.g. \"-c approval_policy=untrusted\" "+
-			"to route most commands through usher like Claude.")
+			"policy (SR Code gates whatever codex natively escalates); e.g. \"-c approval_policy=untrusted\" "+
+			"to route most commands through SR Code like Claude.")
 	piCmd := fs.String("pi", defaultPiCmd(), "path to the pi binary (pi backend)")
 	piSessionsDir := fs.String("pi-sessions-dir", defaultPiSessionsDir(),
 		"pi coding-agent sessions directory; the pi backend auto-enables when it exists")
 	piArgs := fs.String("pi-args", "", "extra flags for spawned pi RPC workers (space-separated)")
 	openCode2Cmd := fs.String("opencode2", "opencode2", "path to the opencode2 binary (OpenCode 2 backend)")
 	openCode2SessionsDir := fs.String("opencode2-sessions-dir", "",
-		"usher-owned OpenCode 2 shadow transcript directory; empty uses <data-dir>/opencode2-sessions")
+		"SR Code OpenCode 2 shadow transcript directory; empty uses <data-dir>/opencode2-sessions")
 	dshCmd := fs.String("dsh", "dsh", "path to the dsh binary (embedded DeepSeek Harness UI); empty disables")
-	dshPort := fs.Int("dsh-port", 7781, "usher-side port for the embedded dsh UI; 0 disables")
+	dshPort := fs.Int("dsh-port", 7781, "SR Code port for the embedded dsh UI; 0 disables")
 	dshDir := fs.String("dsh-dir", "",
-		"working directory for the embedded dsh child; dsh scopes its session list to the cwd workspace, so set this to the project you usually run dsh in (empty inherits usher's cwd)")
+		"working directory for the embedded dsh child (defaults to the working directory of srcode)")
 	dshSessionsDir := fs.String("dsh-sessions-dir", defaultDshSessionsDir(),
 		"dsh sessions directory ($DSH_HOME/sessions); dsh sessions are listed in the sidebar when it exists")
 	// Accept older service files without starting an OpenCode web child.
@@ -150,9 +150,9 @@ func serve(args []string) error {
 		"Kiro v3 sessions directory (~/.kiro/sessions); the kiro backend auto-enables when it exists")
 	agyCmd := fs.String("agy", "agy", "path to the agy binary (Antigravity CLI backend)")
 	agySessionsDir := fs.String("agy-sessions-dir", "",
-		"usher-owned Antigravity shadow transcript directory; empty uses <data-dir>/agy-sessions")
+		"SR Code Antigravity shadow transcript directory; empty uses <data-dir>/agy-sessions")
 	kimiCmd := fs.String("kimi", "", "path to Kimi Code 2.x (ACP sessions, quota and optional web UI). Empty disables Kimi Code")
-	kimiPort := fs.Int("kimi-port", 7783, "usher-side port for the embedded Kimi Code UI; 0 disables")
+	kimiPort := fs.Int("kimi-port", 7783, "SR Code port for the embedded Kimi Code UI; 0 disables")
 	permissionMode := fs.String("permission-mode", "default",
 		"--permission-mode passed to claude (default|manual|acceptEdits|bypassPermissions|plan); "+
 			"claude 2.1.200 renamed default→manual, both names still accepted")
@@ -185,8 +185,8 @@ func serve(args []string) error {
 			"inert until a browser opts in (which needs the user's notification-permission grant) — nothing "+
 			"is sent, and no push service is contacted, until then.")
 	disableUsherTools := fs.Bool("disable-usher-tools", false,
-		"do not register usher's own MCP tools (currently just show_image, which renders an image inline "+
-			"in the web UI) on spawned claude sessions. On by default; the tools self-gate to usher-managed "+
+		"do not register SR Code's own MCP tools (currently just show_image, which renders an image inline "+
+			"in the web UI) on spawned claude sessions. On by default; the tools self-gate to SR Code-managed "+
 			"sessions and don't touch the user's own MCP servers.")
 	tgGroupID := fs.Int64("telegram-group-id", 0,
 		"forum supergroup chat id to mirror sessions into; set the bot token in $TELEGRAM_BOT_TOKEN to enable")
@@ -216,7 +216,7 @@ func serve(args []string) error {
 	if !authStore.IsConfigured() && !web.AddrIsLoopback(*addr) {
 		return fmt.Errorf(
 			"refusing to bind non-loopback %q without a password.\n"+
-				"  run `usher set-password` first, or bind to 127.0.0.1 / localhost for local-only access.",
+				"  run `srcode set-password` first, or bind to 127.0.0.1 / localhost for local-only access.",
 			*addr,
 		)
 	}
@@ -231,6 +231,7 @@ func serve(args []string) error {
 	defaultBackend := ""
 	var oc2Sync *opencode.Runtime
 	var agySync *agy.Runtime
+	var kimiRuntime *kimi.Runtime
 
 	if dir := *projectsDir; dir != "" && isDir(dir) {
 		sources = append(sources, discovery.NewClaudeSource(dir))
@@ -365,8 +366,9 @@ func serve(args []string) error {
 			return fmt.Errorf("create Kimi Code sessions dir: %w", err)
 		}
 		sources = append(sources, discovery.NewKimiSource(dir))
+		kimiRuntime = kimi.NewRuntime(*kimiCmd, h, *maxLiveSessions, logger)
 		backends["kimi"] = backend.Backend{
-			Runtime:    kimi.NewRuntime(*kimiCmd, h, *maxLiveSessions, logger),
+			Runtime:    kimiRuntime,
 			Transcript: kimi.Transcript{},
 			Models:     &modelcatalog.Kimi{Cmd: *kimiCmd, ConfigPath: filepath.Join(home, "config.toml")},
 		}
@@ -402,8 +404,7 @@ func serve(args []string) error {
 	}
 
 	// Pre-warm every backend's model catalog in the background so the first
-	// picker request never waits on an agent CLI probe; catalogs are cached
-	// for the process lifetime.
+	// picker request can reuse the backend's cached snapshot.
 	go func() {
 		for name, b := range backends {
 			if b.Models == nil {
@@ -488,6 +489,9 @@ func serve(args []string) error {
 			continue
 		}
 		mounts[i].Process = proc
+		if spec.Name == "kimi" && kimiRuntime != nil {
+			kimiRuntime.Web = proc
+		}
 		embedMounts = append(embedMounts, mounts[i])
 		logger.Info("embed started", "name", spec.Name, "listen_port", mounts[i].ListenPort)
 	}
@@ -520,7 +524,7 @@ func serve(args []string) error {
 		return err
 	}
 
-	// Plugin API: out-of-process IM frontends (e.g. usher-lark) consume the
+	// Plugin API: out-of-process IM frontends (e.g. srcode-lark) consume the
 	// same Router seam the Telegram hub uses, over a 0600 Unix socket. Always
 	// on — it is inert until a plugin connects.
 	go func() {

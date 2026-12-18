@@ -1,22 +1,22 @@
-# systemd user service for usher.
+# systemd user service for srcode.
 #
-# 1. Copy to ~/.config/systemd/user/usher.service and edit paths below.
+# 1. Copy to ~/.config/systemd/user/srcode.service and edit paths below.
 # 2. Ensure PATH includes your CLI (claude / codex).
 # 3. Enable:
 #      systemctl --user daemon-reload
-#      systemctl --user enable --now usher
+#      systemctl --user enable --now srcode
 #      loginctl enable-linger $USER      # keep running after logout
 #    Logs:
-#      journalctl --user -u usher -f
+#      journalctl --user -u srcode -f
 
 [Unit]
-Description=usher — Claude/Codex session router
+Description=SR Code — coding agent workspace
 After=network.target
 
 [Service]
 Type=simple
 # %h expands to $HOME. Change if your binary is elsewhere.
-ExecStart=%h/go/bin/usher serve
+ExecStart=%h/go/bin/srcode serve
 Restart=on-failure
 RestartSec=3
 Environment=PATH=%h/go/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin

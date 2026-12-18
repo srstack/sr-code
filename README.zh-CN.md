@@ -1,0 +1,92 @@
+# SR Code
+
+[English](README.md) · [快速开始](#快速开始) · [支持的智能体](#支持的智能体) · [远程访问](#远程访问)
+
+在一个浏览器里管理多个项目的编程 Agent。你可以在电脑上让 Codex 修复分页问题，让 Claude Code 跑另一个项目的测试，离开工位后用手机回答 Kimi 的问题，再回到会话查看改动和测试输出。
+
+SR Code 运行在安装了 Agent 命令行工具、存放着项目代码的那台机器上。每个 Agent 沿用自己的登录信息、模型列表和工具。
+
+![SR Code 展示示例会话中的代码改动、测试命令，以及其他工作区里等待处理和正在运行的任务](docs/screenshot.png)
+
+*截图使用示例数据。点击回复上方的操作摘要，就能按执行顺序查看命令和文件改动。*
+
+## 快速开始
+
+先安装并登录至少一个[支持的智能体](#支持的智能体)，在项目中运行一次，让它创建会话目录。Linux 或 macOS 上构建需要 Git、Make、Go 1.25+、Node.js 24+ 和 [项目指定版本的 pnpm](frontend/package.json)。要使用会话终端，还需安装 `tmux`。
+
+```sh
+git clone https://github.com/srstack/sr-code.git
+cd sr-code
+make build
+./srcode serve
+```
+
+构建会把网页资源打包进 **`./srcode`**。运行 `make install` 可将 `srcode` 安装到 Go 的可执行文件目录，通常为 `~/go/bin`。
+
+从 `usher` 升级时，请更新已有服务的程序路径，保留原来的启动参数，尤其是 `--data-dir`。如果改用新服务，请先停止占用同一端口的旧服务。
+
+使用 Kimi Code 2.x 时，把最后一行换成 `./srcode serve --kimi kimi`。
+
+1. 打开 [SR Code](http://127.0.0.1:7777)，点击 **New session**，或在 **Workspaces** 里继续已有会话。
+2. 选择主机上的项目目录、Agent 和模型。模型支持时，还可以选择推理强度。
+3. 发送前检查授权模式。第一条消息可以试试“这个项目的入口在哪里？哪些测试覆盖了它？”
+
+> **网页新建会话默认开启 Auto。** 从第一条消息开始，SR Code 会自动允许普通工具请求，包括执行命令和修改文件。希望逐次审核时，先切到 **Ask**，再发送消息。Ask 处理 Agent 转交给 SR Code 的权限申请。需要你回答的问题或明确选择的选项仍会等待确认。已有会话保留各自的设置。
+
+## 日常使用
+
+| 想做什么 | 在哪里操作 |
+| --- | --- |
+| 找回一段对话 | 按 **Ctrl+K** 或 **Cmd+K**，按标题、目录或 Agent 搜索。在侧栏可以置顶会话、调整工作区顺序。 |
+| 查看任务进度 | **Running** 列出运行中的任务，**Needs attention** 集中显示需要你处理的会话。在 **Settings** 里开启通知，离开页面后也能收到提醒。 |
+| 补充上下文 | 直接粘贴截图或添加附件。Agent 工作时可以排队发送后续消息，也能把排队中的消息移回输入框编辑，或将其移除。 |
+| 检查代码改动 | 在 **Chat** 中展开操作摘要，查看工具输出和当时记录的补丁。切到 **Timeline** 查看事件顺序。打开相关文件可以只读预览，也能用 **Diff vs HEAD** 对比当前文件与 Git HEAD。 |
+| 查看额度 | 点开 **Quota** 查看服务方提供的用量、余额和重置时间。可选模型以当前 Agent 的模型选择器为准。 |
+
+### 会话终端
+
+点击输入框旁的终端按钮，在当前工作目录里启动 shell。每个会话有独立的 tmux 终端，收起面板后仍会运行，输入 `exit` 即可退出。
+
+- **电脑**上可以直接打字，按 **Tab** 补全。选中文字时按 **Ctrl+C** 复制，没有选区时按 **Ctrl+C** 中断前台程序。用 **Shift+PageUp** 和 **Shift+PageDown** 翻阅最近 200 行历史。
+- **触屏设备**默认显示命令框、**Run** 按钮和快捷键。右上角的键盘按钮可以切换输入方式，切换时 shell 会继续运行。
+
+## 支持的智能体
+
+SR Code 优先从 Agent 的原生会话记录发现对话。对于 OpenCode 2 和 Antigravity，SR Code 会在数据目录中维护本地对话副本。各个 Agent 提供的模型选择、权限交互、历史记录和额度信息有所不同。
+
+| Agent | 接入方式 |
+| --- | --- |
+| Claude Code | 调用 `claude`，通过流式 JSON 接收输出。从 `~/.claude/projects` 发现会话。 |
+| Codex | 使用 `codex app-server`，读取 `~/.codex/sessions` 及其同级目录 `archived_sessions`。 |
+| Kimi Code 2.x | 通过 `--kimi kimi` 启用，使用 ACP 和 `$KIMI_CODE_HOME/sessions`，默认目录为 `~/.kimi-code/sessions`。 |
+| DeepSeek Harness | 通过 ACP 驱动 `dsh`，读取 `$DSH_HOME/sessions`，默认为 `~/.dsh/sessions`。缺少 CLI 时只读。若会话已在 dsh Web 中打开，请先在那里关闭该会话。 |
+| OpenCode 2 | 在 PATH 中检测 `opencode2`，通过其后台服务 API 在统一会话界面中交互。 |
+| Antigravity | 在 PATH 中检测 `agy`，通过 ACP 加载和运行会话。 |
+| Kiro | 需要 `kiro-cli` 和 `~/.kiro/sessions`，也可以恢复其 `cli/` 子目录中的旧版会话。 |
+| pi | 通过 RPC 驱动 `pi`，默认会话目录为 `~/.pi/agent/sessions`。 |
+
+dsh 和 Kimi 的可选原生网页界面分别使用端口 `7781` 和 `7783`，可用 `--dsh-port 0` 或 `--kimi-port 0` 单独关闭。启用 Kimi Web 时，新会话的首轮对话和后台任务结束后，SR Code 会请求 Kimi 将该会话显示在原生网页和 CLI 中。
+
+## 远程访问
+
+能操作这个页面的人也能以服务用户的身份在主机上执行命令。建议保留默认的本机监听地址，在接入隧道前设置密码。先停止本地服务，然后在构建目录运行下面的命令。
+
+```sh
+./srcode set-password
+./srcode serve
+```
+
+如果自定义了 `--data-dir`，两条命令要使用同一个目录。直接监听非回环地址时程序会要求设置密码，隧道转发到回环地址时不会触发这项检查。参阅[远程访问指南](docs/remote-access.md)配置 Tailscale 或 Cloudflare Tunnel。还可以在 **Settings → Two-factor auth** 中启用双因素认证。
+
+## 配置与开发
+
+- 运行 `./srcode serve --help` 查看全部参数。认证信息、附件和会话偏好默认保存在 `$XDG_DATA_HOME/usher` 或 `~/.local/share/usher`。
+- 如果启动时报 `no backend found`，请对照上表检查服务用户的 PATH 和会话目录。找不到较早的会话时，可以查看归档，或用 `--auto-archive-days 0` 关闭默认的七天自动归档筛选。
+- 需要后台运行时，参考 [Linux systemd 用户服务](docs/srcode.service) 或 [macOS LaunchAgent](docs/io.github.srstack.srcode.plist)，按实际环境调整程序路径、PATH 和 Agent 参数。
+- 在[主聊天](http://127.0.0.1:7777/#/chat)输入 `/help`，查看 `/list`、`/search`、`/send` 等路由命令。具体任务由目标会话处理。如需自然语言路由，请同时设置 `--agent-mode llm` 和 `--llm-model`，通过 `--llm-base-url` 和 `--llm-api-key-env` 指定兼容 OpenAI 的服务地址和密钥环境变量名。
+- 如需在聊天软件里跟进会话，请查看 `./srcode serve --help` 中的 Telegram 参数或[飞书插件文档](plugins/lark/README.md)。
+- `make build` 构建 [Vue 和 TDesign 组件](frontend/)，连同[浏览器端代码](internal/web/static/)一起嵌入 Go 程序。`make check` 运行 Go 静态检查和测试。更多构建目标见 [Makefile](Makefile)。
+
+## 项目来源与许可
+
+SR Code 从 [nexustar/usher](https://github.com/nexustar/usher) 分支而来，目前独立维护，沿用原有 Go 模块路径。项目使用 [MIT 许可证](LICENSE)。

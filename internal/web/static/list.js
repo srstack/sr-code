@@ -154,7 +154,7 @@ function applyListFilter() {
   if (!empty.hidden) {
     const message = query || cwd ? 'No sessions match these filters.' :
       filter === 'active' ? 'No sessions are active.' :
-      filter === 'review' ? 'No sessions need approval.' :
+      filter === 'review' ? 'No sessions need attention.' :
       filter === 'archived' ? 'No archived sessions.' : 'No sessions yet.';
     if (empty.textContent !== message) empty.textContent = message;
   }
@@ -279,7 +279,7 @@ export async function loadList() {
       const { title, backend, search } = sessionLabels(s);
       const status = needsReview(s) ? 'awaiting_permission' : s.status;
       const dot = statusDot(status);
-      const state = status === 'awaiting_permission' ? 'Needs approval' :
+      const state = status === 'awaiting_permission' ? 'Needs attention' :
         status === 'running' ? 'Running' : status === 'live' ? 'Ready' : '';
       const href = '#/s/' + encodeURIComponent(s.id);
       return `

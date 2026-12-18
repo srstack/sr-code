@@ -8,13 +8,13 @@ import (
 	"github.com/nexustar/usher/internal/auth"
 )
 
-// runTotp is the worker for `usher totp`: prints the otpauth:// enrollment
+// runTotp is the worker for `srcode totp`: prints the otpauth:// enrollment
 // URI (paste into any authenticator app, or open the /totp page for the QR),
 // or disables TOTP with --remove. It's the lockout-recovery path when the
 // enrolled device is lost.
 func runTotp(args []string) error {
 	fs := flag.NewFlagSet("totp", flag.ExitOnError)
-	dataDir := fs.String("data-dir", defaultDataDir(), "usher data directory (XDG_DATA_HOME/usher)")
+	dataDir := fs.String("data-dir", defaultDataDir(), "SR Code data directory (XDG_DATA_HOME/usher)")
 	remove := fs.Bool("remove", false, "disable TOTP and delete the secret")
 	if err := fs.Parse(args); err != nil {
 		return err

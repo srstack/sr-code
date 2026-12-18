@@ -1,7 +1,7 @@
 // usher SPA: session terminal.
 
 import {
-  closeTerminalES, setCurrentTerminalES,
+  closeTerminalES, setCurrentTerminalES, isNearBottom,
 } from './state.js';
 
 // Base 16-colour ANSI palette (30-37 normal, 90-97 bright), toned to read on
@@ -22,88 +22,341 @@ function color256(n) {
   return `rgb(${c(r)},${c(g)},${c(b)})`;
 }
 
-// Subscribe to changed screen snapshots and shell closure.
-export function openTerminalFeed(id, cols, rows, onFrame, onClosed) {
-  closeTerminalES();
-  const params = [];
-  if (cols) params.push('cols=' + cols);
-  if (rows) params.push('rows=' + rows);
-  const q = params.length ? ('?' + params.join('&')) : '';
-  const es = new EventSource('/api/sessions/' + encodeURIComponent(id) + '/terminal/screen' + q);
-  setCurrentTerminalES(es);
-  let lastRaw = null;
-  es.addEventListener('screen', (ev) => {
-    if (ev.data == null) return;
-    let s;
-    try { s = JSON.parse(ev.data); } catch { return; }
-    if (s === lastRaw) return;
-    lastRaw = s;
-    onFrame(s);
-  });
-  if (onClosed) es.addEventListener('closed', () => { lastRaw = null; onClosed(); });
-  es.onerror = () => {/* SSE auto-reconnects; no user-visible noise */};
-  return es;
-}
-
-// Render the shell pane, following output while already near the bottom.
-export function openTerminalScreen(id, screenEl, cols, rows, onClosed) {
-  return openTerminalFeed(id, cols, rows, (s) => {
-    const wrap = screenEl.parentElement;
-    const atBottom = wrap ? (wrap.scrollHeight - wrap.scrollTop - wrap.clientHeight < 40) : true;
-    screenEl.classList.remove('muted');
-    screenEl.innerHTML = ansiToHtml(trimTerminalFrame(s));
-    if (atBottom && wrap) wrap.scrollTop = wrap.scrollHeight;
-  }, () => {
-    screenEl.classList.add('muted');
-    screenEl.textContent = 'terminal closed.';
-    if (onClosed) onClosed();
-  });
-}
-
-// Post the fixed control keys exposed by the panel.
-export function wireTerminalControls(id) {
-  document.querySelectorAll('#term-panel button[data-control]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
+// Shell input must reach tmux in order, even when a key follows a paste
+// before its POST finishes. Drop queued keys (especially Enter) on failure.
+function terminalWriter(url, onResult) {
+  let queue = Promise.resolve();
+  let generation = 0, buffer = '', timer;
+  function post(action, payload) {
+    const current = generation;
+    queue = queue.then(async () => {
+      if (generation !== current) return false;
       try {
-        const res = await fetch('/api/sessions/' + encodeURIComponent(id) + '/terminal/control', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ control: btn.dataset.control }),
+        const res = await fetch(url + action, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
         });
         if (!res.ok) {
-          btn.classList.add('term-key-err');
-          setTimeout(() => btn.classList.remove('term-key-err'), 500);
+          const body = await res.json().catch(() => ({}));
+          throw new Error(body.error || 'HTTP ' + res.status);
         }
-      } catch {/* transient; the next tap or frame recovers */}
+        onResult('');
+        return true;
+      } catch (err) {
+        generation++;
+        buffer = '';
+        clearTimeout(timer);
+        onResult('Input failed: ' + err.message);
+        return false;
+      }
     });
+    return queue;
+  }
+  function flush() {
+    clearTimeout(timer);
+    if (buffer) post('/type', {text: buffer});
+    buffer = '';
+  }
+  return {
+    type(text) {
+      if (!buffer) timer = setTimeout(flush, 20);
+      buffer += text;
+    },
+    paste(text) { flush(); return post('/type', {text, paste: true}); },
+    control(control) { flush(); return post('/control', {control}); },
+    submit(text, request_id) { flush(); return post('/input', {text, request_id}); },
+    flush,
+  };
+}
+
+const terminalKeys = {
+  Enter: 'enter', Backspace: 'backspace', Tab: 'tab', Escape: 'escape',
+  Delete: 'delete', Home: 'home', End: 'end', PageUp: 'pageup', PageDown: 'pagedown',
+  ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right',
+};
+
+// A real input receives IME compositions, dead keys and browser paste.
+// Only non-printable terminal keys need to be synthesized from keydown.
+function wireDirectInput(input, screen, writer) {
+  let composing = false;
+  function consume() {
+    if (composing || !input.value) return;
+    screen.scrollTop = screen.scrollHeight;
+    writer.type(input.value);
+    input.value = '';
+  }
+  input.addEventListener('compositionstart', () => { composing = true; });
+  input.addEventListener('compositionend', () => {
+    composing = false;
+    // Browsers differ on whether the final input comes before or after this.
+    queueMicrotask(consume);
+  });
+  input.addEventListener('input', consume);
+  input.addEventListener('blur', writer.flush);
+  input.addEventListener('keydown', e => {
+    e.stopPropagation();
+    if (composing || e.isComposing || e.keyCode === 229 || e.metaKey || e.altKey) return;
+    if (e.shiftKey && e.key === 'Tab') return; // keyboard exit from the pane
+    if (e.shiftKey && (e.key === 'PageUp' || e.key === 'PageDown')) {
+      e.preventDefault();
+      screen.scrollTop += screen.clientHeight * (e.key === 'PageUp' ? -1 : 1);
+      return;
+    }
+    let control = Object.hasOwn(terminalKeys, e.key) ? terminalKeys[e.key] : null;
+    if (e.ctrlKey && /^[a-z]$/i.test(e.key)) {
+      const letter = e.key.toLowerCase();
+      // Preserve native paste and selection copy. With no selection Ctrl+C
+      // interrupts the foreground program, including at a blank prompt.
+      if (letter === 'v' || (letter === 'c' && (e.shiftKey || !getSelection().isCollapsed))) return;
+      control = 'ctrl-' + letter;
+    }
+    if (!control) return;
+    e.preventDefault();
+    screen.scrollTop = screen.scrollHeight;
+    writer.control(control);
+  });
+  input.addEventListener('paste', e => {
+    e.preventDefault();
+    const text = e.clipboardData?.getData('text/plain');
+    if (text) {
+      screen.scrollTop = screen.scrollHeight;
+      writer.paste(text);
+    }
+  });
+  screen.addEventListener('click', () => {
+    if (!input.disabled && getSelection().isCollapsed) input.focus({preventScroll: true});
   });
 }
 
-// Measure terminal columns with a hidden monospace ruler.
-export function measureCols(boxEl) {
+// Use the actual grid font and content box, including the scrollbar gutter.
+// The tmux pane follows both drawer resizes and chat-column width changes.
+function measurePane(screen) {
   const ruler = document.createElement('span');
+  ruler.className = 'term-grid';
+  ruler.style.cssText = 'position:absolute;visibility:hidden;pointer-events:none';
   ruler.textContent = '0'.repeat(100);
-  ruler.style.cssText =
-    'position:absolute;visibility:hidden;white-space:pre;' +
-    'font-size:13px;font-family:var(--term-font)'; // match the grid's font, or cols mis-measure
-  document.body.appendChild(ruler);
-  const charPx = ruler.getBoundingClientRect().width / 100;
+  screen.append(ruler);
+  const cell = ruler.getBoundingClientRect();
   ruler.remove();
-  if (!charPx || !boxEl) return 80;
-  // clientWidth includes the side padding; trim a little so a full-width line
-  // doesn't trip horizontal scroll.
-  const cols = Math.floor((boxEl.clientWidth - 24) / charPx);
-  return cols > 0 ? cols : 80;
+  const css = getComputedStyle(screen);
+  const width = screen.clientWidth - parseFloat(css.paddingLeft) - parseFloat(css.paddingRight);
+  const height = screen.clientHeight - parseFloat(css.paddingTop) - parseFloat(css.paddingBottom);
+  return {
+    cols: Math.max(24, Math.min(240, Math.floor(width / (cell.width / 100)))),
+    rows: Math.max(4, Math.min(200, Math.floor(height / cell.height))),
+  };
 }
 
-// trimTerminalFrame drops tmux's trailing blank pad.
-export function trimTerminalFrame(s) {
-  const lines = String(s).split('\n');
-  while (lines.length &&
-         lines[lines.length - 1].replace(/\x1b\[[0-9;]*m/g, '').trim() === '') {
-    lines.pop();
+function watchPane(url, screen, onClosed, status) {
+  const history = screen.querySelector('.term-history');
+  const grid = screen.querySelector('#term-grid');
+  const cursor = screen.querySelector('.term-cursor');
+  let stream, size, resizeTimer, paintID;
+  const frames = new Map();
+  let follow = true;
+  const moveToBottom = () => {
+    if (paintID) return;
+    follow = follow || screen.scrollHeight - screen.clientHeight - screen.scrollTop < 25;
+    paintID = requestAnimationFrame(() => {
+      if (follow) screen.scrollTop = screen.scrollHeight;
+      follow = false;
+      paintID = 0;
+    });
+  };
+  function connect() {
+    if (!screen.isConnected || !screen.clientWidth) return;
+    const {cols, rows} = measurePane(screen);
+    if (size === cols + 'x' + rows) return;
+    size = cols + 'x' + rows;
+    stream?.close();
+    const es = new EventSource(url + '/screen?frame=1&cols=' + cols + '&rows=' + rows);
+    stream = es;
+    es.onopen = () => { if (stream === es) status(''); };
+    es.onerror = () => { if (stream === es) status('Reconnecting…'); };
+    function listen(type, update) {
+      es.addEventListener(type, event => {
+        if (stream !== es) return;
+        let value;
+        try { value = JSON.parse(event.data); } catch { return; }
+        update(value);
+      });
+    }
+    function paint(el, text) {
+      if (frames.get(el) === text) return;
+      moveToBottom();
+      frames.set(el, text);
+      el.classList.remove('muted');
+      el.innerHTML = ansiToHtml(text);
+    }
+    listen('history', text => paint(history, text));
+    listen('screen', text => paint(grid, text));
+    listen('cursor', ({x, y, visible}) => {
+      // One cursor box is one measured cell. Translate relative to its
+      // own size, independent of the surrounding UI font and line height.
+      cursor.style.transform = 'translate(' + x * 100 + '%, ' + y * 100 + '%)';
+      cursor.classList.toggle('visible', visible);
+    });
+    listen('closed', onClosed);
   }
-  return lines.join('\n');
+  const observer = new ResizeObserver(() => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(connect, 100);
+  });
+  observer.observe(screen);
+  connect();
+  return {close() {
+    observer.disconnect();
+    clearTimeout(resizeTimer);
+    cancelAnimationFrame(paintID);
+    stream?.close();
+    stream = null;
+  }};
+}
+
+export function setupTerminal(id, session, chat) {
+  const toggle = document.getElementById('term-toggle');
+  if (!toggle || !session.terminal_available) return;
+  const url = '/api/sessions/' + encodeURIComponent(id) + '/terminal';
+  const panel = document.getElementById('term-panel');
+  const screen = panel.querySelector('.term-screen');
+  const keyboard = panel.querySelector('#term-keyboard');
+  const direct = panel.querySelector('#term-direct');
+  const command = panel.querySelector('#term-input');
+  const run = panel.querySelector('#term-send');
+  const status = panel.querySelector('.term-status');
+  const expand = panel.querySelector('#term-expand');
+  const ctrl = panel.querySelector('#term-ctrl-toggle');
+  const menu = panel.querySelector('#term-ctrl-menu');
+  const head = panel.querySelector('.term-head');
+  const keys = panel.querySelectorAll('[data-control]');
+  const writer = terminalWriter(url, message => {
+    if (ready && (message || status.textContent.startsWith('Input failed:'))) showStatus(message);
+  });
+  let alive = !!session.terminal_open, ready = false, sending = false, requestID;
+  let virtual = matchMedia('(pointer: coarse)').matches;
+
+  function showStatus(text) {
+    status.textContent = text;
+    status.title = text;
+  }
+  function showMenu(show) {
+    menu.hidden = !show;
+    ctrl.setAttribute('aria-expanded', String(show));
+  }
+  function paintControls() {
+    toggle.setAttribute('aria-pressed', panel.hidden ? (alive ? 'mixed' : 'false') : 'true');
+    panel.classList.toggle('virtual', virtual);
+    keyboard.setAttribute('aria-pressed', String(virtual));
+    direct.disabled = !ready || virtual;
+    command.disabled = run.disabled = !ready || !virtual || sending;
+    for (const key of keys) key.disabled = !ready;
+    showMenu(false);
+  }
+  function focusShell() {
+    if (!direct.disabled) direct.focus({preventScroll: true});
+  }
+  function hide() {
+    writer.flush();
+    closeTerminalES();
+    panel.hidden = true;
+    ready = false;
+    paintControls();
+    toggle.focus({preventScroll: true});
+  }
+  function closed() {
+    closeTerminalES();
+    alive = ready = false;
+    panel.querySelector('.term-cursor').classList.remove('visible');
+    showStatus('Shell exited');
+    paintControls();
+  }
+  toggle.addEventListener('click', async () => {
+    if (!panel.hidden) { hide(); return; }
+    const stick = isNearBottom(chat);
+    toggle.disabled = true;
+    panel.hidden = false;
+    paintControls();
+    showStatus('Connecting…');
+    if (stick) chat.scrollTop = chat.scrollHeight;
+    try {
+      const res = await fetch(url, {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(measurePane(screen)),
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error || 'HTTP ' + res.status);
+      }
+      if (!panel.isConnected) return;
+      alive = true;
+      if (panel.hidden) return;
+      ready = true;
+      setCurrentTerminalES(watchPane(url, screen, closed, showStatus));
+    } catch (err) {
+      showStatus('Could not open shell: ' + err.message);
+    } finally {
+      toggle.disabled = false;
+      paintControls();
+      focusShell();
+    }
+  });
+  panel.querySelector('#term-hide').addEventListener('click', hide);
+  keyboard.addEventListener('click', () => {
+    virtual = !virtual;
+    paintControls();
+    if (virtual) command.focus({preventScroll: true});
+    else focusShell();
+  });
+  wireDirectInput(direct, screen, writer);
+  ctrl.addEventListener('click', () => showMenu(menu.hidden));
+  panel.addEventListener('focusout', event => {
+    if (!menu.hidden && event.relatedTarget !== ctrl && !menu.contains(event.relatedTarget)) showMenu(false);
+  });
+  for (const button of keys) {
+    button.addEventListener('click', () => {
+      showMenu(false);
+      writer.control(button.dataset.control);
+    });
+  }
+  command.addEventListener('input', () => { requestID = null; });
+  async function submit() {
+    if (!command.value || run.disabled) return;
+    requestID ||= globalThis.crypto?.randomUUID?.() || Date.now() + '-' + Math.random().toString(16).slice(2);
+    sending = run.disabled = command.disabled = true;
+    if (await writer.submit(command.value, requestID)) {
+      command.value = '';
+      requestID = null;
+    }
+    sending = false;
+    run.disabled = command.disabled = !ready || !virtual;
+    if (!panel.hidden) command.focus({preventScroll: true});
+  }
+  run.addEventListener('click', submit);
+  command.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      submit();
+    }
+  });
+  expand.addEventListener('click', () => {
+    const tall = panel.classList.toggle('term-panel--tall');
+    expand.setAttribute('aria-expanded', String(tall));
+    focusShell();
+  });
+  let drag;
+  head.addEventListener('pointerdown', e => {
+    if (e.button !== 0 || e.target.closest('button')) return;
+    e.preventDefault();
+    drag = {y: e.clientY, height: screen.getBoundingClientRect().height};
+    head.setPointerCapture(e.pointerId);
+  });
+  head.addEventListener('pointermove', e => {
+    if (!drag || !head.hasPointerCapture(e.pointerId)) return;
+    panel.classList.remove('term-panel--tall');
+    expand.setAttribute('aria-expanded', 'false');
+    screen.style.height = Math.max(0, Math.round(drag.height + drag.y - e.clientY)) + 'px';
+  });
+  head.addEventListener('lostpointercapture', () => { drag = null; focusShell(); });
 }
 
 // ansiToHtml converts a `capture-pane -e` frame (plain text + SGR colour

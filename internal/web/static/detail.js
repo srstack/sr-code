@@ -1,21 +1,22 @@
 // usher SPA: detail view + main chat + new session.
 
 import {
-  esc, root, subtitle, closeES, closeTerminalES,
+  esc, root, subtitle, closeES,
   currentDetailId, setCurrentDetailId, setCurrentDraftKey,
   setSuppressAppendScroll,
   isNearBottom, markViewing, currentES, setCurrentES,
-  restoreDraft, clearDraft, growPrompt,
+  restoreDraft, clearDraft, growPrompt, appendDraft,
+  draftFiles, setDraftFiles, promptText, displaySessionTitle,
   pushSendHistory, historyNavigate, resetHistoryNav,
-  registerRefreshSubtitle, loadModelCatalogs, fetchSessions,
+  registerRefreshSubtitle, loadModelCatalogs, refreshAgyModels, fetchSessions,
 } from './state.js';
 import {
   renderMarkdown, appendChatMessage, renderToolPart, renderThinkingPart,
   turnFooterHTML, updateMessageTs, turnCopyText, turnMetaHTML,
-  backendMark, backendName, formatTokens, renderTranscriptBody, copyText,
+  backendMark, backendName, formatTokens, renderTextPart, uploadPreview, copyText,
 } from './render.js';
 import { readingPosition, restoreReadingPosition, updateTurnActivity, setupOutline } from './conversation.js';
-import { openTerminalScreen, wireTerminalControls, measureCols } from './terminal.js';
+import { setupTerminal } from './terminal.js';
 import { setupSendQueue } from './sendqueue.js';
 import { setupFilesPanel, fileQuote } from './filesview.js';
 import { render as renderTrajectory } from './trajectory.js';
@@ -38,6 +39,7 @@ import { makeDropdown } from './dropdown.js';
 // (ignore a re-fetch that resolves after the user navigated away).
 let detailStreaming = false;
 let lastTranscriptSig = '';
+let transcriptRequest = 0;
 
 // The transcript turns the session status bar aggregates over: the last
 // fetched window, extended live by noteLiveTurn as turns stream in (the next
@@ -145,7 +147,7 @@ function applyViewMode() {
 function trajTurns() {
   if (liveTurn && (liveTurn.parts.length || liveTurn.previewText)) {
     const { parts, previewText, ts } = liveTurn;
-    return sessionTurns.concat([{ role: 'assistant', ts,
+    return sessionTurns.concat([{ role: 'assistant', ts, live: true,
       parts: previewText ? [...parts, { type: 'text', content: previewText }] : parts }]);
   }
   return sessionTurns;
@@ -306,28 +308,116 @@ const folderIcon = '<svg width="17" height="17" viewBox="0 0 20 20" fill="none" 
 
 function setupStartFolders(host, cwd, prompt) {
   const recent = host.querySelector('.start-recent');
-  const list = host.querySelector('datalist');
+  const form = cwd.form;
+  const toggle = host.querySelector('.folder-toggle');
+  const menu = host.querySelector('.folder-menu');
+  const list = host.querySelector('#new-cwd-list');
+  const title = menu.querySelector('.folder-menu-title');
+  const nameOf = path => path.split('/').filter(Boolean).pop() || path;
+  const check = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8.5l3.5 3.5L13 4.5"/></svg>';
+  let folders = [], matches = [], active = -1;
+
+  function close() {
+    menu.hidden = true;
+    cwd.setAttribute('aria-expanded', 'false');
+    cwd.removeAttribute('aria-activedescendant');
+    active = -1;
+  }
+  function choose(path) {
+    cwd.value = path;
+    close();
+    prompt.focus();
+    cwd.dispatchEvent(new Event('input', {bubbles: true}));
+  }
+  function highlight(index) {
+    list.children[active]?.classList.remove('highlight');
+    active = index;
+    const option = list.children[index];
+    if (!option) {
+      cwd.removeAttribute('aria-activedescendant');
+      return;
+    }
+    option.classList.add('highlight');
+    cwd.setAttribute('aria-activedescendant', option.id);
+    option.scrollIntoView({block: 'nearest'});
+  }
+  function open(filter = false) {
+    const query = filter ? cwd.value.trim().toLowerCase() : '';
+    matches = query ? folders.filter(path => path.toLowerCase().includes(query)) : folders;
+    if (!matches.length) return close();
+    title.textContent = query ? 'Matching workspaces' : 'Recent workspaces';
+    list.replaceChildren(...matches.map((path, i) => {
+      const option = document.createElement('div');
+      const selected = path === cwd.value;
+      option.id = 'cwd-option-' + i;
+      option.title = path;
+      option.setAttribute('role', 'option');
+      option.setAttribute('aria-selected', String(selected));
+      option.innerHTML = `${folderIcon}<strong>${esc(nameOf(path))}</strong>
+        <span dir="ltr">${esc(path)}</span>${selected ? check : ''}`;
+      option.onclick = () => choose(path);
+      return option;
+    }));
+    menu.hidden = false;
+    cwd.setAttribute('aria-expanded', 'true');
+    list.scrollTop = 0;
+    highlight(matches.indexOf(cwd.value));
+  }
+  cwd.addEventListener('focus', () => open());
+  cwd.addEventListener('click', () => { if (menu.hidden) open(); });
+  cwd.addEventListener('input', () => { if (document.activeElement === cwd) open(true); });
+  cwd.addEventListener('blur', close);
+  // Collapsing on mousedown moves the toolbar away before click fires.
+  // Wait until the button has received its click to transfer focus.
+  menu.addEventListener('mousedown', e => e.preventDefault());
+  form.addEventListener('mousedown', e => {
+    if (!menu.hidden && e.target.closest('button')) e.preventDefault();
+  });
+  form.addEventListener('click', e => {
+    const button = e.target.closest('button');
+    if (!menu.hidden && button && button !== toggle) button.focus({preventScroll: true});
+  }, true);
+  toggle.onclick = () => {
+    if (!menu.hidden) close();
+    else if (document.activeElement === cwd) open();
+    else cwd.focus();
+  };
+  cwd.addEventListener('keydown', e => {
+    if (e.isComposing) return;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (menu.hidden) open();
+      if (menu.hidden) return;
+      const last = matches.length - 1;
+      highlight(e.key === 'ArrowDown' ? Math.min(last, active + 1) : active < 0 ? last : Math.max(0, active - 1));
+    } else if (e.key === 'Escape' && !menu.hidden) {
+      e.preventDefault();
+      close();
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (active >= 0) choose(matches[active]);
+      else if (cwd.value.trim().startsWith('/') || cwd.value.trim().startsWith('~')) prompt.focus();
+      else if (!menu.hidden) choose(matches[0]);
+    }
+  });
+
   fetchSessions().then(sessions => {
     if (!host.isConnected) return;
-    const active = (sessions || []).filter(s => s.cwd && !s.archived && !s.is_subagent);
+    const eligible = (sessions || []).filter(s => s.cwd && !s.archived && !s.is_subagent);
     const time = s => Date.parse(s.last_input_at || s.last_event_at) || 0;
-    active.sort((a, b) => time(b) - time(a));
-    const folders = [...new Set(active.map(s => s.cwd))];
-    list.replaceChildren(...folders.map(folder => new Option(folder, folder)));
+    eligible.sort((a, b) => time(b) - time(a));
+    folders = [...new Set(eligible.map(s => s.cwd))];
+    toggle.hidden = !folders.length;
+    if (document.activeElement === cwd) open(!folders.includes(cwd.value));
     if (!folders.length || cwd.value) return;
 
     for (const path of folders.slice(0, 3)) {
       const button = document.createElement('button');
       button.type = 'button';
       button.title = path;
-      const name = path.split('/').filter(Boolean).pop() || path;
-      button.innerHTML = `${folderIcon}<strong>${esc(name)}</strong><span dir="auto">${esc(path)}</span>
+      button.innerHTML = `${folderIcon}<strong>${esc(nameOf(path))}</strong><span dir="auto">${esc(path)}</span>
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 12.5l9-9m-7 0h7v7"/></svg>`;
-      button.addEventListener('click', () => {
-        cwd.value = path;
-        cwd.dispatchEvent(new Event('input', {bubbles: true}));
-        prompt.focus();
-      });
+      button.addEventListener('click', () => choose(path));
       recent.append(button);
     }
     recent.hidden = false;
@@ -356,20 +446,41 @@ function setEffortOptions(dropdown, mount, entry, preferred, current = '') {
   dropdown.setValue([preferred, current].find(id => levels.includes(id)) || '');
 }
 
+function autoApproveButton(id, enabled) {
+  return `<button id="${id}" class="auto-approve-toggle" type="button"
+  aria-pressed="${enabled ? 'true' : 'false'}"
+  aria-label="Auto-approve tool calls" title="Automatically allow tool calls in this session, including commands and file edits">
+  <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.7 13 4v4c0 2.5-2.5 4.5-5 6.1C5.5 12.5 3 10.5 3 8V4zM5.8 7.8l1.4 1.4 3-3"/></svg>
+  <span class="toggle-val">${enabled ? 'Auto' : 'Ask'}</span>
+</button>`;
+}
+
+function setAutoApproveButton(button, enabled) {
+  button.setAttribute('aria-pressed', String(enabled));
+  button.querySelector('.toggle-val').textContent = enabled ? 'Auto' : 'Ask';
+}
+
 export function mountSessionComposer(host, { prefillCwd, focus = false } = {}) {
   host.innerHTML = `
     <div class="start-panel">
       <h1 id="agent-home-title">What should we work on?</h1>
       <form class="start-composer" aria-label="New session">
-        <label class="start-folder">
-          ${folderIcon}
-          <span>Workspace</span>
-          <input id="new-cwd" type="text" list="new-cwd-list" autocomplete="off"
-                 spellcheck="false" autocapitalize="off" aria-label="Folder"
-                 placeholder="Choose a folder or enter a path" required>
-          <datalist id="new-cwd-list"></datalist>
-        </label>
-        <textarea id="prompt" rows="2" aria-label="Initial message" required
+        <div class="start-folder">
+          <label for="new-cwd">${folderIcon}<span>Workspace</span></label>
+          <input id="new-cwd" type="text" role="combobox" autocomplete="off"
+                 aria-expanded="false" aria-controls="new-cwd-list" aria-autocomplete="list"
+                 spellcheck="false" autocapitalize="off" aria-label="Workspace"
+                 placeholder="Search workspaces or enter a path" required>
+          <button type="button" class="folder-toggle" tabindex="-1" aria-label="Toggle workspaces" hidden>
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3.5 6 4.5 4.5L12.5 6"/></svg>
+          </button>
+        </div>
+        <div class="folder-menu" hidden>
+          <div class="folder-menu-title" id="cwd-list-title">Recent workspaces</div>
+          <div id="new-cwd-list" role="listbox" aria-labelledby="cwd-list-title"></div>
+        </div>
+        <div class="attach-chips" hidden></div>
+        <textarea id="prompt" rows="2" aria-label="Initial message"
                   placeholder="Describe a task, ask a question, or paste code…"></textarea>
         <div class="start-toolbar">
           <div class="start-pickers" inert>
@@ -377,9 +488,12 @@ export function mountSessionComposer(host, { prefillCwd, focus = false } = {}) {
             <div id="new-model"></div>
             <div id="new-effort" hidden></div>
           </div>
-          <button id="send" class="start-submit" type="submit" aria-label="Start session" title="Start session (Enter)" disabled>
-            <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 16V4m-6 6 6-6 6 6"/></svg>
-          </button>
+          <div class="start-actions">
+            ${autoApproveButton('new-auto-approve', true)}
+            <button id="send" class="start-submit" type="submit" aria-label="Start session" title="Start session (Enter)" disabled>
+              <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 16V4m-6 6 6-6 6 6"/></svg>
+            </button>
+          </div>
         </div>
       </form>
       <p id="new-session-err" class="start-error" role="alert" hidden></p>
@@ -394,6 +508,10 @@ export function mountSessionComposer(host, { prefillCwd, focus = false } = {}) {
   const cwdEl = host.querySelector('#new-cwd');
   const errEl = host.querySelector('#new-session-err');
   const effortMount = host.querySelector('#new-effort');
+  const autoBtn = host.querySelector('#new-auto-approve');
+  autoBtn.addEventListener('click', () => {
+    setAutoApproveButton(autoBtn, autoBtn.getAttribute('aria-pressed') !== 'true');
+  });
   if (prefillCwd) cwdEl.value = prefillCwd;
   if (focus) focusOnDesktop(promptEl);
   setupStartFolders(host, cwdEl, promptEl);
@@ -430,6 +548,12 @@ export function mountSessionComposer(host, { prefillCwd, focus = false } = {}) {
     boundary: host,
     placeholder: 'Model',
     allowCustom: () => acceptsCustomModel(backendDD.getValue()),
+    canRefresh: () => backendDD.getValue() === 'agy',
+    refresh: async force => {
+      const previous = catalog.models.agy;
+      catalog = await refreshAgyModels(force);
+      if (host.isConnected && backendDD.getValue() === 'agy' && previous !== catalog.models.agy) renderModels();
+    },
     onChange: id => {
       remember(modelKey(), id);
       renderEffort();
@@ -442,13 +566,13 @@ export function mountSessionComposer(host, { prefillCwd, focus = false } = {}) {
     const models = catalog.models[backend] || [];
     const def = defaultModelId(backend, models, catalog.defaults);
     const options = [
-      { id: 'default', label: models.find(m => m.id === def)?.display_name || def || 'Default' },
+      { id: backend === 'agy' && def ? def : 'default', label: models.find(m => m.id === def)?.display_name || def || 'Default' },
       ...models.filter(m => m.id !== 'default' && m.id !== def && !m.current_only)
         .map(m => ({ id: m.id, label: m.display_name || m.id })),
     ];
     const preferred = saved(modelKey());
     modelDD.setOptions(options);
-    modelDD.setValue(options.some(o => o.id === preferred) ? preferred : 'default');
+    modelDD.setValue(options.some(o => o.id === preferred) ? preferred : options[0].id);
     renderEffort();
   }
 
@@ -465,8 +589,19 @@ export function mountSessionComposer(host, { prefillCwd, focus = false } = {}) {
   });
   host.querySelector('#new-backend').append(backendDD.el);
 
+  const files = new Set();
+  const chips = host.querySelector('.attach-chips');
+  onPasteImages(promptEl, file => {
+    if (form.hasAttribute('aria-busy')) return;
+    files.add(file);
+    attachmentChip(chips, file, () => {
+      files.delete(file);
+      updateSubmit();
+    });
+    updateSubmit();
+  });
   function updateSubmit() {
-    sendBtn.disabled = !catalog || form.hasAttribute('aria-busy') || !cwdEl.value.trim() || !promptEl.value.trim();
+    sendBtn.disabled = !catalog || form.hasAttribute('aria-busy') || !cwdEl.value.trim() || (!promptEl.value.trim() && !files.size);
   }
   form.addEventListener('input', updateSubmit);
   loadModelCatalogs().then(data => {
@@ -491,20 +626,25 @@ export function mountSessionComposer(host, { prefillCwd, focus = false } = {}) {
     errEl.hidden = true;
     form.setAttribute('aria-busy', 'true');
     sendBtn.disabled = true;
+    autoBtn.disabled = true;
     sendBtn.setAttribute('aria-label', 'Starting session…');
     const effort = effortDD.getValue();
     const backend = backendDD.getValue();
     const model = effort ? modelId + '#' + effort : modelDD.getValue();
     try {
-      const res = await fetch('/api/sessions', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({
-          cwd: cwdEl.value.trim(),
-          initial_message: promptEl.value,
-          backend, model,
-        }),
+      const session = JSON.stringify({
+        cwd: cwdEl.value.trim(), initial_message: promptEl.value, backend, model,
+        auto_approve: autoBtn.getAttribute('aria-pressed') === 'true',
       });
+      const request = {method:'POST', body:session};
+      if (files.size) {
+        request.body = new FormData();
+        request.body.append('session', session);
+        files.forEach(file => request.body.append('file', file));
+      } else {
+        request.headers = {'Content-Type':'application/json'};
+      }
+      const res = await fetch('/api/sessions', request);
       const body = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(body.error || ('HTTP ' + res.status));
       // Claude's transcript records the resolved model, but not the CLI
@@ -519,6 +659,7 @@ export function mountSessionComposer(host, { prefillCwd, focus = false } = {}) {
       errEl.textContent = String(ex.message || ex);
       errEl.hidden = false;
       form.removeAttribute('aria-busy');
+      autoBtn.disabled = false;
       sendBtn.setAttribute('aria-label', 'Start session');
       updateSubmit();
     }
@@ -555,12 +696,7 @@ function composerMarkup(sess, readOnly) {
                 <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>
               </button>
               <input id="upload-input" type="file" hidden>
-              <button id="auto-approve-toggle" class="auto-approve-toggle" type="button"
-                aria-pressed="${sess.auto_approve ? 'true' : 'false'}"
-                aria-label="Auto-approve tool calls" title="Auto-approve tool calls">
-                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.7 13 4v4c0 2.5-2.5 4.5-5 6.1C5.5 12.5 3 10.5 3 8V4zM5.8 7.8l1.4 1.4 3-3"/></svg>
-                <span class="toggle-val">${sess.auto_approve ? 'Auto' : 'Ask'}</span>
-              </button>
+              ${autoApproveButton('auto-approve-toggle', sess.auto_approve)}
               <button id="term-toggle" class="term-toggle" type="button" aria-pressed="${sess.terminal_open ? 'mixed' : 'false'}"
                 ${sess.terminal_available ? '' : 'disabled'}
                 aria-label="Terminal"
@@ -694,17 +830,34 @@ export async function showDetail(id) {
         ${composerMarkup(sess, readOnly)}
         <div id="term-panel" class="term-panel" hidden>
           <div class="term-head">
-            <span class="term-head-title">terminal</span>
+            <span class="term-head-title">Terminal</span>
+            <span class="term-status" role="status"></span>
+            <button id="term-keyboard" type="button" aria-label="On-screen keyboard" aria-pressed="false"
+                    title="Show or hide the command box and shortcut keys">
+              <svg viewBox="0 0 20 16" width="18" height="15" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+                <rect x="1" y="2" width="18" height="12" rx="2"/>
+                <path stroke-dasharray="1.5 1.5" d="M3.3 5.5h14M3.3 8h14"/><path d="M6 11h8"/>
+              </svg>
+            </button>
             <button id="term-expand" type="button" aria-expanded="false" title="expand / shrink terminal">
               <svg viewBox="0 0 10 6" width="10" height="6" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M1 5l4-4 4 4"/></svg>
             </button>
             <button id="term-hide" type="button" title="hide terminal — the shell keeps running in the background">×</button>
           </div>
-          <div class="term-screen"><pre id="term-grid" class="term-grid muted">connecting…</pre></div>
+          <div class="term-screen">
+            <pre class="term-grid term-history"></pre>
+            <div class="term-viewport">
+              <pre id="term-grid" class="term-grid muted">Connecting…</pre>
+              <div class="term-cursor">
+                <textarea id="term-direct" rows="1" aria-label="Type directly in terminal" spellcheck="false"
+                          autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+              </div>
+            </div>
+          </div>
           <div class="term-input-row">
             <span class="term-prompt" aria-hidden="true">$</span>
-            <textarea id="term-input" rows="1" placeholder="command…" aria-label="terminal command"></textarea>
-            <button id="term-send" type="button">run</button>
+            <textarea id="term-input" rows="1" placeholder="Command…" aria-label="Terminal command" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+            <button id="term-send" type="button">Run</button>
           </div>
           <div class="term-keys" id="term-keys">
             <button type="button" id="term-ctrl-toggle" aria-expanded="false" title="show ctrl-key row">ctrl</button>
@@ -763,6 +916,13 @@ export async function showDetail(id) {
       label: 'Model',
       placeholder: 'Model',
       allowCustom: acceptsCustomModel(backend),
+      refresh: backend === 'agy' ? async force => {
+        const data = await refreshAgyModels(force);
+        if (!summaryEl.isConnected || choices === data.models.agy) return;
+        choices = data.models.agy;
+        restingId ||= data.defaults.agy;
+        renderModels();
+      } : null,
       onChange: value => {
         pending = true;
         save(modelKey, value);
@@ -792,13 +952,13 @@ export async function showDetail(id) {
       const shortName = backend === 'dsh' ? label.replace(/^DeepSeek-/i, '') : label;
       summaryEl.textContent = [shortName || 'Model', effort()].filter(Boolean).join(' · ');
       summaryEl.title = [label, effort(), 'Model and effort settings'].filter(Boolean).join(' · ');
-      summaryEl.hidden = !choices.length && !acceptsCustomModel(backend);
+      summaryEl.hidden = !choices.length && backend !== 'agy' && !acceptsCustomModel(backend);
     }
-    function renderEffort() {
+    function renderEffort(preferred = '') {
       const base = baseId();
       const entry = choices.find(m => m.id === base);
       const current = base === restingId ? restingEffort : '';
-      setEffortOptions(effortDD, effortRow, entry, saved(effortKey(base)), current || entry?.default_effort);
+      setEffortOptions(effortDD, effortRow, entry, preferred || saved(effortKey(base)), current || entry?.default_effort);
     }
     function renderModels() {
       const label = choices.find(m => m.id === restingId)?.display_name || restingId || 'Default';
@@ -807,13 +967,15 @@ export async function showDetail(id) {
         ...choices.filter(m => m.id !== 'default' && m.id !== restingId && !m.current_only)
           .map(m => ({id: m.id, label: m.display_name || m.id})),
       ];
-      const override = saved(modelKey);
+      const keepSelection = backend === 'agy' && pending;
+      const override = keepSelection ? modelDD.getValue() : saved(modelKey);
+      const pendingEffort = keepSelection ? effort() : '';
       if (override && override !== restingId && !options.some(o => o.id === override)) {
         options.push({id: override, label: choices.find(m => m.id === override)?.display_name || override});
       }
       modelDD.setOptions(options);
       modelDD.setValue(override === restingId ? '' : override);
-      renderEffort();
+      renderEffort(pendingEffort);
       updateSummary();
     }
     followSessionModel = (model, level) => {
@@ -924,8 +1086,7 @@ export async function showDetail(id) {
           body: JSON.stringify({ enabled: next }),
         });
         if (!res.ok) throw new Error('HTTP ' + res.status);
-        autoBtn.setAttribute('aria-pressed', next ? 'true' : 'false');
-        autoBtn.querySelector('.toggle-val').textContent = next ? 'Auto' : 'Ask';
+        setAutoApproveButton(autoBtn, next);
         loadSidebar(); // refresh sidebar marker immediately
       } catch (e) {
         appendChatMessage({ role: 'error', content: 'auto-approve toggle failed: ' + String(e), ts: new Date().toISOString() });
@@ -935,329 +1096,9 @@ export async function showDetail(id) {
     });
   }
 
-  // Terminal states: off, on, or bg (shell alive with the panel hidden).
-  const termToggle = document.getElementById('term-toggle');
-  const termPanel = document.getElementById('term-panel');
-  const termInput = document.getElementById('term-input');
-  const termSend = document.getElementById('term-send');
-  let shellAlive = !!sess.terminal_open;
-  let panelShown = false;
-  let termStream = null;
-  let terminalControlsWired = false;
-  const TERM_ROW_PX = 16.25; // .term-grid 13px × line-height 1.25 (keep in sync with CSS)
-  // The screen takes a little under half the chat viewport; the command and
-  // key rows bring the complete terminal panel to roughly half-height.
-  const onRows = () => Math.max(4, Math.floor(column.clientHeight * 0.38 / TERM_ROW_PX));
-  const paintTermToggle = () => {
-    if (!termToggle) return;
-    const state = panelShown ? 'on' : (shellAlive ? 'bg' : 'off');
-    termToggle.setAttribute('aria-pressed', state === 'on' ? 'true' : (state === 'bg' ? 'mixed' : 'false'));
-  };
-  const renderTerminal = () => {
-    const stick = isNearBottom(chatEl);
-    paintTermToggle();
-    if (!panelShown) {
-      if (termPanel) termPanel.hidden = true;
-      termStream = null;
-      closeTerminalES();
-      return;
-    }
-    const rows = onRows();
-    if (termPanel) termPanel.hidden = false;
-    if (!terminalControlsWired) {
-      wireTerminalControls(id);
-      // Close the ctrl-key menu after a selection or outside click.
-      const ctrlToggle = document.getElementById('term-ctrl-toggle');
-      const ctrlMenu = document.getElementById('term-ctrl-menu');
-      if (ctrlToggle && ctrlMenu) {
-        const closeMenu = () => {
-          ctrlMenu.hidden = true;
-          ctrlToggle.setAttribute('aria-expanded', 'false');
-          document.removeEventListener('click', onDocClick);
-        };
-        const onDocClick = (e) => {
-          if (!ctrlMenu.contains(e.target) && !ctrlToggle.contains(e.target)) closeMenu();
-        };
-        ctrlToggle.addEventListener('click', () => {
-          if (!ctrlMenu.hidden) { closeMenu(); return; }
-          ctrlMenu.hidden = false;
-          ctrlToggle.setAttribute('aria-expanded', 'true');
-          document.addEventListener('click', onDocClick);
-        });
-        ctrlMenu.addEventListener('click', (e) => {
-          if (e.target.closest('button[data-control]')) closeMenu();
-        });
-      }
-      terminalControlsWired = true;
-    }
-    const gridEl = document.getElementById('term-grid');
-    if (gridEl) {
-      const box = gridEl.parentElement;
-      // A few pixels of slack avoid a rounding scrollbar.
-      box.style.height = Math.ceil(rows * TERM_ROW_PX) + 4 + 'px';
-      const stream = openTerminalScreen(id, gridEl, measureCols(box), rows, () => {
-        // Leave the closed message visible until the panel is collapsed.
-        if (termStream !== stream) return;
-        shellAlive = false;
-        termStream = null;
-        paintTermToggle();
-        closeTerminalES();
-      });
-      termStream = stream;
-    }
-    if (stick) chatEl.scrollTop = chatEl.scrollHeight;
-  };
-  if (termToggle && termPanel) {
-    termToggle.addEventListener('click', async () => {
-      if (panelShown) {
-        // Hide only — the shell keeps running (label flips to bg).
-        panelShown = false;
-        renderTerminal();
-        return;
-      }
-      termToggle.disabled = true;
-      try {
-        // Reveal before measuring its width.
-        termPanel.hidden = false;
-        const box = document.getElementById('term-grid').parentElement;
-        const res = await fetch('/api/sessions/' + encodeURIComponent(id) + '/terminal', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ cols: measureCols(box), rows: onRows() }),
-        });
-        if (!res.ok) {
-          const body = await res.json().catch(() => ({}));
-          throw new Error(body.error || ('HTTP ' + res.status));
-        }
-        shellAlive = true;
-        panelShown = true;
-      } catch (e) {
-        appendChatMessage({ role: 'error', content: 'terminal: ' + String(e.message || e), ts: new Date().toISOString() });
-      } finally {
-        termToggle.disabled = !sess.terminal_available;
-        renderTerminal();
-      }
-    });
-    // Drawer header: expand toggles a tall viewport; hide mirrors the toggle's
-    // hide path (the shell keeps running in the background).
-    const termExpand = document.getElementById('term-expand');
-    if (termExpand) {
-      termExpand.addEventListener('click', () => {
-        const tall = termPanel.classList.toggle('term-panel--tall');
-        termExpand.setAttribute('aria-expanded', tall ? 'true' : 'false');
-      });
-    }
-    const termHide = document.getElementById('term-hide');
-    if (termHide) {
-      termHide.addEventListener('click', () => {
-        panelShown = false;
-        termPanel.classList.remove('term-panel--tall');
-        if (termExpand) termExpand.setAttribute('aria-expanded', 'false');
-        renderTerminal();
-      });
-    }
-    // Direct shell typing: the screen is focusable and forwards keystrokes —
-    // printable chars batched (~30ms) through /terminal/type, special keys
-    // through /terminal/control. The input row below stays as the
-    // mobile/no-keyboard fallback.
-    const termScreen = termPanel.querySelector('.term-screen');
-    if (termScreen) {
-      termScreen.tabIndex = 0;
-      if (!termScreen.dataset.keysWired) {
-        termScreen.dataset.keysWired = '1';
-        let typeQueue = Promise.resolve();
-        let typeBuf = '';
-        let typeTimer = 0;
-        const flushType = () => {
-          clearTimeout(typeTimer);
-          if (!typeBuf) return typeQueue;
-          const text = typeBuf;
-          typeBuf = '';
-          typeQueue = typeQueue.then(() =>
-            fetch('/api/sessions/' + encodeURIComponent(id) + '/terminal/type', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ text }),
-            }).catch(() => {}));
-          return typeQueue;
-        };
-        const sendKey = (control) => {
-          typeQueue = typeQueue.then(() =>
-            fetch('/api/sessions/' + encodeURIComponent(id) + '/terminal/control', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ control }),
-            }).catch(() => {}));
-        };
-        const special = {
-          Enter: 'enter', Backspace: 'backspace', Tab: 'tab', Escape: 'escape',
-          Delete: 'delete', Home: 'home', End: 'end',
-          PageUp: 'pageup', PageDown: 'pagedown',
-          ArrowUp: 'up', ArrowDown: 'down', ArrowLeft: 'left', ArrowRight: 'right',
-        };
-        termScreen.addEventListener('keydown', (e) => {
-          if (e.isComposing) return; // IME composition stays on the input row
-          if ((e.ctrlKey || e.metaKey) && e.key.length === 1 && /^[a-z]$/i.test(e.key)) {
-            e.preventDefault();
-            flushType();
-            sendKey('ctrl-' + e.key.toLowerCase());
-            return;
-          }
-          if (e.ctrlKey || e.metaKey || e.altKey) return; // ctrl-v etc. → paste event
-          const key = special[e.key];
-          if (key) {
-            e.preventDefault();
-            flushType();
-            sendKey(key);
-            return;
-          }
-          if (e.key.length === 1) {
-            e.preventDefault();
-            typeBuf += e.key;
-            clearTimeout(typeTimer);
-            typeTimer = setTimeout(flushType, 30);
-          }
-        });
-        termScreen.addEventListener('paste', (e) => {
-          e.preventDefault();
-          const text = (e.clipboardData || window.clipboardData).getData('text');
-          if (text) {
-            typeBuf += text;
-            flushType();
-          }
-        });
-      }
-      termScreen.addEventListener('click', () => termScreen.focus());
-    }
-    // Drag the drawer head to resize freely (Codex-style); the two-step
-    // expand button still works alongside. Buttons inside the head don't
-    // start a drag.
-    const termHead = termPanel.querySelector('.term-head');
-    if (termHead) {
-      termHead.addEventListener('pointerdown', (e) => {
-        if (e.target.closest('button')) return;
-        e.preventDefault();
-        const screen = termPanel.querySelector('.term-screen');
-        if (!screen) return;
-        termPanel.classList.remove('term-panel--tall');
-        if (termExpand) termExpand.setAttribute('aria-expanded', 'false');
-        const startY = e.clientY;
-        const startH = screen.getBoundingClientRect().height;
-        const move = (ev) => {
-          const h = Math.min(window.innerHeight * 0.75, Math.max(64, startH + (startY - ev.clientY)));
-          screen.style.height = Math.round(h) + 'px';
-        };
-        const up = () => {
-          document.removeEventListener('pointermove', move);
-          document.removeEventListener('pointerup', up);
-        };
-        document.addEventListener('pointermove', move);
-        document.addEventListener('pointerup', up);
-      });
-    }
-  }
-  if (termInput && termSend) {
-    let terminalRequestID = null;
-    const submitTerminal = async () => {
-      const text = termInput.value;
-      if (!text || termSend.disabled || !shellAlive) return;
-      termSend.disabled = true;
-      termInput.disabled = true;
-      try {
-        terminalRequestID = terminalRequestID || (globalThis.crypto && globalThis.crypto.randomUUID
-          ? globalThis.crypto.randomUUID()
-          : Date.now() + '-' + Math.random().toString(16).slice(2));
-        const res = await fetch('/api/sessions/' + encodeURIComponent(id) + '/terminal/input', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            text,
-            request_id: terminalRequestID,
-          }),
-        });
-        if (!res.ok) {
-          const body = await res.json().catch(() => ({}));
-          throw new Error(body.error || ('HTTP ' + res.status));
-        }
-        termInput.value = '';
-        terminalRequestID = null;
-      } catch (e) {
-        appendChatMessage({ role: 'error', content: 'terminal input: ' + String(e.message || e), ts: new Date().toISOString() });
-      } finally {
-        termSend.disabled = false;
-        termInput.disabled = false;
-        termInput.focus();
-      }
-    };
-    termSend.addEventListener('click', submitTerminal);
-    termInput.addEventListener('input', () => { terminalRequestID = null; });
-    termInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-        e.preventDefault();
-        submitTerminal();
-      }
-    });
-  }
+  setupTerminal(id, sess, chatEl);
 
-  const uploadBtn = document.getElementById('upload-btn');
-  const uploadInput = document.getElementById('upload-input');
-  const attachChips = document.getElementById('attach-chips');
-  if (uploadBtn && uploadInput) {
-    uploadBtn.addEventListener('click', () => uploadInput.click());
-    uploadInput.addEventListener('change', async () => {
-      const file = uploadInput.files[0];
-      if (!file) return;
-      uploadBtn.disabled = true;
-      const form = new FormData();
-      form.append('file', file);
-      try {
-        const res = await fetch('/api/sessions/' + encodeURIComponent(id) + '/upload', {
-          method: 'POST', body: form,
-        });
-        if (!res.ok) {
-          const err = await res.json().catch(() => ({}));
-          appendChatMessage({ role: 'error', content: 'upload failed: ' + (err.error || 'HTTP ' + res.status), ts: new Date().toISOString() });
-          return;
-        }
-        const { path } = await res.json();
-        const prefix = promptEl.value && !promptEl.value.endsWith('\n') ? '\n' : '';
-        const token = '[file: ' + path + '] ';
-        promptEl.value += prefix + token;
-        promptEl.focus();
-        promptEl.dispatchEvent(new Event('input', {bubbles:true}));
-        // ChatGPT-style attachment chip inside the composer; × withdraws the
-        // reference from the draft instead of scrolling the transcript.
-        if (attachChips) {
-          const chip = document.createElement('span');
-          chip.className = 'attach-chip';
-          const name = document.createElement('span');
-          name.className = 'attach-name';
-          name.textContent = file.name;
-          name.title = path;
-          const remove = document.createElement('button');
-          remove.type = 'button';
-          remove.setAttribute('aria-label', 'remove attachment');
-          remove.textContent = '×';
-          remove.addEventListener('click', () => {
-            promptEl.value = promptEl.value.replace(token, '').replace(token.trim(), '');
-            promptEl.dispatchEvent(new Event('input', {bubbles:true}));
-            chip.remove();
-            if (!attachChips.children.length) attachChips.hidden = true;
-          });
-          chip.appendChild(name);
-          chip.appendChild(remove);
-          attachChips.appendChild(chip);
-          attachChips.hidden = false;
-        }
-      } catch (e) {
-        appendChatMessage({ role: 'error', content: 'upload failed: ' + String(e), ts: new Date().toISOString() });
-      } finally {
-        uploadBtn.disabled = false;
-        uploadInput.value = '';
-      }
-    });
-  }
-
+  if (promptEl) setupAttachments(promptEl, id);
   // Make pending messages visible immediately, even on a slow transcript.
   const queue = setupSendQueue(id, chatEl, sendModel, sess.send_state);
   if (promptEl && sendBtn) {
@@ -1279,7 +1120,6 @@ export async function showDetail(id) {
         return;
       }
     });
-    setupPasteImage(promptEl, id);
     focusOnDesktop(promptEl);
   }
   await loadTranscript(id);
@@ -1302,7 +1142,7 @@ function openSubagentEventStream(id) {
 
 // openEventStream attaches SSE handlers to /api/sessions/{id}/events. The
 // in-flight assistant turn renders inline at the bottom of the transcript:
-// subprocess.started stands up the live bubble; each 'part' event (one
+// subprocess.started sets the running status; each 'part' event (one
 // server-grouped TurnPart — assistant text or a rendered tool result, the
 // same shapes /transcript serves) appends into it as it happens; 'turn.user'
 // adopts our optimistic echo as the canonical user turn; subprocess.exit
@@ -1358,46 +1198,72 @@ function openEventStream(id, chatEl, queue, followSessionModel) {
     queue.render(true);
     setLoadEarlierDisabled(true);
   };
-  // beginTurn stands up the live bubble + running-state UI for
-  // a turn. It's the single idempotent entry point for every way a turn
-  // surfaces: subprocess.started (live), turn.active (server snapshot on a
-  // mid-turn connect), and the lazy first-part fallback. The guard makes it
-  // safe when two of those race (e.g. connecting in the window between the
-  // session flipping to running and subprocess.started being published).
+  // Status belongs in the dock. Wait for actual content to create an
+  // assistant row, especially when a partial answer is already on screen.
   const beginTurn = () => {
-    if (liveTurn) return; // already tracking a turn
-    // DSH, Kimi and Kiro keep reasoning and timestamps in the native log.
+    if (detailStreaming) return;
+    // An older request must not overwrite the next turn after it finishes.
+    transcriptRequest++;
+    // These agents persist additional parts or timing in their native log.
     // Also reconcile promoted prompts with no local echo.
-    if (['dsh', 'kimi', 'kiro', 'kiro-legacy'].includes(chatEl.dataset.backend) ||
+    if (['agy', 'dsh', 'kimi', 'kiro', 'kiro-legacy'].includes(chatEl.dataset.backend) ||
+        chatEl.querySelector(':scope > .chat-message.assistant.optimistic') ||
         !chatEl.querySelector(':scope > .chat-message.user.optimistic')) liveTurnDirty = true;
-    ensureLiveTurn();
     onRunning();
   };
 
   function reconcileIdle(refresh = true) {
-    if (liveTurn?.previewRAF) cancelAnimationFrame(liveTurn.previewRAF);
+    if (liveTurn?.preview) finishPreview(liveTurn, true);
     liveTurn = null;
     liveTurnDirty = false;
     lastTranscriptSig = '';
     onIdle();
     if (refresh) refreshSubtitle(id);
-    return loadTranscript(id);
+    return loadTranscript(id, 2);
   }
 
   const handlers = {
-    // Sent by the server on connect when the session is already mid-turn (the
-    // started event predates this subscribe). beginTurn is idempotent, so if a
-    // real subprocess.started also lands (connect raced the turn starting) it
-    // won't double the bubble. Parts that flowed before this subscribe are
-    // gone (no broker replay) — mark the turn dirty so its end reconciles via
-    // a full fetch. The mount-time loadTranscript already shows the turn's
-    // earlier parts as a committed partial turn; only the live bubble starts
-    // from now.
+    // On reconnect the snapshot contains the active turn's public text.
+    // The transcript may already contain some of it, split differently.
     'turn.active': d => {
+      const previous = queue.current();
       if (!queue.update(d, reconnecting)) return;
+      if (liveTurn && previous?.active && previous.active !== d.active) {
+        if (liveTurn.preview) finishPreview(liveTurn, true);
+        liveTurn = null;
+      }
       recoverPrompt(d);
       beginTurn();
       liveTurnDirty = true;
+      // Continue the current response under its existing heading.
+      if (!liveTurn && previous?.active === d.active &&
+          sessionTurns.at(-1)?.role === 'assistant' && sessionTurns.at(-1).parts?.length &&
+          !chatEl.querySelector(':scope > .optimistic')) {
+        const partial = sessionTurns.pop();
+        const {node} = renderedTurns.pop();
+        transcriptTotal--;
+        node.querySelectorAll(':scope > .turn-footer, :scope > .related-files').forEach(n => n.remove());
+        ensureLiveTurn(node, partial);
+      }
+      if (d.answer_parts?.length) {
+        let shown = liveTurn?.parts.filter(p => p.type === 'text').map(p => p.content).join('') || '';
+        for (const text of d.answer_parts) {
+          if (shown.startsWith(text)) {
+            shown = shown.slice(text.length);
+            continue;
+          }
+          // A different native rendering is reconciled from disk at exit.
+          if (!text.startsWith(shown)) break;
+          appendLivePart({part: {type: 'text', content: text.slice(shown.length)}});
+          shown = '';
+        }
+      }
+      if (d.preview) {
+        const seen = liveTurn?.previewText || '';
+        const continuation = d.preview.startsWith(seen);
+        if (!continuation) finishPreview(liveTurn, false);
+        appendLiveDelta({delta: continuation ? d.preview.slice(seen.length) : d.preview});
+      }
     },
     // Counterpart to turn.active: the server says no turn is running. If we still
     // think one is — our subprocess.exit was dropped on a broken connection and
@@ -1407,7 +1273,7 @@ function openEventStream(id, chatEl, queue, followSessionModel) {
     'turn.idle': d => {
       const previous = queue.current();
       if (!queue.update(d, reconnecting)) return;
-      if (detailStreaming || previous?.active) reconcileIdle();
+      if (detailStreaming || previous?.active || (previous && d.revision > previous.revision)) reconcileIdle();
     },
     'send.state': d => {
       const previous = queue.current();
@@ -1416,26 +1282,30 @@ function openEventStream(id, chatEl, queue, followSessionModel) {
       if (!d.active && detailStreaming) reconcileIdle();
     },
     'subprocess.started': () => beginTurn(),
-    // One server-grouped TurnPart (assistant text or a rendered tool result)
-    // appended to the in-progress turn. subprocess.started / turn.active
-    // normally create the bubble, but if both were missed stand it up now —
-    // via beginTurn so running-state UI is wired too, not just a bubble.
+    // A part can be the first event after connecting mid-turn.
     'part': (d) => {
-      if (!liveTurn) beginTurn();
+      beginTurn();
       appendLivePart(d);
       if (d?.part?.type === 'tool') {
-        queue.setPhase(liveTurn?.node.querySelector('.tool-details.running') ? 'Running tools' : 'Waiting for agent');
+        const tools = liveTurn?.node.querySelectorAll('.tool-details.running');
+        const active = tools?.[0]?.querySelector('.tool-label')?.textContent.trim();
+        queue.setPhase(tools?.length > 1 ? `Running ${tools.length} tools` :
+          active ? 'Running · ' + active : 'Waiting for agent');
       } else if (!liveTurn?.preview) {
         queue.setPhase('Waiting for agent');
       }
     },
     'part.delta': (d) => {
-      if (!liveTurn) beginTurn();
+      beginTurn();
       if (d?.delta) queue.setPhase('Responding');
       appendLiveDelta(d);
     },
     'turn.status': (d) => {
-      if (!liveTurn) beginTurn();
+      beginTurn();
+      if (d?.status === 'warning' && d.message) {
+        queue.setPhase('Warning · ' + d.message);
+        return;
+      }
       const label = { thinking: 'Thinking', retrying: 'Retrying', compacting: 'Compacting context' }[d?.status];
       queue.setPhase(label || 'Waiting for agent');
     },
@@ -1465,6 +1335,15 @@ function openEventStream(id, chatEl, queue, followSessionModel) {
         noteLiveTurn(t);
         return;
       }
+      // A steering answer belongs after the question. Leave the earlier
+      // bubble in place until transcript reconciliation and start a fresh
+      // bubble for the agent's continuation.
+      if (liveTurn?.parts.some(p => p.questions?.length &&
+          d.content.startsWith('Question: ' + p.questions[0].title + '\nAnswer: '))) {
+        if (liveTurn.preview) finishPreview(liveTurn, true);
+        updateTurnActivity(liveTurn.node, liveTurn.parts, el);
+        liveTurn = null;
+      }
       const node = appendChatMessage(t);
       if (node) {
         if (liveTurn && liveTurn.node && liveTurn.node.parentNode === el) {
@@ -1484,13 +1363,14 @@ function openEventStream(id, chatEl, queue, followSessionModel) {
       // Failed/unconfirmed exits follow an explicit error event. Keep that
       // error bubble visible instead of reconciling it away as a successful turn.
       if (d && d.reason && d.reason !== 'local_command') {
-        if (liveTurn) reconcileIdle();
+        if (detailStreaming) reconcileIdle();
         else onIdle();
         return;
       }
       // Promote the live bubble in place (its parts are already the
       // canonical server-rendered content), or — when this client missed
       // part of the turn — reconcile via a full fetch. See finalizeTurn.
+      if (!liveTurn && (detailStreaming || d?.assistant_ts)) liveTurnDirty = true;
       finalizeTurn(id, d);
       onIdle();
       // A just-created session opened as "(untitled)"; by now the server has
@@ -1554,7 +1434,9 @@ function openEventStream(id, chatEl, queue, followSessionModel) {
       const {send_state: state} = await res.json();
       const previous = queue.current();
       if (!disconnected() || !queue.update(state)) return;
-      if (previous?.active !== state.active || detailStreaming) await reconcileIdle(false);
+      // Polling an unchanged running turn must not clear text that has
+      // streamed to the browser but has not reached the log yet.
+      if (previous?.active !== state.active || (detailStreaming && !liveTurn?.previewText)) await reconcileIdle(false);
       if (disconnected()) recoverPrompt(queue.current());
     } catch { /* retry after a network outage */ }
     finally {
@@ -1578,6 +1460,7 @@ export async function showMainChat(id) {
     <div id="chat-scroll" class="chat-area">
       <section class="send-anchor">
         <div class="composer">
+          <div id="attach-chips" class="attach-chips" hidden></div>
           <textarea id="prompt" rows="1" placeholder="message… (try /help)"></textarea>
           <div class="composer-bar">
             <div class="composer-send"><button id="send">send</button></div>
@@ -1656,8 +1539,8 @@ export async function showMainChat(id) {
   es.addEventListener('turn.done', () => { clearPlaceholder(); });
 
   const submit = async () => {
-    const text = promptEl.value;
-    if (!text.trim() || sendBtn.disabled) return;
+    const text = promptText('c:' + id, promptEl.value);
+    if (!text.trim() || sendBtn.disabled || promptEl.dataset.uploading) return;
     pushSendHistory('c:' + id, text);
     resetHistoryNav();
     sendBtn.disabled = true;
@@ -1679,16 +1562,14 @@ export async function showMainChat(id) {
         // Rejected (429 queue full / 500 persist failure): the message was
         // NOT accepted — drop the echo and restore the draft for a retry.
         if (userNode) userNode.remove();
-        promptEl.value = text;
-        growPrompt(promptEl);
+        appendDraft('c:' + id, text);
         appendChatMessage({ role: 'error', content: err.error || 'send failed', ts: new Date().toISOString() });
       }
       // 202 accepted: everything else arrives over SSE.
     } catch (e) {
       clearPlaceholder();
       if (userNode) userNode.remove();
-      promptEl.value = text;
-      growPrompt(promptEl);
+      appendDraft('c:' + id, text);
       appendChatMessage({ role: 'error', content: String(e), ts: new Date().toISOString() });
     } finally {
       sendBtn.disabled = false;
@@ -1718,7 +1599,7 @@ export async function showMainChat(id) {
       return;
     }
   });
-  setupPasteImage(promptEl, id);
+  setupAttachments(promptEl, id, true);
   focusOnDesktop(promptEl);
 }
 
@@ -1733,7 +1614,7 @@ function renderSessionSubtitle(sess) {
     subtitle.innerHTML =
       backendMark(sess.backend) +
       `<span class="subtitle-left">` +
-        `<strong class="session-title">${esc(sess.title || sess.agent_name || '(subagent)')}</strong>` +
+        `<strong class="session-title">${esc(displaySessionTitle(sess.title) || sess.agent_name || '(subagent)')}</strong>` +
         `<span class="session-id">${esc(sess.id.slice(0, 8))}</span>` +
         `<span class="session-cwd">${esc(sess.cwd || '')}</span>` +
       `</span>`;
@@ -1746,7 +1627,7 @@ function renderSessionSubtitle(sess) {
         ` data-id="${esc(sess.id)}" data-archived="${sess.archived ? '1' : '0'}"` +
         ` data-pinned="${sess.pinned ? '1' : '0'}" data-status="${esc(sess.status || '')}"` +
         ` data-cwd="${esc(sess.cwd || '')}" aria-label="session actions" aria-haspopup="menu">` +
-        `<strong class="session-title">${esc(sess.title || '(untitled)')}</strong>` +
+        `<strong class="session-title">${esc(displaySessionTitle(sess.title) || '(untitled)')}</strong>` +
         `<svg class="subtitle-chevron" viewBox="0 0 10 6" width="10" height="6" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M1 1l4 4 4-4"/></svg>` +
       `</button>` +
       `<span class="session-id">${esc(sess.id.slice(0, 8))}</span>` +
@@ -1772,15 +1653,15 @@ registerRefreshSubtitle(refreshSubtitle);
 
 // ----- live turn (streamed parts) -----
 
-// ensureLiveTurn stands up the optimistic assistant bubble the streamed parts
-// render into. Parts-shaped from birth (empty parts array → role header only)
-// so it matches the structure of a committed turn.
-function ensureLiveTurn() {
+// Continue a partial transcript or create a row on the first visible part.
+function ensureLiveTurn(node, partial) {
   if (liveTurn) return liveTurn;
-  const node = appendChatMessage({ role: 'assistant', parts: [], _live: true });
+  node ||= appendChatMessage({ role: 'assistant', parts: [], _live: true });
   if (!node) return null;
   node.classList.add('optimistic');
-  liveTurn = { node, parts: [], partNodes: [], toolIDs: new Map(), ts: '', preview: null, previewText: '', previewRAF: 0 };
+  const partNodes = partial ? [...node.children].slice(1) : [];
+  liveTurn = { node, parts: partial?.parts || [], partNodes, toolIDs: new Map(),
+    ts: partial?.ts || '', preview: null, previewText: '', previewRAF: 0 };
   return liveTurn;
 }
 
@@ -1813,8 +1694,7 @@ function appendLiveDelta(d) {
   });
 }
 
-// Some agents (Kiro) only send deltas before a tool call. Keep that
-// answer in its original position and reconcile it from disk at turn end.
+// Keep a preview that never got a matching part, then reconcile at turn end.
 function finishPreview(lt, keep) {
   if (lt.previewRAF) cancelAnimationFrame(lt.previewRAF);
   if (keep) {
@@ -1864,7 +1744,7 @@ function appendLivePart(d) {
     ? renderToolPart(p, true)
     : p.type === 'thinking'
       ? renderThinkingPart(p)
-      : renderTranscriptBody(p.content);
+      : renderTextPart(p);
   const partNode = tmpl.content.firstElementChild;
   if (index >= 0) {
     const old = lt.partNodes[index];
@@ -1908,7 +1788,7 @@ function finalizeTurn(id, d) {
     liveTurnDirty = false;
     lastTranscriptSig = '';
     liveTurn = null; // loadTranscript removes the optimistic node
-    loadTranscript(id);
+    loadTranscript(id, 2);
     return;
   }
   if (!liveTurn) return;
@@ -1959,6 +1839,7 @@ function scheduleUsageRefresh(id) {
 }
 
 async function refreshTailUsage(id) {
+  const epoch = detailEpoch;
   try {
     // Trailing run of turns still missing usage (the promoted ones plus any
     // steering echoes after them); canonical history ends the run.
@@ -1978,7 +1859,21 @@ async function refreshTailUsage(id) {
     if (!res.ok) return;
     const tail = (await res.json()) || [];
     // A late response must not merge into a view the user already left.
-    if (id !== currentDetailId) return;
+    if (id !== currentDetailId || epoch !== detailEpoch) return;
+    // A slow SSE subscriber may miss a part even when it receives the
+    // exit event. The tail already fetched for usage also carries the
+    // canonical answer. Repair missing text even for models without usage.
+    const last = tail.at(-1);
+    const shown = sessionTurns.at(-1);
+    const total = Number(res.headers.get('X-Transcript-Total'));
+    if (!detailStreaming && baseLen === sessionTurns.length && (!total || total >= transcriptTotal) &&
+        last?.role === 'assistant' && shown?.role === 'assistant' &&
+        last.parts?.some(p => p.type === 'text' && p.content) &&
+        turnFingerprint(last) !== turnFingerprint(shown) &&
+        !document.querySelector('#chat-scroll > .optimistic')) {
+      lastTranscriptSig = '';
+      return loadTranscript(id, 2);
+    }
     let changed = false;
     for (let j = 0; j < tail.length; j++) {
       const ft = tail[j];
@@ -2022,20 +1917,38 @@ function stampTurnMeta(key, t) {
   if (meta) footer.insertAdjacentHTML('beforeend', meta);
 }
 
-async function loadTranscript(id) {
+async function loadTranscript(id, retries = 0) {
   const epoch = detailEpoch;
   const limit = transcriptLimit;
+  const request = ++transcriptRequest;
+  const current = () => id === currentDetailId && epoch === detailEpoch &&
+    limit === transcriptLimit && request === transcriptRequest;
+  const retry = () => {
+    if (retries > 0 && current()) setTimeout(() => {
+      if (current()) loadTranscript(id, retries - 1);
+    }, 600);
+  };
   try {
     const res = await fetch('/api/sessions/' + encodeURIComponent(id) + '/transcript?limit=' + transcriptLimit);
-    if (!res.ok) return;
+    if (!res.ok) return retry();
     const turns = (await res.json()) || [];
     // A late re-fetch must not render into a view the user already left.
-    if (id !== currentDetailId || epoch !== detailEpoch || limit !== transcriptLimit) return;
+    if (!current()) return;
     if (detailStreaming) {
       // A queued turn may already own the live bubble. Reconcile both turns
       // together at its end instead of losing this interrupted refresh.
       liveTurnDirty = true;
       return;
+    }
+    // Native storage can trail the exit event. Keep the visible answer
+    // while the log still ends at the prompt or a prefix of the reply.
+    const pending = [...document.querySelectorAll('#chat-scroll > .assistant.optimistic')].at(-1);
+    if (pending) {
+      const visible = [...pending.querySelectorAll(':scope > .content')]
+        .map(n => n.dataset.raw || n.textContent).join('').trim();
+      const tail = turns.findLast(t => t.role === 'user' || t.role === 'assistant');
+      const recorded = tail?.parts?.filter(p => p.type === 'text').map(p => p.content).join('').trim() || '';
+      if (!turns.length || (visible && visible !== recorded && visible.startsWith(recorded))) return retry();
     }
     const total = parseInt(res.headers.get('X-Transcript-Total') || '', 10);
     transcriptTotal = Number.isFinite(total) ? total : turns.length;
@@ -2111,7 +2024,7 @@ async function loadTranscript(id) {
     updateLoadEarlier(id);
     restoreReadingPosition(el, position);
     scheduleTrajRender();
-  } catch {/* ignore — lastTranscriptSig stays put, so the next call retries */}
+  } catch { retry(); }
 }
 
 function renderSessionRuntime(u) {
@@ -2262,7 +2175,7 @@ function turnKey(t) {
   if (t.parts && t.parts.length) {
     return JSON.stringify([t.role, t.ts, t.parts.map(p => [
       p.type || '', p.toolName || '', p.toolTarget || '', p.content || '', !!p.failed,
-      p.toolEdits?.map(edit => edit.path),
+      p.toolEdits, p.toolDetail, p.toolCommand, p.toolFenced, p.duration_ms, p.question_id, p.questions,
     ])]);
   }
   return JSON.stringify([t.role, t.ts, t.content || '']);
@@ -2431,41 +2344,105 @@ document.addEventListener('click', (e) => {
   });
 });
 
-function setupPasteImage(el, sessionId) {
-  if (!el || !sessionId) return;
-  el.addEventListener('paste', async (e) => {
-    const items = e.clipboardData?.items;
-    if (!items) return;
-    for (let i = 0; i < items.length; i++) {
-      if (!items[i].type.startsWith('image/')) continue;
-      e.preventDefault();
-      const file = items[i].getAsFile();
-      if (!file) continue;
-      const placeholder = '[uploading image…]';
-      const start = el.selectionStart;
-      el.setRangeText(placeholder, start, el.selectionEnd, 'end');
-      el.selectionStart = start + placeholder.length;
-      el.selectionEnd = start + placeholder.length;
-      try {
-        const fd = new FormData();
-        fd.append('file', file, 'paste-' + Date.now() + '.' + (file.type.split('/')[1] || 'png'));
-        const res = await fetch('/api/sessions/' + encodeURIComponent(sessionId) + '/upload', {
-          method: 'POST',
-          body: fd,
-        });
-        if (!res.ok) {
-          const err = await res.json().catch(() => ({}));
-          throw new Error(err.error || 'HTTP ' + res.status);
-        }
-        const data = await res.json();
-        el.value = el.value.replace(placeholder, data.path);
-      } catch (err) {
-        el.value = el.value.replace(placeholder, '');
-        el.value += '\n[upload failed: ' + String(err.message || err) + ']';
-      } finally {
-        growPrompt(el);
+function onPasteImages(input, attach) {
+  input.addEventListener('paste', event => {
+    const data = event.clipboardData;
+    if (!data) return;
+    // Read all files synchronously while the browser exposes the clipboard.
+    const files = [...(data.files || [])].filter(f => f.type.startsWith('image/'));
+    if (!files.length) {
+      for (const item of data.items || []) {
+        if (!item.type.startsWith('image/')) continue;
+        const file = item.getAsFile();
+        if (file) files.push(file);
       }
-      return;
     }
+    if (!files.length) return;
+    event.preventDefault();
+    files.forEach(attach);
   });
+}
+
+function attachmentChip(chips, file, remove, preview) {
+  const chip = document.createElement('span');
+  chip.className = 'attach-chip';
+  chip.innerHTML = '<span class="attach-name"></span><button type="button" aria-label="Remove attachment">×</button>';
+  chip.firstChild.textContent = file.name;
+  if (preview || file.type?.startsWith('image/')) {
+    const img = new Image(36,36);
+    img.alt = '';
+    if (!preview) img.onload = () => URL.revokeObjectURL(img.src);
+    img.onerror = () => {
+      if (!preview) URL.revokeObjectURL(img.src);
+      img.remove();
+    };
+    img.src = preview || URL.createObjectURL(file);
+    chip.prepend(img);
+  }
+  chip.querySelector('button').onclick = () => {
+    chip.remove();
+    chips.hidden = !chips.children.length;
+    remove();
+  };
+  chips.append(chip);
+  chips.hidden = false;
+  return chip;
+}
+
+function setupAttachments(input, id, mainChat = false) {
+  const chips = document.getElementById('attach-chips');
+  const picker = document.getElementById('upload-input');
+  const base = (mainChat ? '/api/mainchats/' : '/api/sessions/') + encodeURIComponent(id);
+  const key = (mainChat ? 'c:' : 's:') + id;
+
+  function renderFiles() {
+    const files = draftFiles(key);
+    if (files.some(f => !f.path)) input.dataset.uploading = 'true';
+    else delete input.dataset.uploading;
+    chips.replaceChildren();
+    chips.hidden = !files.length;
+    for (const item of files) {
+      const file = item.file || {name:item.path.split('/').pop()};
+      const preview = !item.file ? uploadPreview(base, item.path) : '';
+      const chip = attachmentChip(chips, file, () => {
+        item.controller?.abort();
+        setDraftFiles(key, draftFiles(key).filter(other => other !== item));
+      }, preview);
+      if (!item.path) chip.setAttribute('aria-busy','true');
+    }
+  }
+  input.addEventListener('attachmentschange', renderFiles);
+  renderFiles();
+
+  async function attach(file) {
+    const controller = new AbortController();
+    const item = {file, controller};
+    setDraftFiles(key, [...draftFiles(key), item]);
+    try {
+      const form = new FormData();
+      form.append('file', file);
+      const res = await fetch(base + '/upload', {method:'POST', body:form, signal:controller.signal});
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.path) throw new Error(data.error || 'HTTP ' + res.status);
+      if (controller.signal.aborted) return;
+      setDraftFiles(key, draftFiles(key).map(f => f === item ? {file, path:data.path} : f));
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      setDraftFiles(key, draftFiles(key).filter(other => other !== item));
+      if (input.isConnected) {
+        appendChatMessage({role:'error',content:'Upload failed: ' + err.message,ts:new Date().toISOString()});
+      }
+    }
+  }
+
+  onPasteImages(input, attach);
+  if (picker) {
+    document.getElementById('upload-btn').onclick = () => picker.click();
+    picker.multiple = true;
+    picker.onchange = () => {
+      [...picker.files].forEach(attach);
+      picker.value = '';
+      input.focus();
+    };
+  }
 }

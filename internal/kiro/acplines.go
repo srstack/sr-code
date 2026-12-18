@@ -61,6 +61,7 @@ func kiroToolCallLine(sessionID string, u acp.Update) json.RawMessage {
 			"toolCallId": u.ToolCallID,
 			"toolName":   u.Title,
 			"args":       json.RawMessage(normalizeRaw(u.RawInput)),
+			"toolEdits":  u.ToolEdits(),
 		},
 	})
 }
@@ -78,6 +79,7 @@ func legacyToolCallLine(u acp.Update) json.RawMessage {
 				"kind": "toolUse",
 				"data": map[string]any{
 					"toolUseId": u.ToolCallID,
+					"toolEdits": u.ToolEdits(),
 					"name":      u.Title,
 					"input":     json.RawMessage(normalizeRaw(u.RawInput)),
 				},
@@ -100,6 +102,7 @@ func kiroToolResultLine(sessionID string, u acp.Update) json.RawMessage {
 			"toolCallId": u.ToolCallID,
 			"content":    u.ToolOutputText(),
 			"success":    ok,
+			"toolEdits":  u.ToolEdits(),
 		},
 	})
 }
@@ -117,6 +120,8 @@ func legacyToolResultLine(u acp.Update) json.RawMessage {
 				"kind": "toolResult",
 				"data": map[string]any{
 					"toolUseId": u.ToolCallID,
+					"toolEdits": u.ToolEdits(),
+					"status":    u.Status,
 					"content":   []map[string]any{{"kind": "text", "data": u.ToolOutputText()}},
 				},
 			}},

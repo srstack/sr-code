@@ -1,219 +1,117 @@
-# usher
+# SR Code
 
-*Ultra-Simple Harness for Everything Routing.*
+[简体中文](README.zh-CN.md) · [Quick start](#quick-start) · [Supported agents](#supported-agents) · [Remote access](#remote-access)
 
-Drive multiple Claude Code, Codex, and pi sessions from any browser — including your
-phone over Tailscale.
+Run coding agents across several projects from one browser. Start a task on your
+desktop, answer a question from your phone, then open the conversation to see
+which files changed and what the tests printed.
 
-<p align="center">
-  <img src="docs/screenshot.png" alt="usher dashboard" width="830">
-</p>
+SR Code runs on the machine where your agent CLIs and workspaces live. Each
+agent uses its own login, model catalog and tools.
 
-usher is a web dashboard over the sessions on your machine: list them, send a
-message and watch the reply stream in (markdown or raw, for easy copying), and
-approve or deny tool-permission prompts — without being at the keyboard.
+![SR Code showing an inline edit, the test command and sessions waiting for review or running in other workspaces](docs/screenshot.png)
 
-## What you can do
+*Example session with sample data. Expand the activity summary above a reply to inspect the commands and edits in order.*
 
-- Kick off a long refactor or test run and step away — from your phone, watch it
-  stream, send a follow-up, and approve a permission prompt if one comes up.
-- Manage sessions across several projects — and both CLIs, Claude Code and
-  Codex, side by side — from one dashboard, instead of hunting through
-  `claude --resume` or `codex resume`.
-- Route work from one main chat instead of switching tabs — quick slash commands
-  by default, or plain language ("run the tests in the auth session and tell me
-  what fails") once you enable the optional LLM agent ([Main chat](#main-chat)).
-- Open a lightweight tmux shell in a session's working directory.
-- Start or resume Kimi Code 2.x and dsh conversations from the workspace
-  sidebar. Both use ACP for live turns and keep their native session logs.
-  Kimi Code reads `KIMI_CODE_HOME` (normally `~/.kimi-code`). Model and
-  thinking choices come from the installed CLI. The optional native Kimi
-  and dsh interfaces run on loopback behind the same web login.
-- OpenCode 2 sessions use the shared conversation view. The server no
-  longer starts an embedded OpenCode web process.
+## Quick start
 
-## Install
+Install and sign in to at least one [supported agent](#supported-agents). Run it
+once in a project so it can create its session directory. Build on Linux or
+macOS with Git, Make, Go 1.25+, Node.js 24+ and the
+[pinned pnpm version](frontend/package.json). Install `tmux` for the optional terminal.
 
-Install and sign in to at least one supported CLI. For Kimi Code 2.x, run
-`usher serve --kimi kimi`. Add `--kimi-port 0` to disable its native web
-interface while keeping the shared conversation view and quota display.
-The optional terminal requires `tmux`. On Windows, run usher inside
-[WSL](https://learn.microsoft.com/en-us/windows/wsl/install).
-
-### One-line install (recommended)
-
-```
-curl -fsSL https://raw.githubusercontent.com/nexustar/usher/main/install.sh | bash
-```
-
-Installs the binary and starts a user-level service (launchd / systemd). Hooks
-for managed Claude sessions are supplied inline. No `sudo` required.
-
-### Build from source
-
-```
+```sh
 git clone https://github.com/srstack/sr-code.git
 cd sr-code
 make build
-./usher serve       # http://127.0.0.1:7777
+./srcode serve
 ```
 
-Building the UI from source requires Node.js 24 or newer and the pnpm version
-in `frontend/package.json`. The Go binary embeds the built assets. A direct
-`go install` uses the plain JS views.
+The build embeds the web UI in **`./srcode`**. Run `make install` to install
+`srcode` into Go's binary directory (usually `~/go/bin`).
 
-To run as a service, see the example files in
-[`docs/`](docs/) ([macOS plist](docs/io.github.nexustar.usher.plist),
-[Linux systemd](docs/usher.service)).
+Upgrading from `usher`? Update the executable path in your existing service
+and keep the same flags, especially `--data-dir`. Stop the old service before
+starting a new one on the same port.
 
-To reach usher from another device, see [Remote access](#remote-access).
+If you use Kimi Code 2.x, start with `./srcode serve --kimi kimi` in the last step.
 
-## Why usher
+1. Open [SR Code](http://127.0.0.1:7777). Choose **New session** or resume a conversation in **Workspaces**.
+2. Select a folder on the host, an agent and a model. Choose reasoning effort when available.
+3. Check the approval mode before sending. Try asking *Which tests cover this project’s main entry point?*
 
-- **A thin wrapper over the native claude/codex CLIs.** usher drives the official
-  Claude Code and Codex CLIs exactly as they ship — not another agent or a layer
-  on top, no reimplemented agent loop. The CLIs do the work; usher adds a GUI,
-  remote access, and session management over both.
-- **The same actions from any device.** List, resume, send, approve a permission,
-  start a session — identical on phone and desktop, where it installs as a PWA.
-  (The official GUI skips Linux; usher runs anywhere there's a browser.)
-- **Local-first, your own tunnel.** Sessions, transcripts, and CLI processes never
-  leave your machine. No account, cloud, or relay — reach it from elsewhere via
-  [Tailscale](https://tailscale.com/) or a
-  [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/).
-- **Tiny and auditable.** A single static Go binary, almost all standard library
-  (just `fsnotify` and `golang.org/x/crypto`), with a plain-JS frontend — no npm,
-  no build step, no framework.
+> **New web sessions start in Auto.** SR Code automatically allows ordinary tool
+> requests, including commands and file edits, from the first message. Switch
+> to **Ask** to review requests the agent forwards to SR Code. Questions and
+> requests that require a choice still wait for you. Existing sessions keep their setting.
+
+## Working with sessions
+
+| Task | Where to go |
+| --- | --- |
+| Find a conversation | Press **Ctrl+K** or **Cmd+K** to search by title, folder or agent. Pin a session or reorder workspaces in the sidebar. |
+| Check progress | **Running** shows active work. **Needs attention** groups sessions waiting for a decision. Enable notifications in **Settings** to follow work away from the tab. |
+| Send more context | Paste a screenshot or attach a file. Queue follow-ups during a turn, move a queued message back to the input to edit it, or remove it. |
+| Review a change | Expand the activity summary in **Chat** for tool output and recorded patches. Switch to **Timeline** to follow the sequence of events. Open a related file for a read-only preview or compare it with Git HEAD. |
+| Check usage | Open **Quota** for usage, remaining balances and reset times where the provider reports them. The model picker lists the models offered by the selected agent. |
+
+### Terminal
+
+Open the terminal beside the composer to start one tmux shell per conversation
+in its working directory. Hiding it keeps the shell alive. Type `exit` to end it.
+
+- **Desktop** — type directly, use **Tab** for completion and **Ctrl+C** to interrupt when no text is selected. **Shift+PageUp** and **Shift+PageDown** scroll up to 200 lines of history.
+- **Touch** — enter a command and tap **Run**, or use the shortcut keys. The keyboard button switches modes without restarting the shell.
+
+## Supported agents
+
+SR Code discovers native session logs where available. For OpenCode 2 and
+Antigravity it maintains local transcript copies under the data directory.
+Model choices, permissions, history and quota reporting vary by agent.
+
+| Agent | How SR Code connects |
+| --- | --- |
+| Claude Code | `claude` with streaming JSON. Discovers `~/.claude/projects`. |
+| Codex | `codex app-server`. Reads `~/.codex/sessions` and the sibling `archived_sessions` directory. |
+| Kimi Code 2.x | Enable with `--kimi kimi`. Uses ACP and `$KIMI_CODE_HOME/sessions` (default `~/.kimi-code/sessions`). |
+| DeepSeek Harness | Uses `dsh` over ACP and `$DSH_HOME/sessions` (default `~/.dsh/sessions`). Logs are read-only without the CLI. Close the session in dsh Web before driving it here. |
+| OpenCode 2 | Detects `opencode2` on PATH and uses its background service API in the shared conversation view. |
+| Antigravity | Detects `agy` on PATH and uses ACP to load and run conversations. |
+| Kiro | Requires `kiro-cli` and `~/.kiro/sessions`. Also resumes legacy sessions under `cli/`. |
+| pi | Uses `pi` in RPC mode. The default session directory is `~/.pi/agent/sessions`. |
+
+The optional native dsh and Kimi web interfaces use ports `7781` and `7783`.
+Set `--dsh-port 0` or `--kimi-port 0` to disable the corresponding interface.
+With Kimi Web enabled, SR Code requests that new sessions appear in Kimi Web
+and the CLI after the first turn and background tasks finish.
 
 ## Remote access
 
-usher has no relay or cloud component. To use it from another device, run a
-tunnel on the same machine and point it at usher's loopback port — usher stays on
-`127.0.0.1:7777` and the tunnel reaches it locally.
-[Tailscale](https://tailscale.com/) and
-[Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/)
-both work. Set a usher password too: with a tunnel fronting loopback, usher's
-bind gate doesn't trip, so nothing else forces one.
+Anyone with access to the dashboard can run commands as the host user.
+Keep the server on loopback and set a password **before** connecting a tunnel.
+Stop the local server first, then run the following from the build directory.
 
-Step-by-step for both tunnels, plus the auth internals and threat model, is in
-**[docs/remote-access.md](docs/remote-access.md)**.
-
-## Configuration
-
-`usher serve --help` lists every flag. Each backend turns on only if its session
-dir exists, so usher runs with any installed CLI (it needs at least one). The
-most common:
-
-| Flag | Default | Purpose |
-|---|---|---|
-| `--addr` | `127.0.0.1:7777` | Listen address. Non-loopback requires a password. |
-| `--data-dir` | `$XDG_DATA_HOME/usher` | usher's state (auth, hook socket, chat history). |
-| `--projects-dir` | `~/.claude/projects` | Claude Code session dir; enables the Claude backend when present. |
-| `--codex-sessions-dir` | `~/.codex/sessions` | Codex session dir; enables the Codex backend when present. |
-| `--pi-sessions-dir` | `~/.pi/agent/sessions` | pi coding-agent session dir; enables the pi backend when present. |
-| `--pi` | `pi` | pi executable used for RPC workers. |
-| `--pi-args` | empty | Extra flags passed to spawned pi RPC workers. |
-| `--dsh` | `dsh` | dsh binary for the embedded DeepSeek Harness UI; empty disables. |
-| `--dsh-port` | `7781` | usher-side port for the embedded dsh UI; `0` disables. |
-| `--opencode2` | `opencode2` | OpenCode 2 executable for the session backend. Empty disables it. |
-| `--kimi` | empty | Kimi Code 2.x CLI for ACP conversations, quota and the optional web interface. |
-| `--kimi-port` | `7783` | usher-side port for the embedded Kimi Code UI; `0` disables. |
-| `--kiro` | `kiro-cli` | kiro-cli executable (Kiro v3 backend); the backend auto-enables when its session dir exists. |
-| `--kiro-sessions-dir` | `~/.kiro/sessions` | Kiro v3 session dir (`<hash>/sess_*/messages.jsonl`); enables the kiro backend when present. |
-| `--agy` | `agy` | Antigravity CLI executable (Google Antigravity backend); empty disables. |
-| `--agy-sessions-dir` | `<data-dir>/agy-sessions` | usher-owned shadow transcript dir mirrored from agy's native conversations. |
-| `--permission-mode` | `default` | Claude only. `default` uses the hook UI; `bypassPermissions` skips prompting. |
-| `--tmux-socket` | `usher` | Socket prefix for optional session terminals (`<name>-terminal`). |
-| `--terminal-shell` | `$SHELL` or `bash` | Shell executable used by session terminals. |
-| `--max-live-sessions` | `8` | Cap on live CLI processes; least-recently-used are evicted and re-spawned on the next send. |
-| `--agent-mode` | `rule` | Main-chat agent: `rule` or `llm` (see below). |
-
-## Main chat
-
-The **main chat** link opens a conversation with usher's routing agent.
-Sending never blocks the chat: a routed message returns immediately, and when
-the target session finishes its turn the reply is posted back into the chat
-verbatim — whether that takes seconds or hours. The default **rule agent** is
-a few slash commands:
-
-```
-/list                          list sessions (shows auto-approve / archived flags)
-/focus <prefix>                switch focus without sending or reading
-/send <prefix> <text>          send to the matching session (by id prefix or title)
-/read <prefix> [n] [offset]    show n turns of a session (default 20), from offset (default: most recent)
-/search <query>                find sessions whose transcripts contain query
-/search --session <prefix> <query>
-                               find matching turns inside one session
-/new <cwd> <text>              start a new session in <cwd> with an initial message
-/pending                       list pending permission requests
-/approve | /deny <id>          resolve a pending request
-/archive | /unarchive <prefix> hide / restore a session
-/auto-approve <prefix> on|off  toggle auto-approving the session's prompts
+```sh
+./srcode set-password
+./srcode serve
 ```
 
-The optional **LLM agent** (`--agent-mode llm`) takes natural language instead.
-It speaks the OpenAI Chat Completions format, so any OpenAI-compatible backend
-works (OpenAI, Anthropic's OAI-compatible endpoint, Ollama, DeepSeek, Groq, …):
+Use the same `--data-dir` for both commands if you override it. A direct
+non-loopback bind requires a password. A tunnel to loopback does not trigger
+that check. See the [remote access guide](docs/remote-access.md) for Tailscale
+and Cloudflare Tunnel. **Settings → Two-factor auth** adds a second factor.
 
-```
-./usher serve --agent-mode llm \
-  --llm-base-url https://api.openai.com/v1 \
-  --llm-model gpt-4o-mini \
-  --llm-api-key-env OPENAI_API_KEY
-```
+## Configuration and development
 
-For a keyless local backend point `--llm-base-url` at it (e.g. Ollama's
-`http://localhost:11434/v1`) and pass `--llm-api-key-env ""`. The agent can read
-transcripts, send, create sessions, and resolve permissions, and tracks which
-session you're working with so you can keep talking as if there's just one.
+- Run `./srcode serve --help` for all flags. State defaults to `$XDG_DATA_HOME/usher` or `~/.local/share/usher`. It includes authentication data, attachments and session preferences.
+- If startup reports `no backend found`, check the agent table, the service user's PATH and the session directories. For older conversations, check archived sessions or set `--auto-archive-days 0` to disable the default seven-day filter.
+- To run in the background, adapt the binary path, PATH and agent flags in the [systemd user unit](docs/srcode.service) or [macOS LaunchAgent](docs/io.github.srstack.srcode.plist).
+- Open [main chat](http://127.0.0.1:7777/#/chat) and enter `/help` for routing commands such as `/list`, `/search` and `/send`. The selected session handles the task. For natural-language routing, set `--agent-mode llm` and `--llm-model` with an OpenAI-compatible endpoint. Use `--llm-base-url` and `--llm-api-key-env` to configure the endpoint and key source.
+- To follow sessions in a messaging app, see the Telegram flags in `./srcode serve --help` or the [Lark/Feishu plugin](plugins/lark/README.md).
+- `make build` builds the [Vue and TDesign components](frontend/) and embeds them alongside the [browser client](internal/web/static/). `make check` runs Go vet and tests. See the [Makefile](Makefile) for other targets.
 
-## How it works
+## Origins and license
 
-```mermaid
-flowchart LR
-  phone["browser / phone"]
-  subgraph host["your machine"]
-    usher["usher<br/>web · API · hook listener"]
-    drivers["protocol drivers<br/>claude stream-json · codex app-server"]
-    files[("~/.claude/projects · ~/.codex/sessions<br/>session logs")]
-  end
-  phone <-->|"HTTP · SSE"| usher
-  usher -->|"send · resume · interrupt"| drivers
-  drivers -->|"writes turns"| files
-  usher -.->|"watch + tail (read-only)"| files
-  drivers -->|"PreToolUse / approval request"| usher
-  usher -->|"allow / deny"| drivers
-```
-
-- **Discovery** is read-only: usher watches `~/.claude/projects/` and
-  `~/.codex/sessions/`, listing every session — including ones you started in a
-  terminal or IDE — tagged with the CLI that produced it. It never takes ownership.
-- **Sending** uses a long-running `claude -p` stream-json process per active
-  Claude session and one shared `codex app-server`. Session logs remain the
-  content source; protocols provide lifecycle, interrupts, and approvals. New
-  sessions route by the model
-  you pick: `claude-*` → Claude Code, `gpt-*` → Codex.
-- **Permissions** flow through Claude's streaming `can_use_tool` callback and
-  Codex app-server approval requests. Claude keeps a narrow `PreToolUse` hook
-  for `AskUserQuestion` answers. A request blocks until you decide in the UI;
-  "allow always" uses each backend's native session approval when available,
-  and usher's blanket auto-approve works for both backends.
-- **Session terminals** provide one tmux shell per conversation, starting in its
-  cwd. Hiding the panel leaves the shell running; `exit` or session deletion
-  closes it.
-
-## Roadmap
-
-- **Richer main chat** — manage sessions and reach it from IM apps (Telegram,
-  Slack); still early today.
-- **File viewing** — open images, HTML, and markdown a session produced.
-- *Exploring:* scheduled (cron) jobs.
-
-## Non-goals
-
-- **A generic multi-harness platform.** usher wraps exactly two CLIs — Claude
-  Code and Codex — each integrated deliberately (discovery, hooks, fork, model
-  routing). It is not a plugin host for arbitrary CLIs, and there's no plan for a
-  third.
-- **Owning your sessions.** Discovery stays read-only and observational; usher
-  drives the official CLIs rather than replacing them with its own agent loop.
+SR Code is an independently maintained fork of [nexustar/usher](https://github.com/nexustar/usher).
+It retains the original Go module path. Released under the
+[MIT License](LICENSE).

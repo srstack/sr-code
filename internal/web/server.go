@@ -73,6 +73,9 @@ func init() {
 var _ usheragent.AgentAPI = (*router.Router)(nil)
 
 type Server struct {
+	terminalMu      sync.Mutex
+	terminalViewers map[string]map[chan struct{}]struct{}
+
 	addr           string
 	hookSockPath   string
 	attachmentsDir string
@@ -151,6 +154,29 @@ func NewServer(
 // a starting opencode2 service) must not freeze the whole picker.
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	backends := s.router.Backends()
+	// A picker refresh should not re-probe unrelated agents.
+	refresh := r.URL.Query().Get("refresh")
+	if refresh != "" {
+		b, ok := s.router.Backend(refresh)
+		provider, supported := b.Models.(interface {
+			RefreshModels(context.Context) ([]backend.Model, error)
+		})
+		if !ok || !supported || b.Runtime == nil || b.NoCreate {
+			writeErr(w, http.StatusBadRequest, "model refresh unavailable")
+			return
+		}
+		catalog, err := provider.RefreshModels(r.Context())
+		if err != nil || len(catalog) == 0 {
+			writeErr(w, http.StatusBadGateway, "model refresh failed")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"backends": []string{refresh},
+			"models":   map[string][]backend.Model{refresh: catalog},
+			"defaults": map[string]string{refresh: catalog[0].ID},
+		})
+		return
+	}
 	models := make(map[string][]backend.Model, len(backends))
 	defaults := make(map[string]string, len(backends))
 	var mu sync.Mutex
@@ -165,6 +191,9 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 				mu.Lock()
 				models[name] = catalog
 				mu.Unlock()
+			} else if name == "agy" {
+				// DefaultModel would retry the same failed CLI probe.
+				return
 			}
 			if b, ok := s.router.Backend(name); ok && b.Models != nil {
 				if dm, ok := b.Models.(interface {
@@ -374,6 +403,15 @@ func (s *Server) Run(ctx context.Context) error {
 	webMux.HandleFunc("GET /api/mainchats/{id}/messages", s.handleListMainChatMessages)
 	webMux.HandleFunc("GET /api/mainchats/{id}/events", s.handleMainChatEvents)
 	webMux.HandleFunc("POST /api/mainchats/{id}/send", s.handleMainChatSend)
+	webMux.HandleFunc("GET /api/mainchats/{id}/image", s.handleChatImage)
+	webMux.HandleFunc("POST /api/mainchats/{id}/upload", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if err := mainchat.ValidateID(id); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.saveUpload(w, r, "chat-"+id)
+	})
 
 	webMux.HandleFunc("GET /api/interactions", s.handleListInteractions)
 	webMux.HandleFunc("POST /api/interactions/{id}/respond", s.handleRespondInteraction)
@@ -450,16 +488,16 @@ func (s *Server) Run(ctx context.Context) error {
 
 	errCh := make(chan error, 2+len(embedSrvs))
 	go func() {
-		s.logger.Info("usher web listening", "addr", s.addr)
+		s.logger.Info("SR Code web listening", "addr", s.addr)
 		errCh <- webSrv.Serve(webListener)
 	}()
 	go func() {
-		s.logger.Info("usher hook listening", "socket", s.hookSockPath)
+		s.logger.Info("SR Code hook listening", "socket", s.hookSockPath)
 		errCh <- hookSrv.Serve(sockListener)
 	}()
 	for i, m := range s.Embeds {
 		go func(srv *http.Server, ln net.Listener, name string, port int) {
-			s.logger.Info("usher embed listening", "name", name, "port", port)
+			s.logger.Info("SR Code embed listening", "name", name, "port", port)
 			errCh <- srv.Serve(ln)
 		}(embedSrvs[i], embedListeners[i], m.Process.Spec().Name, m.ListenPort)
 	}
@@ -843,6 +881,7 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 }
 
 type createSessionRequest struct {
+	AutoApprove    bool   `json:"auto_approve"`
 	Cwd            string `json:"cwd"`
 	InitialMessage string `json:"initial_message"`
 	Backend        string `json:"backend"`
@@ -851,7 +890,27 @@ type createSessionRequest struct {
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	var req createSessionRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	// The first prompt has no session ID yet. Keep its files local to the
+	// browser until submit and save them as a single private batch.
+	var batch string
+	if media, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); media == "multipart/form-data" {
+		r.Body = http.MaxBytesReader(w, r.Body, maxUploadSize)
+		if err := r.ParseMultipartForm(maxUploadMemory); err != nil {
+			writeErr(w, http.StatusBadRequest, "file too large or invalid multipart")
+			return
+		}
+		defer r.MultipartForm.RemoveAll()
+		if err := json.Unmarshal([]byte(r.PostForm.Get("session")), &req); err != nil {
+			writeErr(w, http.StatusBadRequest, "invalid session")
+			return
+		}
+		var err error
+		batch, err = s.saveInitialFiles(&req, r)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, "failed to save attachments")
+			return
+		}
+	} else if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid body: "+err.Error())
 		return
 	}
@@ -859,12 +918,59 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	if model == "default" {
 		model = ""
 	}
-	id, err := s.router.StartSessionWithBackend(req.Backend, req.Cwd, req.InitialMessage, model)
+	id, err := s.router.StartSessionWithApproval(req.Backend, req.Cwd, req.InitialMessage, model, req.AutoApprove)
 	if err != nil {
+		if batch != "" {
+			_ = os.RemoveAll(batch)
+		}
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if batch != "" {
+		// The prompt already references this directory. Keep those paths stable
+		// and bind the batch to its owner now that the runtime has assigned an ID.
+		if err := os.WriteFile(filepath.Join(batch, ".session"), []byte(id), 0600); err != nil {
+			slog.Warn("record initial attachment owner", "err", err)
+		}
+	}
 	writeJSON(w, http.StatusAccepted, map[string]string{"id": id})
+}
+
+func (s *Server) saveInitialFiles(req *createSessionRequest, r *http.Request) (string, error) {
+	if err := os.MkdirAll(s.attachmentsDir, 0700); err != nil {
+		return "", err
+	}
+	dir, err := os.MkdirTemp(s.attachmentsDir, "initial-")
+	if err != nil {
+		return "", err
+	}
+	files := r.MultipartForm.File["file"]
+	if len(files) == 0 {
+		_ = os.Remove(dir)
+		return "", errors.New("missing file")
+	}
+	for _, header := range files {
+		file, err := header.Open()
+		if err != nil {
+			_ = os.RemoveAll(dir)
+			return "", err
+		}
+		name := header.Filename
+		if filepath.Base(name) == ".session" {
+			name = "upload.session"
+		}
+		path, err := attachment.Save(s.attachmentsDir, filepath.Base(dir), name, file, maxUploadSize)
+		file.Close()
+		if err != nil {
+			_ = os.RemoveAll(dir)
+			return "", err
+		}
+		if req.InitialMessage != "" {
+			req.InitialMessage += "\n"
+		}
+		req.InitialMessage += "[file: " + path + "]"
+	}
+	return dir, nil
 }
 
 // handleConfig exposes the few server-side settings the SPA needs to render
@@ -1159,8 +1265,66 @@ var imageContentTypes = map[string]string{
 	".webp": "image/webp",
 }
 
-// handleSessionImage serves an image file from a session's working directory or
-// /tmp. Auth is the surrounding cookie middleware.
+// User uploads are addressed by batch and filename, never by an arbitrary
+// client-supplied directory. Router chats have their own attachment namespace.
+func (s *Server) handleChatImage(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if mainchat.ValidateID(id) != nil {
+		writeErr(w, http.StatusBadRequest, "invalid chat")
+		return
+	}
+	s.serveUploadImage(w, r, "chat-"+id, false)
+}
+
+func (s *Server) serveUploadImage(w http.ResponseWriter, r *http.Request, id string, session bool) {
+	batch, name := r.URL.Query().Get("batch"), r.URL.Query().Get("name")
+	if s.attachmentsDir == "" || !fs.ValidPath(batch) || batch == "." || filepath.Base(batch) != batch ||
+		!fs.ValidPath(name) || name == "." || filepath.Base(name) != name {
+		writeErr(w, http.StatusNotFound, "image not found")
+		return
+	}
+	dir := filepath.Join(s.attachmentsDir, batch)
+	full := filepath.Join(dir, name)
+	// Uploads are always regular files, never links into a different batch.
+	for _, path := range []string{dir, full} {
+		if info, err := os.Lstat(path); err != nil || info.Mode()&os.ModeSymlink != 0 {
+			writeErr(w, http.StatusNotFound, "image not found")
+			return
+		}
+	}
+	if batch != id && !(session && strings.HasPrefix(batch, "initial-") && s.ownsInitialFile(id, full)) {
+		writeErr(w, http.StatusNotFound, "image not found")
+		return
+	}
+	serveImageFile(w, r, full)
+}
+
+func (s *Server) ownsInitialFile(id, path string) bool {
+	marker := filepath.Join(filepath.Dir(path), ".session")
+	info, err := os.Lstat(marker)
+	if err == nil {
+		if !info.Mode().IsRegular() {
+			return false
+		}
+		owner, err := os.ReadFile(marker)
+		return err == nil && string(owner) == id
+	}
+	// Batches saved by older builds have no owner marker. Only honor an
+	// exact reference from the first user prompt of this session.
+	if !os.IsNotExist(err) {
+		return false
+	}
+	turns, _, err := s.router.ReadTurns(id, 0)
+	if err == nil {
+		for _, turn := range turns {
+			if turn.Role == "user" {
+				return slices.Contains(strings.Split(turn.Content, "\n"), "[file: "+path+"]")
+			}
+		}
+	}
+	return false
+}
+
 func (s *Server) handleSessionImage(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	sess, ok := s.router.GetSession(id)
@@ -1168,13 +1332,16 @@ func (s *Server) handleSessionImage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "session not found")
 		return
 	}
+	if r.URL.Query().Has("batch") {
+		s.serveUploadImage(w, r, id, true)
+		return
+	}
 	rel := r.URL.Query().Get("path")
 	if rel == "" {
 		writeErr(w, http.StatusBadRequest, "missing path")
 		return
 	}
-	ctype, ok := imageContentTypes[strings.ToLower(filepath.Ext(rel))]
-	if !ok {
+	if _, ok := imageContentTypes[strings.ToLower(filepath.Ext(rel))]; !ok {
 		writeErr(w, http.StatusForbidden, "not a supported image type")
 		return
 	}
@@ -1182,6 +1349,15 @@ func (s *Server) handleSessionImage(w http.ResponseWriter, r *http.Request) {
 		filepath.Join(s.attachmentsDir, id), pathutil.CodexGeneratedImagesDir(id))
 	if !ok {
 		writeErr(w, http.StatusNotFound, "image not found")
+		return
+	}
+	serveImageFile(w, r, full)
+}
+
+func serveImageFile(w http.ResponseWriter, r *http.Request, full string) {
+	ctype, ok := imageContentTypes[strings.ToLower(filepath.Ext(full))]
+	if !ok {
+		writeErr(w, http.StatusForbidden, "not a supported image type")
 		return
 	}
 	f, err := os.Open(full)
@@ -1424,6 +1600,10 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.saveUpload(w, r, id)
+}
+
+func (s *Server) saveUpload(w http.ResponseWriter, r *http.Request, id string) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxUploadSize)
 	if err := r.ParseMultipartForm(maxUploadMemory); err != nil {
 		writeErr(w, http.StatusBadRequest, "file too large or invalid multipart")
@@ -1499,7 +1679,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	// Register before flushing the 200 response: once EventSource observes the
 	// connection as open, every later broker event must have a subscriber.
-	ch, cancel := s.router.SubscribeSession(id)
+	ch, cancel, state := s.router.SubscribeWithState(id)
 	defer cancel()
 
 	flusher, ok := sseStart(w)
@@ -1513,7 +1693,6 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	// either way: turn.active stands the bubble back up; turn.idle lets a client
 	// that still thinks it's mid-turn (its subprocess.exit was dropped on a
 	// dropped connection) finalize. The client handles both idempotently.
-	state := s.router.SendState(id)
 	turnEvent := "turn.idle"
 	if state.Active != "" {
 		turnEvent = "turn.active"
@@ -1640,7 +1819,7 @@ func (s *Server) handleOpenTerminal(w http.ResponseWriter, r *http.Request) {
 	if req.Rows == 0 {
 		req.Rows = 24
 	}
-	req.Cols = clampInt(req.Cols, 60, 240)
+	req.Cols = clampInt(req.Cols, 24, 240)
 	req.Rows = clampInt(req.Rows, 4, 200)
 	if err := s.router.OpenTerminal(id, req.Cols, req.Rows); err != nil {
 		writeErr(w, terminalErrStatus(err), err.Error())
@@ -1686,6 +1865,7 @@ func (s *Server) handleTerminalInput(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, terminalErrStatus(err), err.Error())
 		return
 	}
+	s.wakeTerminal(r.PathValue("id"))
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
@@ -1695,7 +1875,8 @@ func (s *Server) handleTerminalType(w http.ResponseWriter, r *http.Request) {
 	const maxTerminalInput = 64 << 10
 	r.Body = http.MaxBytesReader(w, r.Body, maxTerminalInput)
 	var req struct {
-		Text string `json:"text"`
+		Text  string `json:"text"`
+		Paste bool   `json:"paste"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid body: "+err.Error())
@@ -1709,11 +1890,46 @@ func (s *Server) handleTerminalType(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "terminal input contains NUL")
 		return
 	}
-	if err := s.router.SendTerminalType(r.PathValue("id"), req.Text); err != nil {
+	if err := s.router.SendTerminalType(r.PathValue("id"), req.Text, req.Paste); err != nil {
 		writeErr(w, terminalErrStatus(err), err.Error())
 		return
 	}
+	s.wakeTerminal(r.PathValue("id"))
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// Wake only the viewers of this pane after input. Keep slow clients off
+// the input path, coalescing bursts of keystrokes into a single capture.
+func (s *Server) watchTerminal(id string) (<-chan struct{}, func()) {
+	s.terminalMu.Lock()
+	defer s.terminalMu.Unlock()
+	if s.terminalViewers == nil {
+		s.terminalViewers = make(map[string]map[chan struct{}]struct{})
+	}
+	if s.terminalViewers[id] == nil {
+		s.terminalViewers[id] = make(map[chan struct{}]struct{})
+	}
+	ch := make(chan struct{}, 1)
+	s.terminalViewers[id][ch] = struct{}{}
+	return ch, func() {
+		s.terminalMu.Lock()
+		defer s.terminalMu.Unlock()
+		delete(s.terminalViewers[id], ch)
+		if len(s.terminalViewers[id]) == 0 {
+			delete(s.terminalViewers, id)
+		}
+	}
+}
+
+func (s *Server) wakeTerminal(id string) {
+	s.terminalMu.Lock()
+	defer s.terminalMu.Unlock()
+	for ch := range s.terminalViewers[id] {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // handleTerminalScreen streams changed tmux snapshots over SSE.
@@ -1751,47 +1967,45 @@ func (s *Server) handleTerminalScreen(w http.ResponseWriter, r *http.Request) {
 			rows = n
 		}
 	}
-	cols = clampInt(cols, 60, 240)
+	cols = clampInt(cols, 24, 240)
 	rows = clampInt(rows, 4, 200)
 	_ = s.router.ResizeTerminal(id, cols, rows)
 
-	ticker := time.NewTicker(terminalPollInterval)
-	defer ticker.Stop()
+	detailed := r.URL.Query().Get("frame") == "1"
+	wake, unwatch := s.watchTerminal(id)
+	defer unwatch()
+	poll := time.NewTimer(terminalPollInterval)
+	defer poll.Stop()
 	heartbeat := time.NewTicker(terminalHeartbeat)
 	defer heartbeat.Stop()
 
-	lastFrame := ""
-	lastErr := false
-	// emit captures one frame and writes it if it changed. Returns false only
-	// when the connection is gone (a write failed), to end the stream.
+	var last terminal.Frame
+	first := true
+	send := func(event string, v any) bool {
+		payload, _ := json.Marshal(v)
+		_, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, payload)
+		return err == nil
+	}
 	emit := func() bool {
-		screen, err := s.router.CaptureTerminal(id)
-		if err != nil {
-			// Only a confirmed-gone window means "closed"; a transient tmux
-			// failure just skips this frame so one hiccup doesn't flip the
-			// client's terminal off while the shell is still alive.
-			if !errors.Is(err, terminal.ErrNotOpen) {
-				return true
-			}
-			if lastErr {
-				return true // already told the client; don't repeat
-			}
-			lastErr, lastFrame = true, ""
-			if _, werr := fmt.Fprint(w, "event: closed\ndata: {}\n\n"); werr != nil {
-				return false
-			}
+		frame, err := s.router.CaptureTerminal(id, detailed)
+		if errors.Is(err, terminal.ErrNotOpen) {
+			send("closed", struct{}{})
 			flusher.Flush()
-			return true
-		}
-		lastErr = false
-		if screen == lastFrame {
-			return true
-		}
-		lastFrame = screen
-		payload, _ := json.Marshal(screen) // JSON-encode: escapes the ESC + newlines for a single SSE data line
-		if _, werr := fmt.Fprintf(w, "event: screen\ndata: %s\n\n", payload); werr != nil {
 			return false
 		}
+		if err != nil || !first && frame == last {
+			return true
+		}
+		if detailed && (first || frame.History != last.History) && !send("history", frame.History) {
+			return false
+		}
+		if (first || frame.Screen != last.Screen) && !send("screen", frame.Screen) {
+			return false
+		}
+		if detailed && (first || frame.Cursor != last.Cursor) && !send("cursor", frame.Cursor) {
+			return false
+		}
+		first, last = false, frame
 		flusher.Flush()
 		return true
 	}
@@ -1799,6 +2013,7 @@ func (s *Server) handleTerminalScreen(w http.ResponseWriter, r *http.Request) {
 	if !emit() {
 		return
 	}
+	var inputPending bool
 	for {
 		select {
 		case <-r.Context().Done():
@@ -1808,9 +2023,21 @@ func (s *Server) handleTerminalScreen(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			flusher.Flush()
-		case <-ticker.C:
+		case <-wake:
+			if !inputPending {
+				inputPending = true
+				poll.Reset(12 * time.Millisecond)
+			}
+		case <-poll.C:
 			if !emit() {
 				return
+			}
+			if inputPending {
+				// One follow-up catches programs that redraw after the initial echo.
+				poll.Reset(80 * time.Millisecond)
+				inputPending = false
+			} else {
+				poll.Reset(terminalPollInterval)
 			}
 		}
 	}
@@ -1846,6 +2073,7 @@ func (s *Server) handleTerminalControl(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, terminalErrStatus(err), err.Error())
 		return
 	}
+	s.wakeTerminal(id)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
@@ -1921,12 +2149,7 @@ func (s *Server) handleHook(w http.ResponseWriter, r *http.Request) {
 	// echo the original tool input with the answers merged in — the tool then
 	// completes without ever rendering its pane TUI selector.
 	if len(resp.Answers) > 0 {
-		var ti map[string]any
-		if err := json.Unmarshal(ev.ToolInput, &ti); err != nil || ti == nil {
-			ti = map[string]any{}
-		}
-		ti["answers"] = resp.Answers
-		hookOut["updatedInput"] = ti
+		hookOut["updatedInput"] = resp.UpdatedInput(ev.ToolInput)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"hookSpecificOutput": hookOut})
 }
@@ -1939,19 +2162,9 @@ func (s *Server) handleListInteractions(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, list)
 }
 
-type respondReq struct {
-	Behavior string `json:"behavior"`
-	Reason   string `json:"reason"`
-	Scope    string `json:"scope"` // "" or "once" or "session"
-	// Answers carries an AskUserQuestion choice (question → chosen label).
-	// Sent with Behavior "allow"; the server forwards it into the hook
-	// response's updatedInput.
-	Answers map[string]string `json:"answers,omitempty"`
-}
-
 func (s *Server) handleRespondInteraction(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	var req respondReq
+	var req hook.Response
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -1964,12 +2177,7 @@ func (s *Server) handleRespondInteraction(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusBadRequest, "scope must be once|session")
 		return
 	}
-	if err := s.router.RespondInteraction(id, hook.Response{
-		Behavior: req.Behavior,
-		Reason:   req.Reason,
-		Scope:    req.Scope,
-		Answers:  req.Answers,
-	}); err != nil {
+	if err := s.router.RespondInteraction(id, req); err != nil {
 		writeErr(w, http.StatusNotFound, err.Error())
 		return
 	}

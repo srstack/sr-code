@@ -209,6 +209,7 @@ type partRef struct {
 }
 
 type toolMeta struct {
+	args   string
 	name   string
 	target string
 }
@@ -364,6 +365,7 @@ func (b *builder) assistant(ev wireEvent) {
 				ToolUseID:  blk.ID,
 				Time:       bt,
 			})
+			t.Parts[idx].RecordToolInput([]byte(blk.Arguments))
 			if blk.ID != "" {
 				b.callParts[blk.ID] = partRef{turn: t, idx: idx}
 				if _, ok := b.callMeta[blk.ID]; !ok {
@@ -433,7 +435,7 @@ func (b *builder) toolCall(ev wireEvent) {
 	if meta, ok := b.callMeta[d.CallID]; ok && meta.name != "" {
 		return // the assistant block is the richer source; keep it
 	}
-	b.callMeta[d.CallID] = toolMeta{name: d.Name, target: acpsession.ToolTarget(d.Name, d.Arguments)}
+	b.callMeta[d.CallID] = toolMeta{args: d.Arguments, name: d.Name, target: acpsession.ToolTarget(d.Name, d.Arguments)}
 }
 
 // toolResult pairs a result with the tool part its callId identifies (searching
@@ -445,10 +447,10 @@ func (b *builder) toolResult(ev wireEvent) {
 		return
 	}
 	callID, text, isErr, errCode := d.result()
-	content := text
 	if isErr {
-		content = errorContent(errCode, text)
+		text = errorContent(errCode, text)
 	}
+	content := core.ToolOutput(text)
 	ts := msTime(ev.Time)
 
 	if ref, ok := b.callParts[callID]; ok && callID != "" {
@@ -478,6 +480,7 @@ func (b *builder) toolResult(ev wireEvent) {
 	t.Touch(ts)
 	meta := b.callMeta[callID]
 	part := core.TurnPart{Type: "tool", ToolName: meta.name, ToolTarget: meta.target, ToolUseID: callID, Content: content, Time: ts, Failed: isErr}
+	part.RecordToolInput([]byte(meta.args))
 	if ct, ok := b.callTimes[callID]; ok && !ct.IsZero() && !ts.IsZero() {
 		part.Time = ct
 		if dur := ts.Sub(ct); dur > 0 {
@@ -638,6 +641,8 @@ func flattenResultContent(raw json.RawMessage) []string {
 	for _, b := range blocks {
 		if b.Text != "" {
 			out = append(out, b.Text)
+		} else if b.Type == "image" {
+			out = append(out, "[Image]")
 		}
 	}
 	return out
