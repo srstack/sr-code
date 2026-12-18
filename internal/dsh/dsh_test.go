@@ -2,7 +2,6 @@ package dsh
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -12,7 +11,6 @@ import (
 	"time"
 
 	"github.com/klauspost/compress/zstd"
-	"github.com/nexustar/usher/internal/acp"
 	"github.com/nexustar/usher/internal/backend"
 	"github.com/nexustar/usher/internal/core"
 )
@@ -394,46 +392,6 @@ func TestReadTurnsZstdRoundTrip(t *testing.T) {
 	}
 }
 
-func TestToolTarget(t *testing.T) {
-	cases := []struct {
-		name, args, want string
-	}{
-		{"bash", `{"command":"ls -la"}`, "ls -la"},
-		{"shell", `{"command":"echo hi"}`, "echo hi"},
-		{"read", `{"file_path":"/a/b.go","offset":1}`, "/a/b.go"},
-		{"read", `{"path":"/a/c.go"}`, "/a/c.go"},
-		{"read", `{"url":"https://x/y"}`, "https://x/y"},
-		{"write", `{"file_path":"/w.txt","content":"x"}`, "/w.txt"},
-		{"edit", `{"path":"/e.txt","old_string":"a"}`, "/e.txt"},
-		{"grep", `{"pattern":"foo.*bar","path":"."}`, "foo.*bar"},
-		{"glob", `{"pattern":"**/*.go"}`, "**/*.go"},
-		{"webfetch", `{"url":"https://a"}`, "https://a"},
-		{"web_search", `{"query":"golang"}`, "golang"},
-		// Unknown tool: first string value in document order, not key order.
-		{"run_code", `{"description":"list files","code":"..."}`, "list files"},
-		{"mystery", `{"b":"second","a":"first"}`, "second"},
-		{"mystery", `{"n":1,"s":"str"}`, "str"},
-		{"bash", `not json`, ""},
-		{"bash", `{"command":123}`, ""},
-		{"bash", `{}`, ""},
-	}
-	for _, tc := range cases {
-		if got := toolTarget(tc.name, tc.args); got != tc.want {
-			t.Errorf("toolTarget(%q, %s) = %q, want %q", tc.name, tc.args, got, tc.want)
-		}
-	}
-}
-
-func TestToolTargetTruncates(t *testing.T) {
-	long := strings.Repeat("x", 300)
-	got := toolTarget("bash", `{"command":"`+long+`"}`)
-	if n := len([]rune(got)); n != 120 {
-		t.Errorf("truncated target has %d runes, want 120", n)
-	}
-}
-
-// TestAssemblerStub pins the read-only contract: the stub consumes nothing and
-// never produces a turn, and the turn predicates are inert.
 func TestAssemblerStub(t *testing.T) {
 	var tr backend.Transcript = Transcript{}
 	a := tr.NewAssembler()
@@ -454,48 +412,6 @@ func TestAssemblerStub(t *testing.T) {
 	}
 }
 
-func TestUpdateTranslatorLiveToolAndUsage(t *testing.T) {
-	tr := newUpdateTranslator()
-	events := tr.translate(acp.Update{
-		SessionUpdate: "tool_call",
-		ToolCallID:    "call-1",
-		Title:         "bash",
-		Status:        "in_progress",
-		RawInput:      json.RawMessage(`{"command":"ls -la"}`),
-	})
-	if len(events) != 1 || events[0].Type != backend.EventPart {
-		t.Fatalf("tool_call events = %+v, want one part event", events)
-	}
-	part := decodePartEvent(t, events[0])
-	if part.Type != "tool" || part.ToolName != "bash" || part.ToolTarget != "ls -la" || part.Content != "" {
-		t.Fatalf("started tool part = %+v", part)
-	}
-	events = tr.translate(acp.Update{
-		SessionUpdate: "tool_call_update",
-		ToolCallID:    "call-1",
-		Status:        "completed",
-		RawContent:    json.RawMessage(`[{"type":"content","content":{"type":"text","text":"total 0"}}]`),
-	})
-	if len(events) != 1 || events[0].Type != backend.EventPart {
-		t.Fatalf("tool_call_update events = %+v, want one part event", events)
-	}
-	part = decodePartEvent(t, events[0])
-	if part.ToolName != "bash" || part.ToolTarget != "ls -la" || part.Content != "total 0" {
-		t.Fatalf("finished tool part = %+v", part)
-	}
-	events = tr.translate(acp.Update{SessionUpdate: "usage_update", Used: 1234, Size: 200000})
-	if len(events) != 1 || events[0].Type != backend.EventRuntime {
-		t.Fatalf("usage_update events = %+v, want runtime event", events)
-	}
-	var rt core.SessionRuntime
-	if err := json.Unmarshal(events[0].Raw, &rt); err != nil {
-		t.Fatal(err)
-	}
-	if rt.ContextTokens != 1234 || rt.ContextWindow != 200000 {
-		t.Fatalf("runtime = %+v", rt)
-	}
-}
-
 func decodePartEvent(t *testing.T, ev backend.Event) core.TurnPart {
 	t.Helper()
 	var p struct {
@@ -505,99 +421,4 @@ func decodePartEvent(t *testing.T, ev backend.Event) core.TurnPart {
 		t.Fatal(err)
 	}
 	return p.Part
-}
-
-func TestRuntimeReserveEvictsLRUIdleWorker(t *testing.T) {
-	r := NewRuntimeWithMaxLive("unused", nil, 1, nil)
-	old := &worker{id: "old", lastUsed: time.Now().Add(-time.Hour)}
-	live := &worker{id: "new", lastUsed: time.Now()}
-	r.workers["old"] = old
-	r.workers["new"] = live
-	victim, err := r.reserve()
-	if err != nil || victim != old {
-		t.Fatalf("reserve = (%+v, %v), want old worker victim", victim, err)
-	}
-	if _, ok := r.workers["old"]; ok {
-		t.Error("victim remained in worker map")
-	}
-	r.mu.Lock()
-	r.starting = 0
-	r.workers["new"].busy = true
-	r.mu.Unlock()
-	if _, err := r.reserve(); err == nil || !strings.Contains(err.Error(), "all busy") {
-		t.Fatalf("reserve with busy worker error = %v, want all busy", err)
-	}
-}
-
-func TestLiveResponsesAcrossToolCalls(t *testing.T) {
-	tr := newUpdateTranslator()
-	for _, body := range []string{"first", "second"} {
-		events := tr.translate(acp.Update{SessionUpdate: "agent_thought_chunk", RawContent: json.RawMessage(`{"type":"text","text":"private"}`)})
-		if len(events) != 1 || events[0].Type != backend.EventTurnStatus || string(events[0].Raw) != `{"status":"thinking"}` {
-			t.Fatalf("thought events = %+v", events)
-		}
-		content, _ := json.Marshal(map[string]string{"type": "text", "text": body})
-		events = tr.translate(acp.Update{SessionUpdate: "agent_message_chunk", RawContent: content})
-		if len(events) != 1 || events[0].Type != backend.EventPart {
-			t.Fatalf("message events = %+v", events)
-		}
-		if p := decodePartEvent(t, events[0]); p.Type != "text" || p.Content != body {
-			t.Fatalf("answer = %+v", p)
-		}
-		u := acp.Update{SessionUpdate: "tool_call", ToolCallID: body, Title: "bash"}
-		start := tr.translate(u)
-		u.SessionUpdate, u.Status = "tool_call_update", "in_progress"
-		if events := tr.translate(u); len(events) != 0 {
-			t.Fatal("unfinished tool prematurely marked complete")
-		}
-		u.Status = "completed"
-		for _, batch := range [][]backend.Event{start, tr.translate(u)} {
-			var p struct {
-				ID string `json:"tool_id"`
-			}
-			if len(batch) != 1 || json.Unmarshal(batch[0].Raw, &p) != nil || p.ID != body {
-				t.Fatalf("missing call ID in %+v", batch)
-			}
-		}
-	}
-}
-
-func TestACPAnswersBeforeExit(t *testing.T) {
-	const script = `IFS= read -r line
-printf '%s\n' \
-  '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ignore"}}}}' \
-  '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"id","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"private"}}}}' \
-  '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"id","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"reply"}}}}' \
-  '{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}'
-IFS= read -r line
-`
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	dir := t.TempDir()
-	conn, err := acp.Start(ctx, "sh", []string{"-c", script}, dir, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	r := NewRuntime("", nil, nil)
-	w := &worker{conn: conn, id: "id", cwd: dir}
-	r.workers[w.id] = w
-	var got []string
-	for ev := range r.runTurn(ctx, w, "hello", false) {
-		got = append(got, ev.Type)
-		switch ev.Type {
-		case backend.EventPart:
-			if p := decodePartEvent(t, ev); p.Type != "text" || p.Content != "reply" {
-				t.Fatalf("answer=%+v", p)
-			}
-		case backend.EventProcessExit:
-			if r.Has(w.id) {
-				t.Fatal("worker busy at exit")
-			}
-		}
-	}
-	want := []string{"subprocess.started", "turn.user", "turn.status", "part", "subprocess.exit"}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("got %v, want %v", got, want)
-	}
 }

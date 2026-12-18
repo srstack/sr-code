@@ -3,8 +3,6 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -26,6 +24,7 @@ import (
 	"github.com/nexustar/usher/internal/dsh"
 	"github.com/nexustar/usher/internal/embed"
 	"github.com/nexustar/usher/internal/hook"
+	"github.com/nexustar/usher/internal/kimi"
 	"github.com/nexustar/usher/internal/kiro"
 	"github.com/nexustar/usher/internal/mainchat"
 	"github.com/nexustar/usher/internal/modelcatalog"
@@ -134,7 +133,7 @@ func serve(args []string) error {
 	piSessionsDir := fs.String("pi-sessions-dir", defaultPiSessionsDir(),
 		"pi coding-agent sessions directory; the pi backend auto-enables when it exists")
 	piArgs := fs.String("pi-args", "", "extra flags for spawned pi RPC workers (space-separated)")
-	openCode2Cmd := fs.String("opencode2", "opencode2", "path to the opencode2 binary (OpenCode 2 backend and embedded web UI)")
+	openCode2Cmd := fs.String("opencode2", "opencode2", "path to the opencode2 binary (OpenCode 2 backend)")
 	openCode2SessionsDir := fs.String("opencode2-sessions-dir", "",
 		"usher-owned OpenCode 2 shadow transcript directory; empty uses <data-dir>/opencode2-sessions")
 	dshCmd := fs.String("dsh", "dsh", "path to the dsh binary (embedded DeepSeek Harness UI); empty disables")
@@ -143,19 +142,16 @@ func serve(args []string) error {
 		"working directory for the embedded dsh child; dsh scopes its session list to the cwd workspace, so set this to the project you usually run dsh in (empty inherits usher's cwd)")
 	dshSessionsDir := fs.String("dsh-sessions-dir", defaultDshSessionsDir(),
 		"dsh sessions directory ($DSH_HOME/sessions); dsh sessions are listed in the sidebar when it exists")
-	openCodeWebPort := fs.Int("opencode-web-port", 7782,
-		"usher-side port for the embedded OpenCode web UI (opencode2 serve); 0 disables")
-	openCodeDir := fs.String("opencode-dir", "",
-		"working directory for the embedded opencode2 child; its web UI shows sessions of the cwd project, so set this to your main project (empty inherits usher's cwd)")
+	// Accept older service files without starting an OpenCode web child.
+	fs.Int("opencode-web-port", 0, "deprecated, ignored")
+	fs.String("opencode-dir", "", "deprecated, ignored")
 	kiroCmd := fs.String("kiro", "kiro-cli", "path to the kiro-cli binary (Kiro v3 backend)")
 	kiroSessionsDir := fs.String("kiro-sessions-dir", defaultKiroSessionsDir(),
 		"Kiro v3 sessions directory (~/.kiro/sessions); the kiro backend auto-enables when it exists")
 	agyCmd := fs.String("agy", "agy", "path to the agy binary (Antigravity CLI backend)")
 	agySessionsDir := fs.String("agy-sessions-dir", "",
 		"usher-owned Antigravity shadow transcript directory; empty uses <data-dir>/agy-sessions")
-	kimiCmd := fs.String("kimi", "",
-		"path to the Moonshot kimi-cli binary (embedded Kimi Code web UI); empty disables. "+
-			"Set it in the service (e.g. --kimi ~/.local/bin/kimi); kimi 2.x binds loopback and prints its token URL")
+	kimiCmd := fs.String("kimi", "", "path to Kimi Code 2.x (ACP sessions, quota and optional web UI). Empty disables Kimi Code")
 	kimiPort := fs.Int("kimi-port", 7783, "usher-side port for the embedded Kimi Code UI; 0 disables")
 	permissionMode := fs.String("permission-mode", "default",
 		"--permission-mode passed to claude (default|manual|acceptEdits|bypassPermissions|plan); "+
@@ -359,10 +355,26 @@ func serve(args []string) error {
 		logger.Info("agy backend enabled", "sessions_dir", *agySessionsDir)
 	}
 
-	if len(backends) == 0 {
-		return fmt.Errorf("no backend found: Claude %q, Codex %q, pi %q, OpenCode 2 %q, Kiro %q, and agy %q are unavailable.\n"+
-			"  run a supported agent once first, or pass its sessions-directory flag.",
-			*projectsDir, *codexSessionsDir, *piSessionsDir, *openCode2Cmd, *kiroCmd, *agyCmd)
+	if *kimiCmd != "" && commandExists(*kimiCmd) {
+		home, err := kimi.Home()
+		if err != nil {
+			return err
+		}
+		dir := filepath.Join(home, "sessions")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fmt.Errorf("create Kimi Code sessions dir: %w", err)
+		}
+		sources = append(sources, discovery.NewKimiSource(dir))
+		backends["kimi"] = backend.Backend{
+			Runtime:    kimi.NewRuntime(*kimiCmd, h, *maxLiveSessions, logger),
+			Transcript: kimi.Transcript{},
+			Models:     &modelcatalog.Kimi{Cmd: *kimiCmd, ConfigPath: filepath.Join(home, "config.toml")},
+		}
+		quotas["kimi"] = quota.NewKimi(*kimiCmd)
+		if defaultBackend == "" {
+			defaultBackend = "kimi"
+		}
+		logger.Info("Kimi Code backend enabled", "sessions_dir", dir)
 	}
 
 	// dsh sessions are driven over ACP (dsh --profile acp) when the dsh binary
@@ -378,8 +390,15 @@ func serve(args []string) error {
 			b.Models = &dsh.ModelCatalog{Cmd: *dshCmd}
 		}
 		backends["dsh"] = b
+		if defaultBackend == "" {
+			defaultBackend = "dsh"
+		}
 		quotas["dsh"] = quota.NewDeepSeek(*dshDir)
 		logger.Info("dsh sessions enabled", "sessions_dir", dir, "interactive", b.Runtime != nil)
+	}
+
+	if len(backends) == 0 {
+		return fmt.Errorf("no backend found: run a supported agent first or configure its executable and session directory")
 	}
 
 	// Pre-warm every backend's model catalog in the background so the first
@@ -456,15 +475,12 @@ func serve(args []string) error {
 		return err
 	}
 
-	// Embedded agent UIs (dsh/opencode2/kimi): optional children spawned on
+	// Embedded agent UIs (dsh/kimi): optional children spawned on
 	// free loopback ports, each surfaced on its own auth-guarded listener.
 	// Their lifetimes are bound to ctx (CommandContext kills them on
 	// shutdown); a missing binary or failed start just skips that embed.
-	if *kimiCmd != "" && commandExists(*kimiCmd) {
-		quotas["kimi"] = quota.NewKimi(*kimiCmd)
-	}
 	var embedMounts []web.EmbedMount
-	specs, mounts := embedSpecs(*dshCmd, *dshPort, *dshDir, *openCode2Cmd, *openCodeWebPort, *openCodeDir, *kimiCmd, *kimiPort)
+	specs, mounts := embedSpecs(*dshCmd, *dshPort, *dshDir, *kimiCmd, *kimiPort)
 	for i, spec := range specs {
 		proc, err := embed.Start(ctx, spec, logger)
 		if err != nil {
@@ -595,7 +611,7 @@ var _ pluginapi.RouterAPI = (*router.Router)(nil)
 // usher-side listen ports. A UI is included only when its binary name is
 // non-empty AND its port is non-zero. Mounts are returned aligned with
 // specs; Process is filled in by serve() once each child starts.
-func embedSpecs(dshCmd string, dshPort int, dshDir string, oc2Cmd string, ocPort int, ocDir string, kimiCmd string, kimiPort int) ([]embed.Spec, []web.EmbedMount) {
+func embedSpecs(dshCmd string, dshPort int, dshDir string, kimiCmd string, kimiPort int) ([]embed.Spec, []web.EmbedMount) {
 	var specs []embed.Spec
 	var mounts []web.EmbedMount
 	add := func(cmd string, port int, spec embed.Spec) {
@@ -617,19 +633,6 @@ func embedSpecs(dshCmd string, dshPort int, dshDir string, oc2Cmd string, ocPort
 		Dir:     dshDir,
 		RootAPI: true,
 	})
-	// OpenCode 2 (`opencode2 serve`) serves the web UI behind HTTP Basic auth,
-	// so usher generates a password (exported to the child, also injected into
-	// proxied requests) and pins --hostname/--port.
-	ocPw := randomHex(24)
-	add(oc2Cmd, ocPort, embed.Spec{
-		Name: "opencode", Title: "OpenCode",
-		Args:         []string{"serve", "--hostname", "127.0.0.1", "--port", "{port}"},
-		Env:          []string{"OPENCODE_SERVER_PASSWORD=" + ocPw},
-		BasicAuth:    "opencode:" + ocPw,
-		InitialQuery: "?password=" + ocPw,
-		HealthPath:   "/",
-		Dir:          ocDir,
-	})
 	// Flags per Moonshot kimi-code 2.x (`kimi web --json --port N`, loopback
 	// by default). --json implies --no-open and emits one ready JSON line with
 	// origin/token, which embed.Start turns into the iframe's #token= suffix
@@ -640,15 +643,6 @@ func embedSpecs(dshCmd string, dshPort int, dshDir string, oc2Cmd string, ocPort
 		HealthPath: "/", JSONReady: true,
 	})
 	return specs, mounts
-}
-
-// randomHex returns n random bytes hex-encoded, for generated child secrets.
-func randomHex(n int) string {
-	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		return strconv.FormatInt(time.Now().UnixNano(), 16)
-	}
-	return hex.EncodeToString(b)
 }
 
 // hookSockPath returns the Unix socket path for the hook listener.

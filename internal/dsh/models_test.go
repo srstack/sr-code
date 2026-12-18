@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nexustar/usher/internal/acpsession"
 	"github.com/nexustar/usher/internal/backend"
 	"github.com/nexustar/usher/internal/core"
 )
@@ -75,16 +76,16 @@ func TestDSHPeer(t *testing.T) {
 			res["stopReason"] = "end_turn"
 		}
 		if msg.Method == "session/new" || msg.Method == "session/resume" || msg.Method == "session/set_config_option" {
-			choices := []choice{{Value: flash, Name: "Flash"}, {Value: pro, Name: "Pro"}}
+			choices := []acpsession.Choice{{Value: flash, Name: "Flash"}, {Value: pro, Name: "Pro"}}
 			if model == legacy {
-				choices = append(choices, choice{Value: legacy, Name: "Legacy"})
+				choices = append(choices, acpsession.Choice{Value: legacy, Name: "Legacy"})
 			}
-			levels := []choice{{Value: "high"}, {Value: "max"}, {Value: "refused"}}
+			levels := []acpsession.Choice{{Value: "high"}, {Value: "max"}, {Value: "refused"}}
 			if model == flash {
-				levels = []choice{{Value: "off"}, {Value: "low"}}
+				levels = []acpsession.Choice{{Value: "off"}, {Value: "low"}}
 			}
-			res["configOptions"] = []configOption{
-				{ID: "model", Current: model, Options: []choice{{Group: "deepseek-official", Options: choices}}},
+			res["configOptions"] = []acpsession.ConfigOption{
+				{ID: "model", Current: model, Options: []acpsession.Choice{{Group: "deepseek-official", Options: choices}}},
 				{ID: "reasoning_effort", Current: effort, Options: levels},
 			}
 		}

@@ -1,14 +1,13 @@
 package main
 
 import (
-	"strings"
 	"testing"
 )
 
 func TestEmbedSpecsAllEnabled(t *testing.T) {
-	specs, mounts := embedSpecs("dsh", 7781, "/home/user/project", "opencode2", 7782, "/home/user/oc-project", "kimi", 7783)
-	if len(specs) != 3 || len(mounts) != 3 {
-		t.Fatalf("got %d specs, %d mounts; want 3 each", len(specs), len(mounts))
+	specs, mounts := embedSpecs("dsh", 7781, "/home/user/project", "kimi", 7783)
+	if len(specs) != 2 || len(mounts) != 2 {
+		t.Fatalf("got %d specs, %d mounts; want 2 each", len(specs), len(mounts))
 	}
 
 	dsh := specs[0]
@@ -31,21 +30,7 @@ func TestEmbedSpecsAllEnabled(t *testing.T) {
 		t.Errorf("dsh Args %v must pin --host 127.0.0.1", dsh.Args)
 	}
 
-	oc := specs[1]
-	if oc.Name != "opencode" || oc.Title != "OpenCode" || oc.Cmd != "opencode2" {
-		t.Errorf("opencode spec identity wrong: %+v", oc)
-	}
-	if oc.Dir != "/home/user/oc-project" {
-		t.Errorf("opencode Dir = %q, want /home/user/oc-project", oc.Dir)
-	}
-	if !hasArg(oc.Args, "{port}") {
-		t.Errorf("opencode Args %v missing the {port} placeholder", oc.Args)
-	}
-	if len(oc.Args) == 0 || oc.Args[0] != "serve" {
-		t.Errorf("opencode Args %v, want opencode2 serve", oc.Args)
-	}
-
-	kimi := specs[2]
+	kimi := specs[1]
 	if kimi.Name != "kimi" || kimi.Title != "Kimi Code" || kimi.Cmd != "kimi" {
 		t.Errorf("kimi spec identity wrong: %+v", kimi)
 	}
@@ -56,7 +41,7 @@ func TestEmbedSpecsAllEnabled(t *testing.T) {
 		t.Errorf("kimi spec %+v must use --json ready-line capture", kimi)
 	}
 
-	for i, want := range []int{7781, 7782, 7783} {
+	for i, want := range []int{7781, 7783} {
 		if mounts[i].ListenPort != want {
 			t.Errorf("mounts[%d].ListenPort = %d, want %d", i, mounts[i].ListenPort, want)
 		}
@@ -64,30 +49,20 @@ func TestEmbedSpecsAllEnabled(t *testing.T) {
 }
 
 func TestEmbedSpecsDisabled(t *testing.T) {
-	cases := []struct {
-		name string
-		args [6]interface{}
-		want int
+	for _, tc := range []struct {
+		name, dsh, kimi         string
+		dshPort, kimiPort, want int
 	}{
-		{"empty dsh cmd", [6]interface{}{"", 7781, "opencode", 7782, "kimi", 7783}, 2},
-		{"zero dsh port", [6]interface{}{"dsh", 0, "opencode", 7782, "kimi", 7783}, 2},
-		{"zero opencode port", [6]interface{}{"dsh", 7781, "opencode", 0, "kimi", 7783}, 2},
-		{"empty kimi cmd", [6]interface{}{"dsh", 7781, "opencode", 7782, "", 7783}, 2},
-		{"zero kimi port", [6]interface{}{"dsh", 7781, "opencode", 7782, "kimi", 0}, 2},
-		{"all disabled", [6]interface{}{"", 0, "opencode", 0, "", 0}, 0},
-	}
-	for _, tc := range cases {
+		{"empty dsh cmd", "", "kimi", 7781, 7783, 1},
+		{"zero dsh port", "dsh", "kimi", 0, 7783, 1},
+		{"empty kimi cmd", "dsh", "", 7781, 7783, 1},
+		{"zero kimi port", "dsh", "kimi", 7781, 0, 1},
+		{"all disabled", "", "", 0, 0, 0},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			specs, mounts := embedSpecs(
-				tc.args[0].(string), tc.args[1].(int), "",
-				tc.args[2].(string), tc.args[3].(int), "",
-				tc.args[4].(string), tc.args[5].(int),
-			)
-			if len(specs) != tc.want {
-				t.Errorf("got %d specs, want %d", len(specs), tc.want)
-			}
-			if len(mounts) != len(specs) {
-				t.Errorf("got %d mounts for %d specs; they must stay aligned", len(mounts), len(specs))
+			specs, mounts := embedSpecs(tc.dsh, tc.dshPort, "", tc.kimi, tc.kimiPort)
+			if len(specs) != tc.want || len(mounts) != tc.want {
+				t.Fatalf("got %d specs, %d mounts, want %d each", len(specs), len(mounts), tc.want)
 			}
 		})
 	}
@@ -100,31 +75,4 @@ func hasArg(args []string, want string) bool {
 		}
 	}
 	return false
-}
-
-func TestEmbedSpecsOpenCodeV2(t *testing.T) {
-	specs, _ := embedSpecs("", 0, "", "/usr/local/bin/opencode2", 7782, "/home/user/proj", "", 0)
-	if len(specs) != 1 {
-		t.Fatalf("got %d specs, want 1", len(specs))
-	}
-	s := specs[0]
-	if s.Name != "opencode" || s.Cmd != "/usr/local/bin/opencode2" {
-		t.Fatalf("spec = %+v, want the opencode2 binary", s)
-	}
-	if len(s.Args) != 0 && s.Args[0] != "serve" {
-		t.Errorf("args = %v, want serve ...", s.Args)
-	}
-	var env, auth string
-	for _, e := range s.Env {
-		if strings.HasPrefix(e, "OPENCODE_SERVER_PASSWORD=") {
-			env = strings.TrimPrefix(e, "OPENCODE_SERVER_PASSWORD=")
-		}
-	}
-	auth = s.BasicAuth
-	if _, pass, ok := strings.Cut(auth, ":"); !ok || pass == "" || pass != env {
-		t.Errorf("BasicAuth %q must carry the generated password %q", auth, env)
-	}
-	if !hasArg(s.Args, "{port}") {
-		t.Errorf("args %v missing {port}", s.Args)
-	}
 }

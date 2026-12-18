@@ -1366,9 +1366,9 @@ function openEventStream(id, chatEl, queue, followSessionModel) {
   // session flipping to running and subprocess.started being published).
   const beginTurn = () => {
     if (liveTurn) return; // already tracking a turn
-    // DSH and Kiro keep reasoning and timestamps in the native log.
+    // DSH, Kimi and Kiro keep reasoning and timestamps in the native log.
     // Also reconcile promoted prompts with no local echo.
-    if (['dsh', 'kiro', 'kiro-legacy'].includes(chatEl.dataset.backend) ||
+    if (['dsh', 'kimi', 'kiro', 'kiro-legacy'].includes(chatEl.dataset.backend) ||
         !chatEl.querySelector(':scope > .chat-message.user.optimistic')) liveTurnDirty = true;
     ensureLiveTurn();
     onRunning();

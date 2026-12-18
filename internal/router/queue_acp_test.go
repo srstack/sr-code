@@ -11,6 +11,7 @@ import (
 	"github.com/nexustar/usher/internal/backend"
 	"github.com/nexustar/usher/internal/core"
 	"github.com/nexustar/usher/internal/dsh"
+	"github.com/nexustar/usher/internal/kimi"
 	"github.com/nexustar/usher/internal/kiro"
 	"github.com/nexustar/usher/internal/transcript"
 )
@@ -46,7 +47,7 @@ while IFS= read -r line; do
     printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$i" "$result"
 done
 `
-	for _, name := range []string{"dsh", "kiro", "kiro-legacy", "agy"} {
+	for _, name := range []string{"dsh", "kimi", "kiro", "kiro-legacy", "agy"} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			cmd := filepath.Join(dir, "agent")
@@ -55,6 +56,9 @@ done
 			switch name {
 			case "dsh":
 				b = backend.Backend{Runtime: dsh.NewRuntime(cmd, nil, nil), Transcript: dsh.Transcript{}}
+			case "kimi":
+				id = "session_" + id
+				b = backend.Backend{Runtime: kimi.NewRuntime(cmd, nil, 2, nil), Transcript: kimi.Transcript{}}
 			case "kiro", "kiro-legacy":
 				b = backend.Backend{Runtime: kiro.NewRuntime(cmd, dir, 2, nil, nil), Transcript: kiro.LegacyTranscript{}}
 				if name == "kiro" {

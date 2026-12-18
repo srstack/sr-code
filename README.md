@@ -24,16 +24,20 @@ approve or deny tool-permission prompts — without being at the keyboard.
   by default, or plain language ("run the tests in the auth session and tell me
   what fails") once you enable the optional LLM agent ([Main chat](#main-chat)).
 - Open a lightweight tmux shell in a session's working directory.
-- Use the dsh, OpenCode, or Kimi Code native web UIs inside usher — usher
-  spawns them as loopback-only children behind the same auth and iframes them.
-  dsh's on-disk sessions also appear in the sidebar and open a read-only
-  transcript rendered from disk; the embedded dsh UI stays available for
-  interaction.
+- Start or resume Kimi Code 2.x and dsh conversations from the workspace
+  sidebar. Both use ACP for live turns and keep their native session logs.
+  Kimi Code reads `KIMI_CODE_HOME` (normally `~/.kimi-code`). Model and
+  thinking choices come from the installed CLI. The optional native Kimi
+  and dsh interfaces run on loopback behind the same web login.
+- OpenCode 2 sessions use the shared conversation view. The server no
+  longer starts an embedded OpenCode web process.
 
 ## Install
 
-Needs at least one of the `claude` or `codex` CLIs you've already signed in
-to. The optional terminal requires `tmux`. On Windows, run usher inside
+Install and sign in to at least one supported CLI. For Kimi Code 2.x, run
+`usher serve --kimi kimi`. Add `--kimi-port 0` to disable its native web
+interface while keeping the shared conversation view and quota display.
+The optional terminal requires `tmux`. On Windows, run usher inside
 [WSL](https://learn.microsoft.com/en-us/windows/wsl/install).
 
 ### One-line install (recommended)
@@ -111,9 +115,8 @@ most common:
 | `--pi-args` | empty | Extra flags passed to spawned pi RPC workers. |
 | `--dsh` | `dsh` | dsh binary for the embedded DeepSeek Harness UI; empty disables. |
 | `--dsh-port` | `7781` | usher-side port for the embedded dsh UI; `0` disables. |
-| `--opencode2` | `opencode2` | OpenCode 2 executable for the backend and embedded web UI; empty disables. |
-| `--opencode-web-port` | `7782` | usher-side port for the embedded OpenCode web UI (uses `--opencode2`); `0` disables. |
-| `--kimi` | empty | Moonshot kimi-cli binary for the embedded Kimi Code web UI; off by default. |
+| `--opencode2` | `opencode2` | OpenCode 2 executable for the session backend. Empty disables it. |
+| `--kimi` | empty | Kimi Code 2.x CLI for ACP conversations, quota and the optional web interface. |
 | `--kimi-port` | `7783` | usher-side port for the embedded Kimi Code UI; `0` disables. |
 | `--kiro` | `kiro-cli` | kiro-cli executable (Kiro v3 backend); the backend auto-enables when its session dir exists. |
 | `--kiro-sessions-dir` | `~/.kiro/sessions` | Kiro v3 session dir (`<hash>/sess_*/messages.jsonl`); enables the kiro backend when present. |

@@ -38,7 +38,7 @@ func (rt queueRuntime) Send(context.Context, string, string, string) (<-chan bac
 }
 
 func TestSessionQueueSnapshotWithoutEventStream(t *testing.T) {
-	names := []string{"claude", "codex", "pi", "opencode2", "kiro", "kiro-legacy", "agy", "dsh"}
+	names := []string{"claude", "codex", "pi", "opencode2", "kiro", "kiro-legacy", "agy", "dsh", "kimi"}
 	rt := queueRuntime{release: make(chan backend.Event)}
 	defer close(rt.release)
 	backends := make(map[string]backend.Backend)

@@ -1,5 +1,5 @@
 // Package embed manages the lifecycle of embedded agent web UIs —
-// child processes (dsh/opencode/kimi) spawned on free loopback ports and
+// child processes (dsh/kimi) spawned on free loopback ports and
 // surfaced behind usher's reverse proxy.
 package embed
 
@@ -51,17 +51,9 @@ type Spec struct {
 	// /api/... on the page origin (dsh's RPC stream and WebSocket) need it;
 	// at most one embed may set it.
 	RootAPI bool
-	// BasicAuth, when set as "user:pass", is injected as an Authorization
-	// header on every proxied request. opencode 2's `serve` protects its API
-	// with HTTP Basic auth; usher's auth is the perimeter, so the child never
-	// needs the browser to hold the credential.
-	BasicAuth string
 	// JSONReady parses a single-line JSON ready announcement carrying origin/url
 	// and token fields (kimi web --json) instead of scraping a human banner.
 	JSONReady bool
-	// InitialQuery seeds the iframe URL suffix before any child output capture
-	// (e.g. opencode 2.6+'s ?password= for its header-based Basic auth).
-	InitialQuery string
 }
 
 // Process is a running embedded child.
@@ -92,7 +84,7 @@ func Start(ctx context.Context, spec Spec, logger *slog.Logger) (*Process, error
 		urlRe = re
 	}
 	p := &Process{spec: spec, logger: logger}
-	p.query.Store(spec.InitialQuery)
+	p.query.Store("")
 	go p.supervise(ctx, urlRe)
 	return p, nil
 }
@@ -148,7 +140,7 @@ func (p *Process) spawn(ctx context.Context, urlRe *regexp.Regexp) error {
 		cmd.Dir = p.spec.Dir
 	}
 	p.childURL.Store("http://127.0.0.1:" + strconv.Itoa(port))
-	p.query.Store(p.spec.InitialQuery)
+	p.query.Store("")
 
 	// Feed each stream through an io.Pipe: cmd.Wait waits for the
 	// stdlib-internal copies into these writers to finish, and a writer only

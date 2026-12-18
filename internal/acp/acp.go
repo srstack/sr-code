@@ -1,7 +1,7 @@
 // Package acp is a minimal Agent Client Protocol client over newline-delimited
 // JSON-RPC stdio — enough to drive kiro (`kiro-cli acp`), dsh
-// (`dsh --profile acp`), and agy (`agy acp`): initialize, session
-// new/load/resume, prompt with streamed session/update notifications,
+// (`dsh --profile acp`), Kimi Code (`kimi acp`) and agy (`agy acp`). Supports
+// initialization, session creation and resumption, streamed updates,
 // cancellation, and permission requests relayed to a handler.
 package acp
 

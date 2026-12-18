@@ -3,7 +3,6 @@ package dsh
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -14,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nexustar/usher/internal/acp"
+	"github.com/nexustar/usher/internal/acpsession"
 	"github.com/nexustar/usher/internal/backend"
 )
 
@@ -30,141 +30,22 @@ func ModelID(provider, model string) string {
 	return url.PathEscape(provider) + "/" + id
 }
 
-type choice struct {
-	Value   string   `json:"value"`
-	Name    string   `json:"name"`
-	Group   string   `json:"group"`
-	Options []choice `json:"options"`
-}
-
-// DSH encodes the provider and model as a JSON pair. Always send the
-// original ACP value back, including for flat catalogs with plain IDs.
-func (c choice) id(provider string) string {
+// DSH advertises a JSON provider/model pair or a flat model alias.
+func modelChoice(group, item acpsession.Choice) backend.Model {
+	provider, model := group.Group, item.Value
 	var pair []string
-	if json.Unmarshal([]byte(c.Value), &pair) == nil && len(pair) == 2 {
-		return ModelID(pair[0], pair[1])
+	if json.Unmarshal([]byte(item.Value), &pair) == nil && len(pair) == 2 {
+		provider, model = pair[0], pair[1]
 	}
-	return ModelID(provider, c.Value)
-}
-
-type configOption struct {
-	ID      string   `json:"id"`
-	Current string   `json:"currentValue"`
-	Options []choice `json:"options"`
-}
-
-type sessionConfig struct {
-	model, effort string
-	models        []backend.Model
-	values        map[string]string
-	levels        []string
-}
-
-func parseConfig(options []configOption) sessionConfig {
-	cfg := sessionConfig{values: make(map[string]string)}
-	for _, opt := range options {
-		switch opt.ID {
-		case "model":
-			for _, group := range opt.Options {
-				items := group.Options
-				if group.Value != "" {
-					items = []choice{group}
-				}
-				for _, item := range items {
-					id := item.id(group.Group)
-					if id == "" {
-						continue
-					}
-					name := item.Name
-					if name == "" {
-						name = id
-					}
-					if group.Group != "" && group.Group != "deepseek-official" {
-						name = group.Name + " / " + name
-					}
-					cfg.models = append(cfg.models, backend.Model{ID: id, DisplayName: name})
-					cfg.values[id] = item.Value
-					if opt.Current == item.Value {
-						cfg.model = id
-					}
-				}
-			}
-		case "reasoning_effort":
-			cfg.effort = opt.Current
-			for _, opt := range opt.Options {
-				if opt.Value != "" {
-					cfg.levels = append(cfg.levels, opt.Value)
-				}
-			}
-		}
+	id := ModelID(provider, model)
+	name := item.Name
+	if name == "" {
+		name = id
 	}
-	return cfg
-}
-
-// Each of these methods returns the full set of configOptions, including
-// reasoning levels for the *currently selected* model only.
-func (w *worker) configure(ctx context.Context, method string, params map[string]any) error {
-	raw, err := w.conn.Call(ctx, method, params)
-	if err != nil {
-		return fmt.Errorf("dsh %s: %w", method, err)
+	if group.Group != "" && group.Group != "deepseek-official" {
+		name = group.Name + " / " + name
 	}
-	var result struct {
-		ID      string         `json:"sessionId"`
-		Options []configOption `json:"configOptions"`
-	}
-	if err := json.Unmarshal(raw, &result); err != nil {
-		return fmt.Errorf("dsh %s: %w", method, err)
-	}
-	if method == "session/new" {
-		if result.ID == "" {
-			return errors.New("dsh did not return a session id")
-		}
-		w.id = result.ID
-	}
-	w.config = parseConfig(result.Options)
-	return nil
-}
-
-func (w *worker) newSession(ctx context.Context) error {
-	return w.configure(ctx, "session/new", map[string]any{"cwd": w.cwd, "mcpServers": []any{}})
-}
-
-func (w *worker) setOption(ctx context.Context, id, value string) error {
-	return w.configure(ctx, "session/set_config_option", map[string]any{
-		"sessionId": w.id, "configId": id, "value": value,
-	})
-}
-
-// A failed selection must never silently dispatch the prompt to another model.
-func (w *worker) applyModel(ctx context.Context, requested string) error {
-	if requested == "" || requested == "default" {
-		return nil
-	}
-	model, effort, _ := strings.Cut(requested, "#")
-	if model != w.config.model {
-		value, ok := w.config.values[model]
-		if !ok {
-			return fmt.Errorf("dsh model %q is not available for this session", model)
-		}
-		if err := w.setOption(ctx, "model", value); err != nil {
-			return err
-		}
-		if w.config.model != model {
-			return fmt.Errorf("dsh did not confirm model %q", model)
-		}
-	}
-	if effort != "" && effort != w.config.effort {
-		if !slices.Contains(w.config.levels, effort) {
-			return fmt.Errorf("dsh model %q does not support effort %q", model, effort)
-		}
-		if err := w.setOption(ctx, "reasoning_effort", effort); err != nil {
-			return err
-		}
-		if w.config.model != model || w.config.effort != effort {
-			return fmt.Errorf("dsh did not confirm selection %q", requested)
-		}
-	}
-	return nil
+	return backend.Model{ID: id, DisplayName: name}
 }
 
 type catalog struct {
@@ -203,35 +84,8 @@ func probeModels(ctx context.Context, cmd string) (catalog, error) {
 	if err := conn.Initialize(ctx); err != nil {
 		return catalog{}, err
 	}
-	w := worker{cwd: dir, conn: conn}
-	if err := w.newSession(ctx); err != nil {
-		return catalog{}, err
-	}
-	defer conn.SessionClose(ctx, w.id)
-	start := w.config
-	if start.model == "" {
-		return catalog{}, errors.New("dsh ACP did not advertise a model")
-	}
-	cat := catalog{models: start.models, defaultModel: start.model}
-	for i, m := range cat.models {
-		cfg := start
-		if m.ID != start.model {
-			if err := w.applyModel(ctx, m.ID); err != nil {
-				return catalog{}, err
-			}
-			cfg = w.config
-		}
-		cat.models[i].ThinkingLevels = cfg.levels
-		cat.models[i].DefaultEffort = cfg.effort
-	}
-	// ACP can inject an old profile default into the initial list even
-	// though that route is no longer selectable after a switch.
-	for i, m := range cat.models {
-		if m.ID == start.model && w.config.values[m.ID] == "" {
-			cat.models[i].CurrentOnly = true
-		}
-	}
-	return cat, nil
+	models, initial, err := acpsession.ProbeModels(ctx, profile, conn, dir)
+	return catalog{models: models, defaultModel: initial}, err
 }
 
 type ModelCatalog struct {
