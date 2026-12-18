@@ -389,3 +389,19 @@ func TestMaxLiveDoesNotGrowWhenAllProcessesBusy(t *testing.T) {
 		t.Fatalf("process count=%d, want hard cap 1", len(m.processes))
 	}
 }
+
+func TestStreamOnlyPreviewsAnswerText(t *testing.T) {
+	req := &turnRequest{deltas: make(chan Delta, 4)}
+	p := &process{turns: []*turnRequest{req}}
+	m := &Manager{}
+	for _, event := range []string{
+		`{"type":"content_block_start","content_block":{"type":"thinking"}}`,
+		`{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"private"}}`,
+		`{"type":"content_block_delta","delta":{"type":"text_delta","text":"answer"}}`,
+	} {
+		m.handleLine(p, []byte(`{"type":"stream_event","event":`+event+`}`))
+	}
+	if len(req.deltas) != 2 || <-req.deltas != (Delta{Thinking: true}) || <-req.deltas != (Delta{Text: "answer"}) {
+		t.Fatal("expected a single thought status and the answer")
+	}
+}

@@ -597,11 +597,9 @@ func (r *Runtime) prompt(ctx context.Context, id string, w *worker, text string,
 				switch e.Type {
 				case "message_update":
 					if e.Assistant.Type == "text_delta" && e.Assistant.Delta != "" {
-						b, _ := json.Marshal(backend.PartDeltaPayload{Delta: e.Assistant.Delta})
-						out <- backend.Event{Type: backend.EventPartDelta, Raw: b}
+						out <- backend.TextDelta(e.Assistant.Delta)
 					} else if e.Assistant.Type == "thinking_delta" {
-						b, _ := json.Marshal(backend.TurnStatusPayload{Status: "thinking"})
-						out <- backend.Event{Type: backend.EventTurnStatus, Raw: b}
+						out <- backend.ThinkingStatus()
 					}
 				case "agent_settled":
 					settle()
@@ -621,11 +619,13 @@ func (r *Runtime) prompt(ctx context.Context, id string, w *worker, text string,
 					b, _ := json.Marshal(backend.TurnStatusPayload{Status: "compacting"})
 					out <- backend.Event{Type: backend.EventTurnStatus, Raw: b}
 				case "auto_retry_end":
+					out <- backend.Event{Type: backend.EventTurnStatus, Raw: json.RawMessage(`{"status":"waiting"}`)}
 					if !e.Success && e.FinalError != "" {
 						b, _ := json.Marshal(backend.ErrorPayload{Message: e.FinalError})
 						out <- backend.Event{Type: backend.EventError, Raw: b}
 					}
 				case "compaction_end":
+					out <- backend.Event{Type: backend.EventTurnStatus, Raw: json.RawMessage(`{"status":"waiting"}`)}
 					if e.ErrorMessage != "" {
 						b, _ := json.Marshal(backend.ErrorPayload{Message: e.ErrorMessage})
 						out <- backend.Event{Type: backend.EventError, Raw: b}

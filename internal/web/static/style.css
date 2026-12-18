@@ -1363,7 +1363,7 @@ td.cwd { font-size: 0.75rem; }
 .activity-summary { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .turn-activity:is(:hover, [aria-expanded="true"]) { color: var(--accent); background: var(--bg-accent); }
 .activity-folded > .thinking-details,
-.activity-folded > .tool-details:not(.failed) { display: none; }
+.activity-folded > .tool-details:not(.failed):not(.live-action) { display: none; }
 .related-files {
   display: flex;
   align-items: center;
@@ -1405,21 +1405,6 @@ td.cwd { font-size: 0.75rem; }
   padding: 0.35rem 0.7rem 0.55rem 1.55rem;
   color: var(--text-faint);
   font-size: 0.85rem;
-}
-/* Live-streaming reasoning: accent label + trailing animated ellipsis. */
-.thinking-details.thinking-live > summary { color: var(--accent); }
-.thinking-details.thinking-live > summary::after {
-  content: "";
-  display: inline-block;
-  width: 1.2em;
-  text-align: left;
-  animation: thinking-ellipsis 1.2s steps(1) infinite;
-}
-@keyframes thinking-ellipsis {
-  0% { content: ""; }
-  33% { content: "."; }
-  66% { content: ".."; }
-  100% { content: "..."; }
 }
 .tool-duration { color: var(--text-faint); font-size: 0.72rem; flex: none; }
 
@@ -3426,7 +3411,6 @@ pre.raw-markdown {
   .turn-activity { order: 2; flex-basis: 100%; max-width: 100%; }
   .turn-activity::before { display: none; }
 }
-.turn-progress { color: var(--accent); font-size: 0.77rem; font-weight: 500; }
 .session-transcript .chat-message.assistant > .content { font-size: 0.98rem; line-height: 1.72; }
 .session-transcript .content a { text-decoration: underline; text-underline-offset: 0.16em; }
 .detail-col .chat-width-handle::before { opacity: 0.55; }

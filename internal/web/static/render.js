@@ -306,7 +306,7 @@ export function renderToolPart(p, live = false) {
       '<img loading="lazy" decoding="async" alt="' + esc(fname) + '" src="' + esc(src) + '"' + dimAttrs + '>' +
       '</a><div class="tool-image-source">' + renderRawSource(source) + '</div></div>';
   }
-  const expandByDefault = p.failed || /^(Edit|Write)$/i.test(name);
+  const expandByDefault = p.failed || (!live && /^(Edit|Write)$/i.test(name));
   const openAttr = expandByDefault ? ' open' : '';
   // Inline SVG, not a text glyph (⧉ renders as tofu on fonts without coverage).
   const copyIcon =
@@ -366,16 +366,12 @@ export function turnCopyText(node) {
   return parts.join('\n\n');
 }
 
-// renderThinkingPart renders a reasoning/thinking part as a collapsed,
-// muted block — visible on demand but never competing with the reply. When
-// the server stamped a duration the summary names it, ChatGPT-style
-// ("Thought for 12s"). live marks a still-streaming part: animated label.
-export function renderThinkingPart(p, live) {
+// These are committed reasoning blocks. Live thought notifications only
+// update the composer status and never enter the answer preview.
+export function renderThinkingPart(p) {
   const dur = formatDuration(p && p.duration_ms);
-  let label = dur ? `Thought for ${dur}` : 'Reasoning';
-  const cls = live && !dur ? ' thinking-live' : '';
-  if (live && !dur) label = 'Thinking';
-  return `<details class="thinking-details${cls}">` +
+  const label = dur ? `Thought for ${dur}` : 'Reasoning';
+  return '<details class="thinking-details">' +
     `<summary>${label}</summary>` +
     renderTranscriptBody(p.content, 'content thinking-body') +
     `</details>`;

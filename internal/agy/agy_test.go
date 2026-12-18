@@ -66,6 +66,7 @@ func TestBuildShadowFromReplay(t *testing.T) {
 func TestRunTurnKeepsACPUpdatesBeforePromptResponse(t *testing.T) {
 	const chunks = 640
 	const script = `IFS= read -r line
+printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"test","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"private"}}}}'
 i=0
 while [ "$i" -lt 640 ]; do
   printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"test","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"x"}}}}'
@@ -86,11 +87,19 @@ IFS= read -r line
 	w := &worker{conn: conn, id: "test", cwd: dir, busy: true}
 	rt.workers[w.id] = w
 
-	var deltas int
+	var deltas, thoughts int
 	var exited bool
 	for ev := range rt.runTurn(ctx, w, "test prompt", false) {
 		switch ev.Type {
+		case backend.EventTurnStatus:
+			if string(ev.Raw) != `{"status":"thinking"}` {
+				t.Fatalf("thought status = %s", ev.Raw)
+			}
+			thoughts++
 		case backend.EventPartDelta:
+			if string(ev.Raw) != `{"delta":"x"}` {
+				t.Fatalf("answer = %s", ev.Raw)
+			}
 			deltas++
 		case backend.EventProcessExit:
 			exited = true
@@ -98,6 +107,9 @@ IFS= read -r line
 				t.Fatal("worker still busy after exit event")
 			}
 		}
+	}
+	if thoughts != 1 {
+		t.Fatalf("got %d thought statuses", thoughts)
 	}
 	if !exited || deltas != chunks {
 		t.Fatalf("exit=%v, got %d chunks, want %d", exited, deltas, chunks)

@@ -413,9 +413,11 @@ func (s *replayTurnState) feed(u acp.Update) {
 		s.pendingUser.WriteString(u.Text())
 	case "agent_thought_chunk":
 		s.flushUser()
+		s.flushText()
 		s.pendingThought.WriteString(u.Text())
 	case "agent_message_chunk":
 		s.flushUser()
+		s.flushThought()
 		s.pendingText.WriteString(u.Text())
 	case "tool_call":
 		s.flushUser()

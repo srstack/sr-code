@@ -2,6 +2,7 @@ package dsh
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -525,5 +526,78 @@ func TestRuntimeReserveEvictsLRUIdleWorker(t *testing.T) {
 	r.mu.Unlock()
 	if _, err := r.reserve(); err == nil || !strings.Contains(err.Error(), "all busy") {
 		t.Fatalf("reserve with busy worker error = %v, want all busy", err)
+	}
+}
+
+func TestLiveResponsesAcrossToolCalls(t *testing.T) {
+	tr := newUpdateTranslator()
+	for _, body := range []string{"first", "second"} {
+		events := tr.translate(acp.Update{SessionUpdate: "agent_thought_chunk", RawContent: json.RawMessage(`{"type":"text","text":"private"}`)})
+		if len(events) != 1 || events[0].Type != backend.EventTurnStatus || string(events[0].Raw) != `{"status":"thinking"}` {
+			t.Fatalf("thought events = %+v", events)
+		}
+		content, _ := json.Marshal(map[string]string{"type": "text", "text": body})
+		events = tr.translate(acp.Update{SessionUpdate: "agent_message_chunk", RawContent: content})
+		if len(events) != 1 || events[0].Type != backend.EventPart {
+			t.Fatalf("message events = %+v", events)
+		}
+		if p := decodePartEvent(t, events[0]); p.Type != "text" || p.Content != body {
+			t.Fatalf("answer = %+v", p)
+		}
+		u := acp.Update{SessionUpdate: "tool_call", ToolCallID: body, Title: "bash"}
+		start := tr.translate(u)
+		u.SessionUpdate, u.Status = "tool_call_update", "in_progress"
+		if events := tr.translate(u); len(events) != 0 {
+			t.Fatal("unfinished tool prematurely marked complete")
+		}
+		u.Status = "completed"
+		for _, batch := range [][]backend.Event{start, tr.translate(u)} {
+			var p struct {
+				ID string `json:"tool_id"`
+			}
+			if len(batch) != 1 || json.Unmarshal(batch[0].Raw, &p) != nil || p.ID != body {
+				t.Fatalf("missing call ID in %+v", batch)
+			}
+		}
+	}
+}
+
+func TestACPAnswersBeforeExit(t *testing.T) {
+	const script = `IFS= read -r line
+printf '%s\n' \
+  '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ignore"}}}}' \
+  '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"id","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"private"}}}}' \
+  '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"id","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"reply"}}}}' \
+  '{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}'
+IFS= read -r line
+`
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	conn, err := acp.Start(ctx, "sh", []string{"-c", script}, dir, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	r := NewRuntime("", nil, nil)
+	w := &worker{conn: conn, id: "id", cwd: dir}
+	r.workers[w.id] = w
+	var got []string
+	for ev := range r.runTurn(ctx, w, "hello", false) {
+		got = append(got, ev.Type)
+		switch ev.Type {
+		case backend.EventPart:
+			if p := decodePartEvent(t, ev); p.Type != "text" || p.Content != "reply" {
+				t.Fatalf("answer=%+v", p)
+			}
+		case backend.EventProcessExit:
+			if r.Has(w.id) {
+				t.Fatal("worker busy at exit")
+			}
+		}
+	}
+	want := []string{"subprocess.started", "turn.user", "turn.status", "part", "subprocess.exit"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
 	}
 }

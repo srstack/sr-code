@@ -11,7 +11,7 @@ const icon = path => `<svg viewBox="0 0 16 16" width="16" height="16" fill="none
 
 export function setupSendQueue(id, chat, model) {
   const input = document.getElementById('prompt');
-  if (!input) return { render() {}, update() {} };
+  if (!input) return { render() {}, update() {}, setPhase() {} };
   const send = document.getElementById('send');
   const stop = document.getElementById('stop-turn');
   const activity = document.getElementById('session-activity');
@@ -23,6 +23,15 @@ export function setupSendQueue(id, chat, model) {
   let posting = false, cancelling = false, streaming = false;
   let last = '';
 
+  const progress = activity.querySelector('.session-activity-running');
+  let phase = 'Waiting for agent';
+
+  function setPhase(next) {
+    phase = next;
+    const label = state.stopping || cancelling ? 'Stopping…' : phase;
+    if (progress.textContent !== label) progress.textContent = label;
+  }
+
   function render(running = streaming) {
     streaming = running;
     const busy = !!state.active || streaming;
@@ -30,7 +39,7 @@ export function setupSendQueue(id, chat, model) {
     const stopping = state.stopping || cancelling;
     const hasText = !!input.value.trim();
     activity.dataset.running = String(busy);
-    activity.querySelector('.session-activity-running').textContent = stopping ? 'Stopping…' : 'Agent working';
+    setPhase(running ? phase : 'Waiting for agent');
     stop.hidden = !busy;
     stop.disabled = !state.active || stopping;
     stop.title = state.queue.length ? 'Stop this turn and pause the queue' : 'Stop this turn';
@@ -166,5 +175,5 @@ export function setupSendQueue(id, chat, model) {
     submit();
   });
   render();
-  return { render, update };
+  return { render, update, setPhase };
 }

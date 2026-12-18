@@ -46,12 +46,23 @@ type TurnStatusPayload struct {
 	Status string `json:"status"`
 }
 
+// Only user-facing text belongs in part.delta. Reasoning streams carry a
+// phase change, with any durable thinking blocks left to the transcript.
+func TextDelta(text string) Event {
+	raw, _ := json.Marshal(PartDeltaPayload{Delta: text})
+	return Event{Type: EventPartDelta, Raw: raw}
+}
+
+func ThinkingStatus() Event {
+	return Event{Type: EventTurnStatus, Raw: json.RawMessage(`{"status":"thinking"}`)}
+}
+
 // IsControlEvent reports whether an event is an usher runtime signal rather
 // than a persisted backend transcript record suitable for an Assembler.
 func IsControlEvent(t string) bool {
 	switch t {
 	case EventProcessStarted, EventProcessExit, EventError, EventPartDelta,
-		EventTurnStatus, EventRuntime:
+		EventTurnStatus, EventRuntime, EventPart, EventTurnUser:
 		return true
 	default:
 		return false

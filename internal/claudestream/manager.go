@@ -28,7 +28,10 @@ type Result struct {
 
 // Delta is ephemeral protocol output used for live preview. Session JSONL
 // remains the canonical transcript.
-type Delta struct{ Text string }
+type Delta struct {
+	Text     string
+	Thinking bool
+}
 
 type turnRequest struct {
 	done   chan Result
@@ -236,6 +239,9 @@ func (m *Manager) handleLine(p *process, line []byte) {
 		} `json:"modelUsage"`
 		Event struct {
 			Type  string `json:"type"`
+			Block struct {
+				Type string `json:"type"`
+			} `json:"content_block"`
 			Delta struct {
 				Type string `json:"type"`
 				Text string `json:"text"`
@@ -258,11 +264,19 @@ func (m *Manager) handleLine(p *process, line []byte) {
 		if len(p.turns) == 0 && marksSpontaneousTurn(e.Type, e.Subtype, e.Event.Type) {
 			p.turns = append(p.turns, nil)
 		}
-		if len(p.turns) > 0 && p.turns[0] != nil && e.Type == "stream_event" &&
-			e.Event.Type == "content_block_delta" && e.Event.Delta.Type == "text_delta" && e.Event.Delta.Text != "" {
-			select {
-			case p.turns[0].deltas <- Delta{Text: e.Event.Delta.Text}:
-			default: // preview may drop under backpressure; JSONL truth-up repairs it
+		if len(p.turns) > 0 && p.turns[0] != nil && e.Type == "stream_event" {
+			var d Delta
+			switch {
+			case e.Event.Type == "content_block_start" && e.Event.Block.Type == "thinking":
+				d.Thinking = true
+			case e.Event.Type == "content_block_delta" && e.Event.Delta.Type == "text_delta":
+				d.Text = e.Event.Delta.Text
+			}
+			if d.Thinking || d.Text != "" {
+				select {
+				case p.turns[0].deltas <- d:
+				default: // The persisted transcript repairs dropped previews.
+				}
 			}
 		}
 		if len(p.turns) > 0 && p.turns[0] != nil && e.Message.Model != "" {

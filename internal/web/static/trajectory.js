@@ -608,7 +608,7 @@ function rowHTML(row, v) {
   const rec = row.rec;
   const turnAttr = rec.turnIndex ? ' data-turn="' + rec.turnIndex + '"' : '';
   const badge = KIND_LABELS[rec.kind];
-  const text = rec.text || (rec.durationMs ? 'Thought for ' + formatDuration(rec.durationMs) : 'Thinking…');
+  const text = rec.text || (rec.durationMs ? 'Thought for ' + formatDuration(rec.durationMs) : 'Reasoning');
   let meta = '';
   if (rec.kind === 'tool' && rec.durationMs) {
     meta += ' <span class="traj-dim">· ' + esc(formatDuration(rec.durationMs)) + '</span>';

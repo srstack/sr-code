@@ -216,7 +216,7 @@ func (r *Runtime) Send(ctx context.Context, id, prompt, cwd string) (<-chan back
 }
 
 // runTurn executes one prompt and streams display events until it ends. dsh
-// writes its own event log; deltas, tool cards, and usage are emitted live,
+// writes its own event log; answers, tool cards, and usage are emitted live,
 // and the disk transcript is the truth at turn end.
 func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh bool) <-chan backend.Event {
 	out := make(chan backend.Event, 64)
@@ -226,26 +226,8 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 	r.mu.Unlock()
 	tr := newUpdateTranslator()
 
-	updates := make(chan acp.Update, 256)
-	w.conn.SetUpdateHandler(func(u acp.Update) {
-		if u.SessionID == w.id {
-			select {
-			case updates <- u:
-			default:
-			}
-		}
-	})
-
 	go func() {
 		defer close(out)
-		defer w.conn.SetUpdateHandler(nil)
-		defer func() {
-			r.mu.Lock()
-			w.busy = false
-			w.lastUsed = time.Now()
-			r.mu.Unlock()
-		}()
-
 		emit := func(ev backend.Event) bool {
 			select {
 			case out <- ev:
@@ -254,12 +236,21 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 				return false
 			}
 		}
+		finished := false
+		defer func() {
+			r.mu.Lock()
+			w.busy = false
+			w.lastUsed = time.Now()
+			r.mu.Unlock()
+			// A queued prompt may start as soon as the exit event is read.
+			if finished {
+				emit(backend.Event{Type: backend.EventProcessExit, Raw: json.RawMessage(`{"code":0}`)})
+			}
+		}()
+
 		emitErr := func(msg string) {
 			raw, _ := json.Marshal(backend.ErrorPayload{Message: msg})
-			select {
-			case out <- backend.Event{Type: backend.EventError, Raw: raw}:
-			default:
-			}
+			emit(backend.Event{Type: backend.EventError, Raw: raw})
 		}
 
 		started, _ := json.Marshal(backend.ProcessStartedPayload{Cwd: w.cwd, Fresh: fresh})
@@ -267,33 +258,23 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 			return
 		}
 
-		promptDone := make(chan error, 1)
-		go func() {
-			_, err := w.conn.Prompt(ctx, w.id, prompt)
-			promptDone <- err
-		}()
-		for {
-			select {
-			case u := <-updates:
-				for _, ev := range tr.translate(u) {
-					if !emit(ev) {
-						return
-					}
-				}
-			case err := <-promptDone:
-				if err != nil && ctx.Err() == nil {
-					emitErr("dsh turn failed: " + err.Error())
-				}
-				exited, _ := json.Marshal(map[string]any{"code": 0})
-				emit(backend.Event{Type: backend.EventProcessExit, Raw: exited})
-				return
-			case <-ctx.Done():
-				return
-			case <-w.conn.Done():
-				emitErr("dsh acp process exited")
-				return
-			}
+		user, _ := json.Marshal(map[string]any{"role": "user", "content": prompt, "ts": time.Now().UTC()})
+		if !emit(backend.Event{Type: backend.EventTurnUser, Raw: user}) {
+			return
 		}
+
+		err := w.conn.StreamPrompt(ctx, w.id, prompt, func(u acp.Update) {
+			for _, ev := range tr.translate(u) {
+				emit(ev)
+			}
+		})
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			emitErr("dsh turn failed: " + err.Error())
+		}
+		finished = true
 	}()
 	return out
 }
@@ -311,12 +292,14 @@ func newUpdateTranslator() *updateTranslator {
 
 func (t *updateTranslator) translate(u acp.Update) []backend.Event {
 	switch u.SessionUpdate {
-	case "agent_message_chunk", "agent_thought_chunk":
-		if u.Text() == "" {
-			return nil
+	case "agent_thought_chunk":
+		return []backend.Event{backend.ThinkingStatus()}
+	case "agent_message_chunk":
+		// DSH's ACP bridge publishes one update per committed message
+		// block. Keep each answer separate across tool calls.
+		if text := u.Text(); text != "" {
+			return []backend.Event{partEvent(core.TurnPart{Type: "text", Content: text, Time: time.Now().UTC()})}
 		}
-		raw, _ := json.Marshal(backend.PartDeltaPayload{Delta: u.Text()})
-		return []backend.Event{{Type: backend.EventPartDelta, Raw: raw}}
 	case "tool_call":
 		name := u.Title
 		if name == "" {
@@ -334,6 +317,9 @@ func (t *updateTranslator) translate(u acp.Update) []backend.Event {
 		}
 		return []backend.Event{partEvent(part)}
 	case "tool_call_update":
+		if u.Status != "completed" && u.Status != "failed" {
+			return nil
+		}
 		part, ok := t.tools[u.ToolCallID]
 		if !ok {
 			part = core.TurnPart{Type: "tool", ToolName: u.Title, ToolUseID: u.ToolCallID, Time: time.Now().UTC()}
@@ -341,6 +327,7 @@ func (t *updateTranslator) translate(u acp.Update) []backend.Event {
 				part.ToolName = "tool"
 			}
 		}
+		part.DurationMs = time.Since(part.Time).Milliseconds()
 		part.Content = u.ToolOutputText()
 		part.Failed = u.Status == "failed"
 		if part.Content == "" {
@@ -363,7 +350,11 @@ func (t *updateTranslator) translate(u acp.Update) []backend.Event {
 }
 
 func partEvent(p core.TurnPart) backend.Event {
-	raw, _ := json.Marshal(map[string]any{"role": "assistant", "ts": p.Time, "part": p})
+	payload := map[string]any{"role": "assistant", "ts": p.Time, "part": p}
+	if p.ToolUseID != "" {
+		payload["tool_id"] = p.ToolUseID
+	}
+	raw, _ := json.Marshal(payload)
 	return backend.Event{Type: backend.EventPart, Raw: raw}
 }
 

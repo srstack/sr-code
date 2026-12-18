@@ -387,10 +387,12 @@ func (t *liveTurn) emitTool(id string) {
 func (t *liveTurn) feed(u acp.Update) {
 	switch u.SessionUpdate {
 	case "agent_thought_chunk":
+		t.flushText()
 		if txt := u.Text(); txt != "" {
 			t.pendingThink.WriteString(txt)
 		}
 	case "agent_message_chunk":
+		t.flushThought()
 		if txt := u.Text(); txt != "" {
 			t.pendingText.WriteString(txt)
 		}
@@ -430,18 +432,6 @@ func (t *liveTurn) feed(u acp.Update) {
 
 func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh bool) <-chan backend.Event {
 	out := make(chan backend.Event, 64)
-	stopUpdates := make(chan struct{})
-	updates := make(chan acp.Update, 256)
-	w.conn.SetUpdateHandler(func(u acp.Update) {
-		if u.SessionID == w.id {
-			select {
-			case updates <- u:
-			case <-stopUpdates:
-			case <-ctx.Done():
-			}
-		}
-	})
-
 	go func() {
 		defer close(out)
 		emit := func(ev backend.Event) bool {
@@ -454,8 +444,6 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 		}
 		finished := false
 		defer func() {
-			close(stopUpdates)
-			w.conn.SetUpdateHandler(nil)
 			r.mu.Lock()
 			w.busy = false
 			w.lastUsed = time.Now()
@@ -469,10 +457,7 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 		emitErr := func(msg string) {
 			r.logger.Warn("agy turn error", "session", w.id, "err", msg)
 			raw, _ := json.Marshal(backend.ErrorPayload{Message: msg})
-			select {
-			case out <- backend.Event{Type: backend.EventError, Raw: raw}:
-			default:
-			}
+			emit(backend.Event{Type: backend.EventError, Raw: raw})
 		}
 
 		path := logPath(r.root, w.cwd, w.id)
@@ -513,12 +498,6 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 		}
 		lt := newLiveTurn(w.id, w.cwd, w.modelRef(), emitLine)
 
-		promptDone := make(chan error, 1)
-		go func() {
-			_, err := w.conn.Prompt(ctx, w.id, prompt)
-			promptDone <- err
-		}()
-
 		var used, size int64
 		finish := func(err error) {
 			lt.flushAssistant()
@@ -545,40 +524,29 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 			finished = true
 		}
 
-		consume := func(u acp.Update) bool {
+		err := w.conn.StreamPrompt(ctx, w.id, prompt, func(u acp.Update) {
 			if u.SessionUpdate == "usage_update" && (u.Used > 0 || u.Size > 0) {
 				used, size = u.Used, u.Size
 			}
 			lt.feed(u)
-			if u.SessionUpdate == "agent_message_chunk" || u.SessionUpdate == "agent_thought_chunk" {
-				if txt := u.Text(); txt != "" {
-					raw, _ := json.Marshal(backend.PartDeltaPayload{Delta: txt})
-					return emit(backend.Event{Type: backend.EventPartDelta, Raw: raw})
+			switch u.SessionUpdate {
+			case "tool_call":
+				// Show the pending call now. Only the completed call and
+				// its result are persisted by emitTool.
+				if !lt.emitted[u.ToolCallID] && u.ToolCallID != "" {
+					raw := assistantLine(w.id, toolBlocks(u), lt.modelRef, time.Now().UTC(), "")
+					emit(backend.Event{Type: "assistant", Raw: raw})
+				}
+			case "agent_thought_chunk":
+				emit(backend.ThinkingStatus())
+			case "agent_message_chunk":
+				if text := u.Text(); text != "" {
+					emit(backend.TextDelta(text))
 				}
 			}
-			return true
-		}
-		for {
-			select {
-			case u := <-updates:
-				if !consume(u) {
-					return
-				}
-			case err := <-promptDone:
-				// ACP dispatches updates before delivering the prompt response.
-				// Some of those updates may still be queued here.
-				for range len(updates) {
-					if !consume(<-updates) {
-						return
-					}
-				}
-				if ctx.Err() == nil {
-					finish(err)
-				}
-				return
-			case <-ctx.Done():
-				return
-			}
+		})
+		if ctx.Err() == nil {
+			finish(err)
 		}
 	}()
 	return out

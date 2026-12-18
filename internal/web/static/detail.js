@@ -143,8 +143,10 @@ function applyViewMode() {
 }
 
 function trajTurns() {
-  if (liveTurn && liveTurn.parts.length) {
-    return sessionTurns.concat([{ role: 'assistant', ts: liveTurn.ts, parts: liveTurn.parts }]);
+  if (liveTurn && (liveTurn.parts.length || liveTurn.previewText)) {
+    const { parts, previewText, ts } = liveTurn;
+    return sessionTurns.concat([{ role: 'assistant', ts,
+      parts: previewText ? [...parts, { type: 'text', content: previewText }] : parts }]);
   }
   return sessionTurns;
 }
@@ -597,7 +599,7 @@ export async function showDetail(id) {
   setCurrentDraftKey('s:' + id);
   lastTranscriptSig = '';
   renderedTurns = [];
-  stopThinkTimer();
+  if (liveTurn?.previewRAF) cancelAnimationFrame(liveTurn.previewRAF);
   liveTurn = null;
   liveTurnDirty = false;
   sessionTurns = [];
@@ -628,7 +630,7 @@ export async function showDetail(id) {
   // band, no fragile second-tier sticky element.
   renderSessionSubtitle(sess);
 
-  // Transcript-only backends (dsh): rendered from disk, never sent to.
+  // Some agents can run in transcript-only mode.
   const readOnly = !!sess.read_only;
 
   if (sess.is_subagent) {
@@ -656,7 +658,7 @@ export async function showDetail(id) {
         </button>
         <div class="composer-context">
           ${readOnly ? '' : `<div id="session-activity" class="session-activity" data-running="${sess.status === 'running' || sess.status === 'awaiting_permission'}">
-            <span class="session-activity-running" role="status">Agent working</span>
+            <span class="session-activity-running" role="status">Waiting for agent</span>
             <span class="session-activity-review" role="status">Approval required</span>
           </div>`}
           <div id="session-bar" class="session-bar" hidden>
@@ -1349,7 +1351,6 @@ function openEventStream(id, chatEl, queue) {
   };
   const onIdle = () => {
     detailStreaming = false;
-    stopThinkTimer();
     queue.render(false);
     setLoadEarlierDisabled(false);
   };
@@ -1366,9 +1367,10 @@ function openEventStream(id, chatEl, queue) {
   // session flipping to running and subprocess.started being published).
   const beginTurn = () => {
     if (liveTurn) return; // already tracking a turn
-    // ACP runtimes may stream only assistant output. A promoted prompt
-    // has no local echo, so reconcile its user turn from the transcript.
-    if (!chatEl.querySelector(':scope > .chat-message.user.optimistic')) liveTurnDirty = true;
+    // DSH and Kiro keep reasoning and timestamps in the native log.
+    // Also reconcile promoted prompts with no local echo.
+    if (['dsh', 'kiro', 'kiro-legacy'].includes(chatEl.dataset.backend) ||
+        !chatEl.querySelector(':scope > .chat-message.user.optimistic')) liveTurnDirty = true;
     ensureLiveTurn();
     onRunning();
   };
@@ -1418,14 +1420,21 @@ function openEventStream(id, chatEl, queue) {
     'part': (d) => {
       if (!liveTurn) beginTurn();
       appendLivePart(d);
+      if (d?.part?.type === 'tool') {
+        queue.setPhase(liveTurn?.node.querySelector('.tool-details.running') ? 'Running tools' : 'Waiting for agent');
+      } else if (!liveTurn?.preview) {
+        queue.setPhase('Waiting for agent');
+      }
     },
     'part.delta': (d) => {
       if (!liveTurn) beginTurn();
+      if (d?.delta) queue.setPhase('Responding');
       appendLiveDelta(d);
     },
     'turn.status': (d) => {
       if (!liveTurn) beginTurn();
-      if (liveTurn && d && d.status === 'thinking') showThinking(liveTurn.node);
+      const label = { thinking: 'Thinking', retrying: 'Retrying', compacting: 'Compacting context' }[d?.status];
+      queue.setPhase(label || 'Waiting for agent');
     },
     // The canonical user prompt hit the jsonl. Adopt our optimistic echo
     // (stamp the persisted ts, commit it). No echo means the prompt came
@@ -1493,7 +1502,7 @@ function openEventStream(id, chatEl, queue) {
         // full fetch should clear it. Streamed parts stay visible above the
         // error text until then (they're canonical in the jsonl anyway).
         liveTurn.node.className = 'chat-message error optimistic';
-        stopThinking(liveTurn.node);
+        updateTurnActivity(liveTurn.node, liveTurn.parts, chatEl);
         liveTurn.node.querySelector('.role-label').textContent = 'Error';
         const div = document.createElement('div');
         div.className = 'content';
@@ -1735,32 +1744,6 @@ registerRefreshSubtitle(refreshSubtitle);
 
 // ----- live turn (streamed parts) -----
 
-let thinkTimer = null;
-function showThinking(node) {
-  const role = node.querySelector('.role');
-  if (role.querySelector('.turn-progress')) return;
-  const progress = document.createElement('span');
-  progress.className = 'turn-progress';
-  progress.textContent = 'Thinking';
-  role.append(progress);
-  stopThinkTimer();
-  const t0 = Date.now();
-  thinkTimer = setInterval(() => {
-    if (!progress.isConnected) {
-      stopThinkTimer();
-      return;
-    }
-    progress.textContent = `Thinking · ${Math.floor((Date.now() - t0) / 1000)}s`;
-  }, 1000);
-}
-function stopThinkTimer() {
-  if (thinkTimer) { clearInterval(thinkTimer); thinkTimer = null; }
-}
-function stopThinking(node) {
-  node.querySelector('.turn-progress')?.remove();
-  stopThinkTimer();
-}
-
 // ensureLiveTurn stands up the optimistic assistant bubble the streamed parts
 // render into. Parts-shaped from birth (empty parts array → role header only)
 // so it matches the structure of a committed turn.
@@ -1769,21 +1752,23 @@ function ensureLiveTurn() {
   const node = appendChatMessage({ role: 'assistant', parts: [], _live: true });
   if (!node) return null;
   node.classList.add('optimistic');
-  liveTurn = { node, parts: [], partNodes: [], ts: '', preview: null, previewText: '', previewRAF: 0, acceptDeltas: true };
-  showThinking(node);
+  liveTurn = { node, parts: [], partNodes: [], toolIDs: new Map(), ts: '', preview: null, previewText: '', previewRAF: 0 };
   return liveTurn;
 }
 
-// appendLiveDelta grows one ephemeral text block from protocol deltas. It is
-// deliberately not added to lt.parts: the complete JSONL-derived part remains
-// canonical and replaces this preview when it arrives.
+function paintPreview(lt) {
+  lt.preview.dataset.raw = lt.previewText;
+  lt.preview.innerHTML = renderMarkdown(lt.previewText);
+}
+
+// Only answer deltas enter this block. A completed reasoning item can arrive
+// from the transcript while the next answer is already streaming.
 function appendLiveDelta(d) {
-  if (!d || !d.delta) return;
+  if (!d?.delta) return;
   const lt = ensureLiveTurn();
   if (!lt) return;
-  if (!lt.acceptDeltas) return;
-  stopThinking(lt.node);
   if (!lt.preview) {
+    lt.node.querySelector('.live-action:not([open])')?.classList.remove('live-action');
     lt.preview = document.createElement('div');
     lt.preview.className = 'content stream-preview';
     lt.node.appendChild(lt.preview);
@@ -1792,94 +1777,89 @@ function appendLiveDelta(d) {
   if (lt.previewRAF) return;
   lt.previewRAF = requestAnimationFrame(() => {
     lt.previewRAF = 0;
-    if (!lt.preview) return;
     const chat = document.getElementById('chat-scroll');
     const stick = chat && isNearBottom(chat);
-    lt.preview.dataset.raw = lt.previewText;
-    lt.preview.innerHTML = renderMarkdown(lt.previewText);
+    paintPreview(lt);
+    scheduleTrajRender();
     if (stick) chat.scrollTop = chat.scrollHeight;
   });
 }
 
-// appendLivePart renders one streamed "part" SSE event into the live bubble,
-// using the same renderers committed turns use (renderToolPart / markdown) —
-// the server grouped and rendered the content, so live and canonical views
-// can't diverge. The part is also accumulated on liveTurn for the turn-end
-// promote (finalizeTurn).
+// Some agents (Kiro) only send deltas before a tool call. Keep that
+// answer in its original position and reconcile it from disk at turn end.
+function finishPreview(lt, keep) {
+  if (lt.previewRAF) cancelAnimationFrame(lt.previewRAF);
+  if (keep) {
+    if (lt.previewRAF) paintPreview(lt);
+    lt.preview.classList.remove('stream-preview');
+    lt.parts.push({ type: 'text', content: lt.previewText });
+    lt.partNodes.push(lt.preview);
+    liveTurnDirty = true;
+  } else {
+    lt.preview.remove();
+  }
+  lt.preview = null;
+  lt.previewText = '';
+  lt.previewRAF = 0;
+}
+
 function appendLivePart(d) {
-  const p = d && d.part;
+  const p = d?.part;
   if (!p) return;
   const lt = ensureLiveTurn();
   if (!lt) return;
-  // Pi emits pending tool cards before results; enrich the matching card even
-  // when parallel calls finish out of order instead of rendering a duplicate.
-  let enrichIndex = -1;
-  if (p.type === 'tool' && (p.content || p.failed)) {
-    for (let i = lt.parts.length - 1; i >= 0; i--) {
-      const prev = lt.parts[i];
-      if (prev.type === 'tool' && !prev.content && !prev.failed &&
-          prev.toolName === p.toolName && prev.toolTarget === p.toolTarget) {
-        enrichIndex = i;
-        break;
-      }
-    }
-  }
-  const enrichTool = enrichIndex >= 0;
-  if (enrichTool) lt.parts[enrichIndex] = p;
-  else lt.parts.push(p);
-  scheduleTrajRender();
-  if (!lt.ts && d.ts) lt.ts = d.ts;
   const chat = document.getElementById('chat-scroll');
   const stick = chat && isNearBottom(chat);
-  if (d.model) {
-    const roleEl = lt.node.querySelector('.role');
-    if (roleEl) roleEl.title = d.model;
-  }
-  stopThinking(lt.node);
-  if (p.type === 'thinking' && lt.preview) {
-    cancelAnimationFrame(lt.previewRAF);
-    lt.previewRAF = 0;
-    lt.preview.remove();
-    lt.preview = null;
-    lt.previewText = '';
-  }
-  if (p.type !== 'tool' && lt.preview) {
-    if (lt.previewRAF) cancelAnimationFrame(lt.previewRAF);
-    lt.previewRAF = 0;
-    lt.preview.classList.remove('stream-preview');
-    lt.preview.dataset.raw = p.content || '';
-    lt.preview.innerHTML = renderMarkdown(p.content || '');
-    lt.partNodes.push(lt.preview);
-    lt.preview = null;
-    lt.previewText = '';
-    lt.acceptDeltas = false; // discard this item's protocol tail after JSONL lands
-    if (stick) chat.scrollTop = chat.scrollHeight;
-    return;
-  }
+  if (!lt.ts && d.ts) lt.ts = d.ts;
+  if (d.model) lt.node.querySelector('.role').title = d.model;
+
+  // Parallel invocations may share the same command and finish out of order.
+  // Fall back to the label only for streams without a call identifier.
+  let index = -1;
   if (p.type === 'tool') {
-    if (lt.preview) liveTurnDirty = true;
-    lt.acceptDeltas = true; // a later assistant item starts a new preview phase
-  } else {
-    lt.acceptDeltas = false;
+    if (d.tool_id) index = lt.toolIDs.get(d.tool_id) ?? -1;
+    else if (p.content || p.failed) {
+      index = lt.parts.findIndex(prev => prev.type === 'tool' && !prev.content && !prev.failed &&
+        prev.toolName === p.toolName && prev.toolTarget === p.toolTarget);
+    }
+  }
+  let tail = '';
+  if (lt.preview && p.type === 'text') {
+    // JSONL can trail the protocol by more than one text block.
+    if (p.content && lt.previewText.startsWith(p.content)) tail = lt.previewText.slice(p.content.length);
+    finishPreview(lt, false);
+  } else if (lt.preview && p.type === 'tool' && index < 0) {
+    finishPreview(lt, true);
   }
   const tmpl = document.createElement('template');
   tmpl.innerHTML = p.type === 'tool'
     ? renderToolPart(p, true)
     : p.type === 'thinking'
-      ? renderThinkingPart(p, true)
+      ? renderThinkingPart(p)
       : renderTranscriptBody(p.content);
   const partNode = tmpl.content.firstElementChild;
-  if (enrichTool && lt.partNodes.length) {
-    const oldNode = lt.partNodes[enrichIndex];
-    if (oldNode.open && partNode.matches('details')) partNode.open = true;
-    oldNode.replaceWith(partNode);
-    lt.partNodes[enrichIndex] = partNode;
+  if (index >= 0) {
+    const old = lt.partNodes[index];
+    if (old.open && partNode.matches('details')) partNode.open = true;
+    old.replaceWith(partNode);
+    lt.partNodes[index] = partNode;
+    lt.parts[index] = p;
   } else {
-    lt.node.appendChild(partNode);
+    if (p.type === 'tool' && d.tool_id) lt.toolIDs.set(d.tool_id, lt.parts.length);
+    lt.node.insertBefore(partNode, lt.preview);
     lt.partNodes.push(partNode);
+    lt.parts.push(p);
   }
+  if (p.type !== 'thinking') {
+    lt.node.querySelector('.live-action:not([open])')?.classList.remove('live-action');
+    if (p.type === 'tool' && !lt.preview && partNode.matches('.tool-details')) {
+      partNode.classList.add('live-action');
+    }
+  }
+  if (tail) appendLiveDelta({ delta: tail });
   if (p.type === 'tool' || p.type === 'thinking') updateTurnActivity(lt.node, lt.parts, chat, true);
-  if (stick && chat) chat.scrollTop = chat.scrollHeight;
+  scheduleTrajRender();
+  if (stick) chat.scrollTop = chat.scrollHeight;
 }
 
 // finalizeTurn settles the live bubble at turn end. Clean path (the common
@@ -1894,8 +1874,9 @@ function appendLivePart(d) {
 // turn's timestamp), the next full fetch's reconcile replaces that one node
 // — promotion only has to be good enough to self-heal, not perfect.
 function finalizeTurn(id, d) {
-  if (liveTurn && liveTurn.preview) liveTurnDirty = true;
+  if (liveTurn?.preview) finishPreview(liveTurn, true);
   if (liveTurnDirty) {
+    if (liveTurn) updateTurnActivity(liveTurn.node, liveTurn.parts, liveTurn.node.parentElement);
     liveTurnDirty = false;
     lastTranscriptSig = '';
     liveTurn = null; // loadTranscript removes the optimistic node
@@ -1917,7 +1898,6 @@ function finalizeTurn(id, d) {
   const ts = (d && d.assistant_ts) || lt.ts;
   const chat = lt.node.parentElement;
   const stick = chat && isNearBottom(chat);
-  stopThinking(lt.node);
   updateMessageTs(lt.node, ts);
   lt.node.classList.remove('optimistic');
   updateTurnActivity(lt.node, lt.parts, chat);

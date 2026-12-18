@@ -364,7 +364,12 @@ func (s *Sender) claudeTurn(ctx context.Context, id, prompt, cwd, model string, 
 		backend: "claude", idKey: "session_id", id: id, cwd: cwd, fresh: fresh,
 		path: path, offset: offset, locate: func() string { return s.locateWait(ctx, id, s.t.confirm) },
 		drainWait: 3 * time.Second, tail: tail, done: done, deltas: deltas, logger: s.logger,
-		delta: func(d claudestream.Delta) (string, string, bool) { return "text", d.Text, true },
+		delta: func(d claudestream.Delta) (string, string, bool) {
+			if d.Thinking {
+				return "reasoning", "", true
+			}
+			return "text", d.Text, true
+		},
 		result: func(ctx context.Context, out chan<- StreamEvent, result claudestream.Result) {
 			if result.IsError && result.Subtype != "error_during_execution" {
 				emitError(ctx, out, "claude turn failed: "+result.Subtype)
@@ -428,18 +433,10 @@ func (s *Sender) appTurnModel(ctx context.Context, id, prompt, cwd, model string
 }
 
 func emitLiveDelta(ctx context.Context, out chan<- StreamEvent, kind, delta string) bool {
-	if delta == "" {
-		return true
-	}
-	typ, payload := backend.EventPartDelta, any(backend.PartDeltaPayload{Delta: delta})
 	if kind == "reasoning" {
-		typ, payload = backend.EventTurnStatus, backend.TurnStatusPayload{Status: "thinking"}
+		return sendEvent(ctx, out, backend.ThinkingStatus())
 	}
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return true
-	}
-	return sendEvent(ctx, out, StreamEvent{Type: typ, Raw: raw})
+	return delta == "" || sendEvent(ctx, out, backend.TextDelta(delta))
 }
 
 // drainTail lets a completed backend protocol flush the final log records into

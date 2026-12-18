@@ -648,3 +648,20 @@ func TestReasoningEffortFieldTolerated(t *testing.T) {
 		t.Fatalf("turns = %+v", turns)
 	}
 }
+
+func TestStreamingToolsPreserveMessageOrder(t *testing.T) {
+	a := NewAssembler()
+	_, parts := a.FeedLineParts([]byte(`{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"thought"},{"type":"text","text":"before"},{"type":"tool_use","id":"a","name":"Read","input":{"file_path":"p"}},{"type":"text","text":"after"}]}}`))
+	if len(parts) != 4 || parts[0].Type != "thinking" || parts[1].Content != "before" || parts[2].ToolUseID != "a" || parts[3].Content != "after" {
+		t.Fatalf("wrong order: %+v", a.cur)
+	}
+	_, parts = a.FeedLineParts([]byte(`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"b","name":"Read","input":{"file_path":"p"}},{"type":"tool_use","id":"c","name":"Read","input":{"file_path":"p"}}]}}`))
+	if len(parts) != 2 || parts[0].ToolUseID != "b" || parts[1].ToolUseID != "c" {
+		t.Fatalf("missing parallel tools: %+v", a.cur)
+	}
+	_, parts = a.FeedLineParts([]byte(`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c","content":"done"}]}}`))
+	turn := a.Flush()
+	if len(parts) != 1 || parts[0].ToolUseID != "c" || len(turn.Parts) != 6 || turn.Parts[4].Content != "" || turn.Parts[5].Content != "done" {
+		t.Fatalf("wrong pending card updated: %+v", turn)
+	}
+}

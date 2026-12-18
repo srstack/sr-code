@@ -84,8 +84,9 @@ type sendToken struct {
 	cancel                       context.CancelFunc
 	starting, interrupt, stopped chan struct{}
 	stopping, hold, finished     bool
-	restoreOnFailure             bool // unstarted queued web prompt
-	terminal                     bool // written by the stream reader before releaseSend
+	restoreOnFailure             bool   // unstarted queued web prompt
+	lastStatus                   string // deduplicate bursts of reasoning notifications
+	terminal                     bool   // written by the stream reader before releaseSend
 }
 
 // pendingSend is one send waiting in a session's FIFO queue behind an
@@ -680,6 +681,16 @@ func (r *Router) runSend(ctx context.Context, sessionID, prompt, cwd, model stri
 }
 
 func (r *Router) publishTurn(id string, tok *sendToken, asm backendpkg.Assembler, ev sender.StreamEvent, started time.Time) []*jsonl.TurnPart {
+	// Many agents emit one thought notification per token. Preserve room in
+	// the bounded broker for answer text and tool events.
+	if ev.Type == backendpkg.EventTurnStatus {
+		if status := string(ev.Raw); status == tok.lastStatus {
+			return nil
+		}
+		tok.lastStatus = string(ev.Raw)
+	} else if ev.Type != backendpkg.EventRuntime {
+		tok.lastStatus = ""
+	}
 	// The Codex rollout records an intentional interrupt as turn_aborted
 	// followed by an exit. Preserve real runtime failures.
 	if ev.Type == backendpkg.EventError && extractErrorMessage(ev.Raw) == "turn aborted before completion" {
@@ -751,6 +762,14 @@ func (r *Router) publishStream(sessionID string, asm backendpkg.Assembler, ev se
 	}
 	r.broker.Publish(broker.Event{SessionID: sessionID, Type: ev.Type, Raw: ev.Raw})
 
+	// DSH publishes committed parts directly. New-session collectors need
+	// the same reply text as backends that use an assembler.
+	if ev.Type == backendpkg.EventPart {
+		if text := partText(ev.Raw); text != "" {
+			return []*jsonl.TurnPart{{Type: "text", Content: text}}
+		}
+		return nil
+	}
 	if isControlEvent(ev.Type) {
 		return nil
 	}
@@ -779,9 +798,13 @@ func (r *Router) publishStream(sessionID string, asm backendpkg.Assembler, ev se
 		}
 	}
 	for _, part := range parts {
-		raw, mErr := json.Marshal(map[string]any{
+		payload := map[string]any{
 			"role": "assistant", "ts": lineTimestamp(ev.Raw), "model": asm.Model(), "part": part,
-		})
+		}
+		if part.ToolUseID != "" {
+			payload["tool_id"] = part.ToolUseID
+		}
+		raw, mErr := json.Marshal(payload)
 		if mErr == nil {
 			r.broker.Publish(broker.Event{SessionID: sessionID, Type: backendpkg.EventPart, Raw: raw})
 		}

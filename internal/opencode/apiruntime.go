@@ -441,6 +441,7 @@ func (t *apiTurn) handleEvent(ctx context.Context, ev sseEvent) bool {
 		ID                 string          `json:"id"`   // tool call id
 		Name               string          `json:"name"` // tool name (input.started)
 		Ordinal            int             `json:"ordinal"`
+		Delta              string          `json:"delta"`
 		Text               string          `json:"text"`  // text/reasoning ended
 		Input              json.RawMessage `json:"input"` // tool called
 		Content            []struct {
@@ -493,6 +494,11 @@ func (t *apiTurn) handleEvent(ctx context.Context, ev sseEvent) bool {
 			return false
 		}
 		return t.appendAndEmit(ctx, "user", toolResultLine(t.id, t.cwd, pp, ts))
+	case "session.reasoning.started":
+		return t.emit(ctx, backend.ThinkingStatus())
+	case "session.text.delta":
+		// Only the ended event belongs in the shadow transcript.
+		return d.Delta == "" || t.emit(ctx, backend.TextDelta(d.Delta))
 	case "session.text.ended":
 		if strings.TrimSpace(d.Text) == "" {
 			return true

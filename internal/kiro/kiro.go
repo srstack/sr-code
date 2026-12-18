@@ -259,27 +259,8 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 	w.busy = true
 	r.mu.Unlock()
 
-	// Per-turn update stream bound to this turn's channel.
-	updates := make(chan acp.Update, 256)
-	w.conn.SetUpdateHandler(func(u acp.Update) {
-		if u.SessionID == w.id {
-			select {
-			case updates <- u:
-			default:
-			}
-		}
-	})
-
 	go func() {
 		defer close(out)
-		defer func() {
-			r.mu.Lock()
-			w.busy = false
-			w.lastUsed = time.Now()
-			r.mu.Unlock()
-		}()
-		defer w.conn.SetUpdateHandler(nil)
-
 		emit := func(ev backend.Event) bool {
 			select {
 			case out <- ev:
@@ -288,13 +269,22 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 				return false
 			}
 		}
+		finished := false
+		defer func() {
+			r.mu.Lock()
+			w.busy = false
+			w.lastUsed = time.Now()
+			r.mu.Unlock()
+			// A queued prompt may start as soon as the exit event is read.
+			if finished {
+				emit(backend.Event{Type: backend.EventProcessExit, Raw: json.RawMessage(`{"code":0}`)})
+			}
+		}()
+
 		emitErr := func(msg string) {
 			r.logger.Warn("kiro turn error", "session", w.id, "err", msg)
 			raw, _ := json.Marshal(backend.ErrorPayload{Message: msg})
-			select {
-			case out <- backend.Event{Type: backend.EventError, Raw: raw}:
-			default:
-			}
+			emit(backend.Event{Type: backend.EventError, Raw: raw})
 		}
 
 		started, _ := json.Marshal(backend.ProcessStartedPayload{Cwd: w.cwd, Fresh: fresh})
@@ -312,40 +302,25 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 		}
 
 		var usagePct float64
-		promptDone := make(chan error, 1)
-		go func() {
-			_, err := w.conn.Prompt(ctx, w.id, prompt)
-			promptDone <- err
-		}()
-		for {
-			select {
-			case u := <-updates:
-				if pct := u.ContextUsagePct(); pct > 0 {
-					usagePct = pct
-				}
-				if ev := translateUpdate(w.id, u); ev != nil {
-					if !emit(*ev) {
-						return
-					}
-				}
-			case err := <-promptDone:
-				if err != nil && ctx.Err() == nil {
-					if tail := strings.TrimSpace(w.conn.StderrTail()); tail != "" {
-						r.logger.Warn("kiro acp stderr", "session", w.id, "tail", tail)
-					}
-					emitErr("kiro turn failed: " + err.Error())
-				}
-				r.emitRuntime(out, ctx, w.id, usagePct)
-				exited, _ := json.Marshal(map[string]any{"code": 0})
-				emit(backend.Event{Type: backend.EventProcessExit, Raw: exited})
-				return
-			case <-ctx.Done():
-				return
-			case <-w.conn.Done():
-				emitErr("kiro acp process exited")
-				return
+		err := w.conn.StreamPrompt(ctx, w.id, prompt, func(u acp.Update) {
+			if pct := u.ContextUsagePct(); pct > 0 {
+				usagePct = pct
 			}
+			if ev := translateUpdate(w.id, u); ev != nil {
+				emit(*ev)
+			}
+		})
+		if ctx.Err() != nil {
+			return
 		}
+		if err != nil {
+			if tail := strings.TrimSpace(w.conn.StderrTail()); tail != "" {
+				r.logger.Warn("kiro acp stderr", "session", w.id, "tail", tail)
+			}
+			emitErr("kiro turn failed: " + err.Error())
+		}
+		r.emitRuntime(out, ctx, w.id, usagePct)
+		finished = true
 	}()
 	return out
 }
@@ -375,12 +350,14 @@ func (r *Runtime) emitRuntime(out chan<- backend.Event, ctx context.Context, id 
 func translateUpdate(sessionID string, u acp.Update) *backend.Event {
 	legacy := !isV3(sessionID)
 	switch u.SessionUpdate {
-	case "agent_message_chunk", "agent_thought_chunk":
-		if u.Text() == "" {
-			return nil
+	case "agent_thought_chunk":
+		ev := backend.ThinkingStatus()
+		return &ev
+	case "agent_message_chunk":
+		if text := u.Text(); text != "" {
+			ev := backend.TextDelta(text)
+			return &ev
 		}
-		raw, _ := json.Marshal(backend.PartDeltaPayload{Delta: u.Text()})
-		return &backend.Event{Type: backend.EventPartDelta, Raw: raw}
 	case "tool_call":
 		var raw json.RawMessage
 		if legacy {

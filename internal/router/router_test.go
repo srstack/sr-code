@@ -865,3 +865,25 @@ func TestRunSendTranscriptOnlyPublishesError(t *testing.T) {
 		t.Fatal("runSend published no error event")
 	}
 }
+
+func TestThinkingBurstLeavesRoomForReplies(t *testing.T) {
+	b := broker.New()
+	r := &Router{broker: b}
+	sub, unsub := b.Subscribe("s")
+	defer unsub()
+	tok := &sendToken{}
+	asm := transcript.Codex{}.NewAssembler()
+	for range 2 {
+		for range 256 {
+			r.publishTurn("s", tok, asm, backend.ThinkingStatus(), time.Time{})
+		}
+		ev := backend.Event{Type: backend.EventPart, Raw: json.RawMessage(`{"role":"assistant","part":{"type":"text","content":"answer"}}`)}
+		parts := r.publishTurn("s", tok, asm, ev, time.Time{})
+		if len(parts) != 1 || parts[0].Content != "answer" {
+			t.Fatalf("missing collected reply %v", parts)
+		}
+		if len(sub) != 2 || (<-sub).Type != backend.EventTurnStatus || (<-sub).Type != backend.EventPart {
+			t.Fatal("expected one status followed by the committed answer")
+		}
+	}
+}

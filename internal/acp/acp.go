@@ -376,6 +376,48 @@ func (c *Conn) Prompt(ctx context.Context, sessionID, text string) (string, erro
 	return r.StopReason, nil
 }
 
+// StreamPrompt delivers updates in wire order for the worker's one active
+// prompt. The read loop handles updates synchronously before the RPC reply,
+// but the consumer can still have a backlog when Prompt returns.
+func (c *Conn) StreamPrompt(ctx context.Context, id, text string, consume func(Update)) error {
+	updates := make(chan Update, 256)
+	stop := make(chan struct{})
+	c.SetUpdateHandler(func(u Update) {
+		if u.SessionID != id {
+			return
+		}
+		select {
+		case updates <- u:
+		case <-stop:
+		case <-ctx.Done():
+		}
+	})
+	defer c.SetUpdateHandler(nil)
+	defer close(stop)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.Prompt(ctx, id, text)
+		done <- err
+	}()
+	for {
+		select {
+		case u := <-updates:
+			consume(u)
+		case err := <-done:
+			for range len(updates) {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				consume(<-updates)
+			}
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
 // Cancel interrupts the in-flight turn.
 func (c *Conn) Cancel(ctx context.Context, sessionID string) error {
 	// session/cancel is a notification; no response is expected, so write

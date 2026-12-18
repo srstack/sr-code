@@ -233,3 +233,48 @@ func TestFeedLinePartsReturnsEveryAssistantBlock(t *testing.T) {
 		t.Fatalf("canonical turn does not match live parts: %+v", turn)
 	}
 }
+
+func TestRPCProgressAndReply(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "fake-pi")
+	const script = `#!/bin/sh
+IFS= read -r line
+printf '%s\n' \
+  '{"type":"response","id":"1","command":"prompt","success":true}' \
+  '{"type":"auto_retry_start"}' '{"type":"auto_retry_end","success":true}' \
+  '{"type":"compaction_start"}' '{"type":"compaction_end"}' \
+  '{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"private"}}' \
+  '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"answer"}}' \
+  '{"type":"agent_settled"}'
+IFS= read -r line
+`
+	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	c, err := startClient(bin, dir, "", dir, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.stop()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	w := &worker{c: c, cwd: dir}
+	r := &Runtime{workers: map[string]*worker{"id": w}}
+	events, err := r.prompt(ctx, "id", w, "hello", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for ev := range events {
+		switch ev.Type {
+		case backend.EventTurnStatus, backend.EventPartDelta:
+			got = append(got, string(ev.Raw))
+		default:
+			got = append(got, ev.Type)
+		}
+	}
+	want := `subprocess.started {"status":"retrying"} {"status":"waiting"} {"status":"compacting"} {"status":"waiting"} {"status":"thinking"} {"delta":"answer"} subprocess.exit`
+	if strings.Join(got, " ") != want {
+		t.Fatalf("events=%v", got)
+	}
+}

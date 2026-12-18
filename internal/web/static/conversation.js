@@ -48,14 +48,14 @@ function summarizeActivity(parts, cwd, live) {
   const counts = {read: 0, edit: 0, command: 0, search: 0, other: 0};
   const reads = new Set();
   const files = new Map();
-  let pending, thinking = false, failed = 0;
+  let pending = 0, thinking = false, failed = 0;
   for (const p of parts) {
     if (p.type === 'thinking') thinking = true;
     if (p.type !== 'tool' || (p.toolTarget && /(^|__)show_image$/.test(p.toolName))) continue;
     const kind = toolKind(p.toolName || '');
     if (p.failed) failed++;
     if (live && !p.content && !p.failed) {
-      pending = p;
+      pending++;
       continue;
     }
     counts[kind]++;
@@ -70,11 +70,7 @@ function summarizeActivity(parts, cwd, live) {
   }
   const count = (n, noun) => `${n} ${noun}${n === 1 ? '' : 's'}`;
   const labels = [];
-  if (pending) {
-    const target = pending.toolTarget || pending.toolName || 'tool';
-    const action = {read: 'Reading', edit: 'Editing', search: 'Searching'}[toolKind(pending.toolName || '')] || 'Running';
-    labels.push(`${action} ${target.replace(/\s+/g, ' ').slice(0, 72)}`);
-  }
+  if (pending) labels.push(pending + ' running');
   if (counts.read) labels.push(reads.size === counts.read ? `Read ${count(reads.size, 'file')}` : count(counts.read, 'read'));
   if (counts.edit) {
     const name = files.size === 1 ? files.keys().next().value.split('/').pop() : '';
@@ -127,7 +123,7 @@ function renderRelatedFiles(turn, files) {
 // their own open state, including when the reader expands an in-flight turn.
 export function updateTurnActivity(turn, parts, chat, live = false) {
   if (!live) {
-    turn.querySelectorAll('.thinking-live').forEach(n => n.classList.remove('thinking-live'));
+    turn.querySelectorAll('.live-action').forEach(n => n.classList.remove('live-action'));
     for (const tool of turn.querySelectorAll('.tool-details.running')) {
       tool.classList.remove('running');
       tool.querySelector('.tool-duration')?.remove();

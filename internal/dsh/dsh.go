@@ -11,9 +11,8 @@
 // which is a replacement but is the only trace the human transcript keeps of a
 // compaction). tool/call is a log-only record used to time its tool part.
 //
-// The package is read-only by design: dsh is registered with a nil Runtime, so
-// usher never spawns or drives a dsh process. ReadTurns renders what is on
-// disk; the Assembler stub exists only to satisfy backend.Transcript.
+// When the ACP runtime is enabled it emits display events directly.
+// ReadTurns always uses the native log as the canonical transcript.
 package dsh
 
 import (
@@ -180,9 +179,7 @@ func (Transcript) ReadTurns(path string, limit int) (turns []core.Turn, total in
 	return b.finish(limit)
 }
 
-// NewAssembler returns a stub: this reader is read-only, and no dsh Runtime is
-// ever registered, so runSend never drives a live assembler. It exists only to
-// satisfy backend.Transcript.
+// DSH emits typed parts directly instead of feeding log lines to an assembler.
 func (Transcript) NewAssembler() backend.Assembler { return Assembler{} }
 
 // IsTurnComplete is always false: dsh logs are read in batch, not streamed.

@@ -437,7 +437,11 @@ func (a *Assembler) Feed(ev Event) (completed []Turn, part *TurnPart) {
 		// instead of appearing only when they finish.
 		collectToolUses(ev.Message, a.toolMap)
 		before := len(a.cur.Parts)
-		a.appendToolPlaceholders(ev.Message, ev.Timestamp)
+		for _, block := range assistantContentBlocks(ev.Message) {
+			if block.kind == "tool_use" {
+				a.appendToolPlaceholder(block.id, ev.Timestamp)
+			}
+		}
 		// Append a text part (skip tool_use/thinking-only messages).
 		if text := extractAssistantText(ev.Message); text != "" {
 			p := TurnPart{Type: "text", Content: text, Time: ev.Timestamp}
@@ -482,41 +486,16 @@ func (a *Assembler) Feed(ev Event) (completed []Turn, part *TurnPart) {
 	return nil, &p
 }
 
-// appendToolPlaceholders emits one empty tool card per tool_use block in an
-// assistant message and records card positions keyed by tool_use id, so the
-// matching tool_result replaces the card in place. Long-running tools become
-// visible at call time instead of at completion time.
-func (a *Assembler) appendToolPlaceholders(msg json.RawMessage, ts time.Time) {
-	var m struct {
-		Content json.RawMessage `json:"content"`
-	}
-	if err := json.Unmarshal(msg, &m); err != nil {
+// A tool's result replaces the pending part in its original position.
+func (a *Assembler) appendToolPlaceholder(id string, ts time.Time) {
+	if _, dup := a.pendingTool[id]; dup || id == "" {
 		return
 	}
-	var blocks []struct {
-		Type string `json:"type"`
-		ID   string `json:"id"`
-	}
-	if err := json.Unmarshal(m.Content, &blocks); err != nil {
-		return
-	}
-	for _, b := range blocks {
-		if b.Type != "tool_use" || b.ID == "" {
-			continue
-		}
-		if _, dup := a.pendingTool[b.ID]; dup {
-			continue // already has a placeholder (e.g. live event re-delivery)
-		}
-		ti := a.toolMap[b.ID]
-		a.cur.Parts = append(a.cur.Parts, TurnPart{
-			Type:       "tool",
-			ToolName:   ti.name,
-			ToolTarget: ti.target,
-			ToolUseID:  b.ID,
-			Time:       ts,
-		})
-		a.pendingTool[b.ID] = len(a.cur.Parts) - 1
-	}
+	ti := a.toolMap[id]
+	a.pendingTool[id] = len(a.cur.Parts)
+	a.cur.Parts = append(a.cur.Parts, TurnPart{
+		Type: "tool", ToolName: ti.name, ToolTarget: ti.target, ToolUseID: id, Time: ts,
+	})
 }
 
 // FeedLineParts is the multi-part entry point: one record can carry several
@@ -559,38 +538,30 @@ func (a *Assembler) FeedLineParts(raw []byte) (completed []Turn, parts []*TurnPa
 	}
 	a.cur.Touch(ev.Timestamp)
 	addUsage(a.cur, ev.Message)
-	// Empty tool cards first so running tools are visible immediately; the
-	// result replaces them in place when it lands.
+	// Preserve wire order. Publishing a tool before its preceding text
+	// would split the live preview before the matching text can replace it.
 	before := len(a.cur.Parts)
-	a.appendToolPlaceholders(ev.Message, ev.Timestamp)
+	for _, b := range blocks {
+		if b.kind == "tool_use" {
+			a.appendToolPlaceholder(b.id, ev.Timestamp)
+		} else {
+			a.cur.Parts = append(a.cur.Parts, TurnPart{Type: b.kind, Content: b.text, Time: ev.Timestamp})
+		}
+	}
 	for i := before; i < len(a.cur.Parts); i++ {
 		parts = append(parts, &a.cur.Parts[i])
-	}
-	for _, b := range blocks {
-		var p *TurnPart
-		switch b.kind {
-		case "thinking":
-			a.cur.Parts = append(a.cur.Parts, TurnPart{Type: "thinking", Content: b.text, Time: ev.Timestamp})
-			p = &a.cur.Parts[len(a.cur.Parts)-1]
-		case "text":
-			a.cur.Parts = append(a.cur.Parts, TurnPart{Type: "text", Content: b.text, Time: ev.Timestamp})
-			p = &a.cur.Parts[len(a.cur.Parts)-1]
-		}
-		if p != nil {
-			parts = append(parts, p)
-		}
 	}
 	return nil, parts
 }
 
 type contentBlock struct {
-	kind string // "thinking" | "text"
+	kind string // "thinking" | "text" | "tool_use"
 	text string
+	id   string
 }
 
 // assistantContentBlocks extracts the displayable blocks of an assistant
-// message in order. String content is one text block; array content keeps
-// thinking and text blocks, skipping tool_use (rendered via tool_result).
+// message in order. String content is one text block.
 func assistantContentBlocks(msg json.RawMessage) []contentBlock {
 	var m struct {
 		Content json.RawMessage `json:"content"`
@@ -607,6 +578,7 @@ func assistantContentBlocks(msg json.RawMessage) []contentBlock {
 	}
 	var blocks []struct {
 		Type     string `json:"type"`
+		ID       string `json:"id"`
 		Text     string `json:"text"`
 		Thinking string `json:"thinking"`
 	}
@@ -616,6 +588,8 @@ func assistantContentBlocks(msg json.RawMessage) []contentBlock {
 	var out []contentBlock
 	for _, b := range blocks {
 		switch b.Type {
+		case "tool_use":
+			out = append(out, contentBlock{kind: "tool_use", id: b.ID})
 		case "text":
 			if b.Text != "" {
 				out = append(out, contentBlock{kind: "text", text: b.Text})
