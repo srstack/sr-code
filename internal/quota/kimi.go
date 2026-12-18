@@ -2,11 +2,14 @@ package quota
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -22,9 +25,10 @@ type Kimi struct {
 	Client  *http.Client
 	TTL     time.Duration
 
-	mu       sync.Mutex
-	cached   *Snapshot
-	cachedAt time.Time
+	mu         sync.Mutex
+	cached     Snapshot
+	cacheKey   [sha256.Size]byte
+	cacheUntil time.Time
 }
 
 func NewKimi(cmd string) *Kimi { return &Kimi{Cmd: cmd} }
@@ -36,43 +40,119 @@ func (p *Kimi) ttl() time.Duration {
 	return defaultCacheTTL
 }
 
-func (p *Kimi) Quota(ctx context.Context) (Snapshot, error) {
-	p.mu.Lock()
-	if p.cached != nil && time.Since(p.cachedAt) < p.ttl() {
-		s := cloneSnapshot(*p.cached)
-		p.mu.Unlock()
-		return s, nil
-	}
-	p.mu.Unlock()
+var (
+	errKimiUnauthorized = errors.New("kimi usage HTTP 401")
+	errKimiForbidden    = errors.New("kimi usage HTTP 403")
+	errNoKimiWindows    = errors.New("kimi usage had no quota windows")
+)
 
-	s, err := p.fetch(ctx)
-	if err != nil {
+func (p *Kimi) Quota(ctx context.Context) (Snapshot, error) {
+	// Serialize cache misses so simultaneous page loads can't race CLI renewal.
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := ctx.Err(); err != nil {
 		return Snapshot{}, err
 	}
-	p.mu.Lock()
-	cp := cloneSnapshot(s)
-	p.cached = &cp
-	p.cachedAt = time.Now()
-	p.mu.Unlock()
+	home, legacy := kimiHome(p.Home)
+	token, err := kimiToken(home)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && p.cacheUntil.IsZero() {
+			return Snapshot{}, err // No managed login (e.g. API-key-only).
+		}
+		return Snapshot{Title: "Kimi Code", Note: "Run kimi login to connect your account.", UpdatedAt: time.Now()}, nil
+	}
+
+	// A newly signed-in account must never see a previous account's quota.
+	key := sha256.Sum256([]byte(token))
+	if key == p.cacheKey && time.Now().Before(p.cacheUntil) {
+		return cloneSnapshot(p.cached), nil
+	}
+	s, err := p.fetch(ctx, home, token)
+	if errors.Is(err, errKimiUnauthorized) && !legacy && p.Cmd != "" && ctx.Err() == nil {
+		p.refreshLogin(ctx, home)
+		if fresh, e := kimiToken(home); e == nil && fresh != token {
+			key = sha256.Sum256([]byte(fresh))
+			s, err = p.fetch(ctx, home, fresh)
+		}
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return Snapshot{}, ctx.Err()
+	}
+	ttl := p.ttl()
+	if err != nil {
+		ttl = min(ttl, time.Minute)
+		note := "Quota temporarily unavailable. Try again shortly."
+		switch {
+		case errors.Is(err, errKimiUnauthorized):
+			note = "Sign in again with kimi login to view quota."
+		case errors.Is(err, errKimiForbidden):
+			note = "Your account does not have access to quota details."
+		}
+		s = Snapshot{Title: "Kimi Code", Note: note, UpdatedAt: time.Now()}
+	}
+	p.cached, p.cacheKey, p.cacheUntil = cloneSnapshot(s), key, time.Now().Add(ttl)
 	return s, nil
 }
 
-type kimiCredentials struct {
-	AccessToken string `json:"access_token"`
-	ExpiresAt   int64  `json:"expires_at"`
+// Kimi Code 2.x checks its managed login on startup. Let the CLI perform
+// renewal under its own lock. Listing an empty directory starts no session
+// and sends no prompt. Discard output and only trust a changed credential.
+func (p *Kimi) refreshLogin(ctx context.Context, home string) {
+	absHome, err := filepath.Abs(home)
+	if err != nil {
+		return
+	}
+	dir, err := os.MkdirTemp("", "usher-kimi-quota-*")
+	if err != nil {
+		return
+	}
+	defer os.RemoveAll(dir)
+	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, p.Cmd, "session", "list", "--json", "--limit", "1")
+	if cmd.Err == nil && !filepath.IsAbs(cmd.Path) {
+		cmd.Path, err = filepath.Abs(cmd.Path)
+		if err != nil {
+			return
+		}
+	}
+	cmd.Dir = dir
+	cmd.Env = append(cmd.Environ(), "KIMI_CODE_HOME="+absHome, "KIMI_DISABLE_TELEMETRY=1")
+	_ = cmd.Run()
 }
 
-func kimiHome(override string) string {
+func kimiToken(home string) (string, error) {
+	raw, err := os.ReadFile(filepath.Join(home, "credentials", "kimi-code.json"))
+	if err != nil {
+		return "", err
+	}
+	var creds struct {
+		AccessToken string `json:"access_token"`
+	}
+	if err := json.Unmarshal(raw, &creds); err != nil || creds.AccessToken == "" {
+		return "", errors.New("kimi credentials unreadable")
+	}
+	return creds.AccessToken, nil
+}
+
+// Only fall back to the legacy CLI if the default Kimi Code home is absent.
+// Never start a Kimi Code 2.x CLI in a legacy credentials directory.
+func kimiHome(override string) (path string, legacy bool) {
 	if override != "" {
-		return override
+		return override, false
 	}
 	if v := strings.TrimSpace(os.Getenv("KIMI_CODE_HOME")); v != "" {
-		return v
+		return v, false
 	}
-	if home, err := os.UserHomeDir(); err == nil {
-		return filepath.Join(home, ".kimi-code")
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ".kimi-code", false
 	}
-	return ".kimi-code"
+	current := filepath.Join(home, ".kimi-code")
+	if _, err := os.Stat(current); errors.Is(err, os.ErrNotExist) {
+		return filepath.Join(home, ".kimi"), true
+	}
+	return current, false
 }
 
 func kimiBaseURL(home, override string) string {
@@ -109,60 +189,40 @@ func kimiBaseURL(home, override string) string {
 	return "https://api.kimi.com/coding/v1"
 }
 
-func (p *Kimi) fetch(ctx context.Context) (Snapshot, error) {
-	home := kimiHome(p.Home)
-	raw, err := os.ReadFile(filepath.Join(home, "credentials", "kimi-code.json"))
-	if err != nil {
-		// Older kimi-cli layouts used ~/.kimi.
-		if p.Home == "" {
-			if userHome, herr := os.UserHomeDir(); herr == nil {
-				alt := filepath.Join(userHome, ".kimi", "credentials", "kimi-code.json")
-				if b, aerr := os.ReadFile(alt); aerr == nil {
-					home = filepath.Join(userHome, ".kimi")
-					raw, err = b, nil
-				}
-			}
-		}
-	}
-	if err != nil {
-		return Snapshot{}, fmt.Errorf("kimi credentials unavailable: %w", err)
-	}
-	var creds kimiCredentials
-	if err := json.Unmarshal(raw, &creds); err != nil || creds.AccessToken == "" {
-		return Snapshot{}, fmt.Errorf("kimi credentials unreadable")
-	}
+func (p *Kimi) fetch(ctx context.Context, home, token string) (Snapshot, error) {
 	base := kimiBaseURL(home, p.BaseURL)
 	client := p.Client
 	if client == nil {
 		client = &http.Client{Timeout: 10 * time.Second}
 	}
 
-	body, err := kimiGet(ctx, client, base+"/usages", creds.AccessToken)
+	body, err := kimiGet(ctx, client, base+"/usages", token)
 	if err != nil {
 		return Snapshot{}, err
 	}
 	snap, err := parseKimiUsage(body)
-	if err == nil {
-		return snap, nil
+	if !errors.Is(err, errNoKimiWindows) {
+		return snap, err
 	}
 
 	// Free / unentitled accounts can answer {} from /usages. Still show the
 	// signed-in plan name rather than silently hiding the provider.
-	if meBody, merr := kimiGet(ctx, client, base+"/me", creds.AccessToken); merr == nil {
-		var me struct {
-			LevelName string `json:"user_level_name"`
-			Nickname  string `json:"nickname"`
-		}
-		if json.Unmarshal(meBody, &me) == nil && me.LevelName != "" {
-			return Snapshot{
-				Title:     "Kimi Code",
-				Plan:      me.LevelName,
-				Note:      "No quota data reported",
-				UpdatedAt: time.Now(),
-			}, nil
-		}
+	meBody, err := kimiGet(ctx, client, base+"/me", token)
+	if err != nil {
+		return Snapshot{}, err
 	}
-	return Snapshot{}, err
+	var me struct {
+		LevelName string `json:"user_level_name"`
+	}
+	if err := json.Unmarshal(meBody, &me); err != nil {
+		return Snapshot{}, err
+	}
+	return Snapshot{
+		Title:     "Kimi Code",
+		Plan:      me.LevelName,
+		Note:      "No quota data reported",
+		UpdatedAt: time.Now(),
+	}, nil
 }
 
 func kimiGet(ctx context.Context, client *http.Client, url, token string) ([]byte, error) {
@@ -178,21 +238,23 @@ func kimiGet(ctx context.Context, client *http.Client, url, token string) ([]byt
 		return nil, err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, err
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	case http.StatusUnauthorized:
+		return nil, errKimiUnauthorized
+	case http.StatusForbidden:
+		return nil, errKimiForbidden
+	default:
+		return nil, fmt.Errorf("kimi usage HTTP %d", resp.StatusCode)
 	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("kimi usage HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-	return body, nil
 }
 
 func parseKimiUsage(body []byte) (Snapshot, error) {
 	var doc struct {
 		Usages map[string]struct {
-			UsedRatio *float64 `json:"used_ratio"`
-			ResetTime string   `json:"reset_time"`
+			UsedRatio json.Number `json:"used_ratio"`
+			ResetTime string      `json:"reset_time"`
 		} `json:"usages"`
 	}
 	if err := json.Unmarshal(body, &doc); err != nil {
@@ -208,11 +270,12 @@ func parseKimiUsage(body []byte) (Snapshot, error) {
 	}
 	var windows []Window
 	for _, it := range order {
-		u, ok := doc.Usages[it.key]
-		if !ok || u.UsedRatio == nil {
+		u := doc.Usages[it.key]
+		ratio, err := u.UsedRatio.Float64() // Kimi accepts numbers and numeric strings.
+		if err != nil {
 			continue
 		}
-		pct := clampPercent(*u.UsedRatio * 100)
+		pct := clampPercent(ratio * 100)
 		if it.key == "limit_month_code" {
 			if _, ok := doc.Usages["limit_month_total"]; ok {
 				continue // code share of the monthly total, not a separate allowance
@@ -227,7 +290,7 @@ func parseKimiUsage(body []byte) (Snapshot, error) {
 		windows = append(windows, win)
 	}
 	if len(windows) == 0 {
-		return Snapshot{}, fmt.Errorf("kimi usage had no quota windows")
+		return Snapshot{}, errNoKimiWindows
 	}
 	return Snapshot{
 		Title:     "Kimi Code",
