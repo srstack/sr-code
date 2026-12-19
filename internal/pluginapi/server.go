@@ -63,6 +63,13 @@ func (s *Server) Run(ctx context.Context, path string) error {
 	if err != nil {
 		return fmt.Errorf("plugin socket: %w", err)
 	}
+	return s.Serve(ctx, ln)
+}
+
+// Serve accepts an already bound plugin socket so managed clients can start
+// as soon as this process owns the listener.
+func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
+	path := ln.Addr().String()
 	srv := &http.Server{
 		Handler:           s.mux(),
 		ReadHeaderTimeout: 5 * time.Second,

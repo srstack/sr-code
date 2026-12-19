@@ -88,7 +88,7 @@ dsh 和 Kimi 的可选原生网页界面分别使用端口 `7781` 和 `7783`，�
 - 如果启动时报 `no backend found`，请对照上表检查服务用户的 PATH 和会话目录。找不到较早的会话时，可以查看归档，或用 `--auto-archive-days 0` 关闭默认的七天自动归档筛选。
 - 需要后台运行时，参考 [Linux systemd 用户服务](docs/srcode.service) 或 [macOS LaunchAgent](docs/io.github.srstack.srcode.plist)，按实际环境调整程序路径、PATH 和 Agent 参数。
 - 在[主聊天](http://127.0.0.1:7777/#/chat)输入 `/help`，查看 `/list`、`/search`、`/send` 等路由命令。具体任务由目标会话处理。如需自然语言路由，请同时设置 `--agent-mode llm` 和 `--llm-model`，通过 `--llm-base-url` 和 `--llm-api-key-env` 指定兼容 OpenAI 的服务地址和密钥环境变量名。
-- 如需在聊天软件里跟进会话，请查看 `./srcode serve --help` 中的 Telegram 参数或[飞书插件文档](plugins/lark/README.md)。
+- 如需在聊天软件里跟进会话，请查看 `./srcode serve --help` 中的 Telegram 参数，或用 `make build lark` 构建主程序和飞书插件。按[飞书插件文档](plugins/lark/README.md#start-with-sr-code)配置环境变量后，插件会随 SR Code 自动启动和停止。
 - `make build` 构建 [Vue 和 TDesign 组件](frontend/)，连同[浏览器端代码](internal/web/static/)一起嵌入 Go 程序。`make check` 运行 Go 静态检查和测试。更多构建目标见 [Makefile](Makefile)。
 
 ## 项目来源与许可
