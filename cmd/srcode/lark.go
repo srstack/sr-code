@@ -85,7 +85,8 @@ func (p *larkPlugin) run(ctx context.Context, dir string, logger *slog.Logger) {
 	for ctx.Err() == nil {
 		cmd := exec.CommandContext(ctx, p.path,
 			"--app-id", p.appID, "--chat-id", p.chatID, "--allowed-user-ids", p.users,
-			"--srcode-socket", pluginapi.SocketPath(dir), "--state", filepath.Join(dir, "lark-threads.json"))
+			"--srcode-socket", pluginapi.SocketPath(dir), "--state", filepath.Join(dir, "lark-threads.json"),
+			"--config", filepath.Join(dir, "lark-config.json"))
 		cmd.Env = append(os.Environ(), "LARK_APP_SECRET="+p.secret)
 		cmd.Stderr = os.Stderr
 		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }

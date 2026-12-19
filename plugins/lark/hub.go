@@ -19,6 +19,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/nexustar/usher/internal/backend"
 	"github.com/nexustar/usher/internal/broker"
 	"github.com/nexustar/usher/internal/core"
 	"github.com/nexustar/usher/internal/hook"
@@ -30,11 +31,13 @@ import (
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 )
 
-// RouterAPI is the Router subset the hub consumes — identical to the
-// in-process Telegram hub's interface; *pluginapi.Client satisfies it over
-// the plugin socket.
+// RouterAPI is the Router subset the hub consumes; *pluginapi.Client
+// satisfies it over the plugin socket.
 type RouterAPI interface {
 	GetSession(id string) (core.Session, bool)
+	ListSessions() []core.Session
+	Backends() []string
+	Models(context.Context, string) ([]backend.Model, error)
 	StartSessionWithBackend(backend, cwd, initialMsg, model string) (string, error)
 	SubscribeAllSessions() (<-chan broker.Event, func())
 	SendToSession(id, text string) error
@@ -52,6 +55,9 @@ type Config struct {
 	// empty = any member of ChatID (the private group is the trust boundary).
 	AllowedUserIDs  []string
 	GuestDefaultCwd string
+	// TrustedWorkspaces restricts mirroring and creation to these directory
+	// trees. Nil preserves the legacy unrestricted behavior.
+	TrustedWorkspaces []string
 }
 
 // larkMaxMessage caps one text message. Lark's real limit is ~150KB of
@@ -91,20 +97,26 @@ type askEntry struct {
 // session. It is a peer frontend to the web server, consuming the Router
 // through the plugin socket; it owns no Claude processes itself.
 type Hub struct {
-	lark         larkAPI
-	router       RouterAPI
-	store        *threadStore
-	chat         string
-	appID        string
-	allowed      map[string]bool // empty = any chat member allowed
-	guestEnabled bool
-	defaultCwd   string
-	botOpenID    atomic.Value // string
+	lark              larkAPI
+	router            RouterAPI
+	store             *threadStore
+	chat              string
+	appID             string
+	allowed           map[string]bool // empty = any chat member allowed
+	guestEnabled      bool
+	defaultCwd        string
+	trustedWorkspaces []string
+	workspaceTrustMu  sync.Mutex
+	workspaceTrust    map[string]bool
+	botOpenID         atomic.Value // string
 	// mentionIDs is the whitelist in stable order, for card @-mentions.
 	mentionIDs []string
 	logger     *slog.Logger
 
 	createMu sync.Mutex // serializes lazy root-message creation (see rootFor)
+
+	createDraftsMu sync.Mutex
+	createDrafts   map[string]*createDraft
 
 	askMu         sync.Mutex
 	asks          map[string]askEntry
@@ -160,24 +172,27 @@ func NewHub(client larkAPI, router RouterAPI, cfg Config, logger *slog.Logger) (
 		defaultCwd = "/tmp"
 	}
 	return &Hub{
-		lark:          client,
-		router:        router,
-		store:         store,
-		chat:          cfg.ChatID,
-		appID:         strings.TrimSpace(cfg.AppID),
-		allowed:       allowed,
-		guestEnabled:  len(allowed) > 0,
-		defaultCwd:    defaultCwd,
-		mentionIDs:    slices.Compact(mentionIDs),
-		logger:        logger,
-		asks:          map[string]askEntry{},
-		asksBySession: map[string]string{},
-		posted:        map[string]hook.Pending{},
-		recentSent:    map[string]string{},
-		seen:          map[string]time.Time{},
-		names:         map[string]map[string]string{},
-		appNames:      map[string]string{},
-		spawn:         func(f func()) { go f() },
+		lark:              client,
+		router:            router,
+		store:             store,
+		chat:              cfg.ChatID,
+		appID:             strings.TrimSpace(cfg.AppID),
+		allowed:           allowed,
+		guestEnabled:      len(allowed) > 0,
+		defaultCwd:        defaultCwd,
+		trustedWorkspaces: slices.Clone(cfg.TrustedWorkspaces),
+		workspaceTrust:    map[string]bool{},
+		mentionIDs:        slices.Compact(mentionIDs),
+		logger:            logger,
+		createDrafts:      map[string]*createDraft{},
+		asks:              map[string]askEntry{},
+		asksBySession:     map[string]string{},
+		posted:            map[string]hook.Pending{},
+		recentSent:        map[string]string{},
+		seen:              map[string]time.Time{},
+		names:             map[string]map[string]string{},
+		appNames:          map[string]string{},
+		spawn:             func(f func()) { go f() },
 	}, nil
 }
 
@@ -261,6 +276,9 @@ func (h *Hub) dispatchLoop(ctx context.Context) error {
 			if !ok {
 				return nil
 			}
+			if !h.sessionTrusted(ev.SessionID) {
+				continue
+			}
 			ch := workers[ev.SessionID]
 			if ch == nil {
 				ch = make(chan broker.Event, sessionQueueSize)
@@ -301,6 +319,9 @@ func (h *Hub) permissionLoop(ctx context.Context) {
 		case p, ok := <-pending:
 			if !ok {
 				return
+			}
+			if !h.sessionTrusted(p.SessionID) {
+				continue
 			}
 			if !h.claimPending(p) {
 				continue // a snapshot replay of a card already posted
@@ -578,6 +599,9 @@ func (h *Hub) registerAsk(p hook.Pending) obj {
 // one on first need. The mapping is persisted so the thread is re-adopted on
 // restart.
 func (h *Hub) rootFor(ctx context.Context, sessionID string) (string, error) {
+	if !h.sessionTrusted(sessionID) {
+		return "", errors.New("session workspace is not trusted")
+	}
 	if id, ok := h.store.root(sessionID); ok {
 		return id, nil
 	}
@@ -677,6 +701,16 @@ func (h *Hub) HandleMessage(_ context.Context, event *larkim.P2MessageReceiveV1)
 	}
 	sessionID, ok := h.store.session(deref(msg.ThreadId), cmp.Or(deref(msg.RootId), deref(msg.ParentId)))
 	if !ok {
+		bot, _ := h.botOpenID.Load().(string)
+		if h.guestEnabled && bot != "" && mentionsOpenID(msg.Mentions, bot) && isCreateCommand(guestText(msg, bot)) {
+			meta := eventGuestMeta(msg)
+			owner := deref(event.Event.Sender.SenderId.OpenId)
+			h.spawn(func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				h.startCreateWizard(ctx, h.chat, meta, owner)
+			})
+		}
 		return // not (yet) bound to a session
 	}
 	h.recordThread(sessionID, deref(msg.ThreadId))
@@ -688,6 +722,9 @@ func (h *Hub) HandleMessage(_ context.Context, event *larkim.P2MessageReceiveV1)
 	h.spawn(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
+		if !h.sessionTrusted(sessionID) {
+			return
+		}
 		text = h.materializeResources(ctx, sessionID, messageID, deref(msg.MessageType), deref(msg.Content), text)
 		h.routeInbound(ctx, sessionID, messageID, text)
 	})
@@ -699,6 +736,17 @@ type guestMeta struct {
 	rootID     string
 	parentID   string
 	createTime int64
+}
+
+func eventGuestMeta(msg *larkim.EventMessage) guestMeta {
+	created, _ := strconv.ParseInt(deref(msg.CreateTime), 10, 64)
+	return guestMeta{
+		id:         deref(msg.MessageId),
+		threadID:   deref(msg.ThreadId),
+		rootID:     deref(msg.RootId),
+		parentID:   deref(msg.ParentId),
+		createTime: created,
+	}
 }
 
 func (h *Hub) handleGuest(event *larkim.P2MessageReceiveV1) {
@@ -727,22 +775,24 @@ func (h *Hub) handleGuest(event *larkim.P2MessageReceiveV1) {
 	if text == "" {
 		return
 	}
-	create, _ := strconv.ParseInt(deref(msg.CreateTime), 10, 64)
-	meta := guestMeta{
-		id:         id,
-		threadID:   deref(msg.ThreadId),
-		rootID:     deref(msg.RootId),
-		parentID:   deref(msg.ParentId),
-		createTime: create,
-	}
+	meta := eventGuestMeta(msg)
 	chat := deref(msg.ChatId)
 	sessionID, ok := h.store.session(meta.threadID, cmp.Or(meta.rootID, meta.parentID))
+	if !ok && isCreateCommand(text) {
+		owner := deref(event.Event.Sender.SenderId.OpenId)
+		h.spawn(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			h.startCreateWizard(ctx, chat, meta, owner)
+		})
+		return
+	}
 	h.spawn(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 		if ok {
 			b, gok := h.store.guestBinding(sessionID)
-			if !gok {
+			if !gok || !h.sessionTrusted(sessionID) {
 				return
 			}
 			text = h.materializeResources(ctx, sessionID, id, deref(msg.MessageType), deref(msg.Content), text)
@@ -762,6 +812,10 @@ func (h *Hub) guestCreate(ctx context.Context, chat string, msg guestMeta, text 
 	cwd, backendName, model, instruction, err := parseGuestFlags(text, h.defaultCwd)
 	if err != nil {
 		_, _ = h.lark.ReplyText(ctx, msg.id, "⚠️ "+err.Error())
+		return
+	}
+	if !h.workspaceTrusted(cwd) {
+		_, _ = h.lark.ReplyText(ctx, msg.id, "⚠️ workspace is not trusted: "+cwd)
 		return
 	}
 	var transcript []guestLine
@@ -1638,6 +1692,9 @@ func (h *Hub) HandleCardAction(ctx context.Context, event *callback.CardActionTr
 	if !ok {
 		return &callback.CardActionTriggerResponse{}
 	}
+	if v.Kind == "n" || v.Kind == "c" || v.Kind == "x" {
+		return h.handleCreateAction(event, v)
+	}
 	if !h.authorizedOperator(req, h.actionSession(v)) {
 		return toast("not authorized")
 	}
@@ -1734,6 +1791,9 @@ func (h *Hub) actionSession(v decisionValue) string {
 
 // authorizedOperator gates a card tap: right chat/thread and an allowed operator.
 func (h *Hub) authorizedOperator(req *callback.CardActionTriggerRequest, sessionID string) bool {
+	if sessionID != "" && !h.sessionTrusted(sessionID) {
+		return false
+	}
 	if req.Context == nil || req.Context.OpenChatID != h.chat {
 		if sessionID == "" {
 			return false

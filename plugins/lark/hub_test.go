@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nexustar/usher/internal/backend"
 	"github.com/nexustar/usher/internal/broker"
 	"github.com/nexustar/usher/internal/core"
 	"github.com/nexustar/usher/internal/hook"
@@ -199,6 +200,8 @@ type fakeRouter struct {
 	started    []startCall
 	startErr   error
 	uploaded   map[string]string
+	backends   []string
+	models     map[string][]backend.Model
 }
 
 type startCall struct {
@@ -216,6 +219,8 @@ func newFakeRouter() *fakeRouter {
 		pendingCh: make(chan hook.Pending, 8),
 		responses: map[string]hook.Response{},
 		uploaded:  map[string]string{},
+		backends:  []string{"claude", "codex"},
+		models:    map[string][]backend.Model{},
 	}
 }
 
@@ -224,6 +229,34 @@ func (f *fakeRouter) GetSession(id string) (core.Session, bool) {
 	defer f.mu.Unlock()
 	s, ok := f.sessions[id]
 	return s, ok
+}
+
+func (f *fakeRouter) ListSessions() []core.Session {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]core.Session, 0, len(f.sessions))
+	for _, sess := range f.sessions {
+		out = append(out, sess)
+	}
+	slices.SortFunc(out, func(a, b core.Session) int {
+		if byTime := b.LastInputAt.Compare(a.LastInputAt); byTime != 0 {
+			return byTime
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	return out
+}
+
+func (f *fakeRouter) Backends() []string {
+	return append([]string(nil), f.backends...)
+}
+
+func (f *fakeRouter) Models(_ context.Context, backendName string) ([]backend.Model, error) {
+	models, ok := f.models[backendName]
+	if !ok {
+		return nil, errors.New("no model catalog")
+	}
+	return models, nil
 }
 
 func (f *fakeRouter) SubscribeAllSessions() (<-chan broker.Event, func()) {

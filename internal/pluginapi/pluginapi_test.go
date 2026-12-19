@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nexustar/usher/internal/backend"
 	"github.com/nexustar/usher/internal/broker"
 	"github.com/nexustar/usher/internal/core"
 	"github.com/nexustar/usher/internal/hook"
@@ -29,6 +30,8 @@ type fakeRouter struct {
 	responses map[string]hook.Response
 	startErr  error
 	started   []startCall
+	backends  []string
+	models    map[string][]backend.Model
 }
 
 type startCall struct {
@@ -53,6 +56,28 @@ func (f *fakeRouter) GetSession(id string) (core.Session, bool) {
 	defer f.mu.Unlock()
 	s, ok := f.sessions[id]
 	return s, ok
+}
+
+func (f *fakeRouter) ListSessions() []core.Session {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]core.Session, 0, len(f.sessions))
+	for _, sess := range f.sessions {
+		out = append(out, sess)
+	}
+	return out
+}
+
+func (f *fakeRouter) Backends() []string {
+	return append([]string(nil), f.backends...)
+}
+
+func (f *fakeRouter) Models(_ context.Context, backendName string) ([]backend.Model, error) {
+	models, ok := f.models[backendName]
+	if !ok {
+		return nil, errors.New("no model catalog")
+	}
+	return models, nil
 }
 
 func (f *fakeRouter) SubscribeAllSessions() (<-chan broker.Event, func()) {
@@ -204,6 +229,31 @@ func TestStartSessionRoundTrip(t *testing.T) {
 
 	if _, err := c.StartSession("/nope", "hello", ""); err == nil || err.Error() != "bad cwd" {
 		t.Fatalf("StartSession error = %v", err)
+	}
+}
+
+func TestCreateOptionsRoundTrip(t *testing.T) {
+	f := newFakeRouter()
+	f.sessions["s1"] = core.Session{ID: "s1", Cwd: "/work"}
+	f.backends = []string{"claude", "codex"}
+	f.models = map[string][]backend.Model{
+		"codex": {{ID: "gpt-test", ThinkingLevels: []string{"low", "high"}, DefaultEffort: "high"}},
+	}
+	c := startServer(t, f)
+
+	sessions := c.ListSessions()
+	if len(sessions) != 1 || sessions[0].Cwd != "/work" {
+		t.Fatalf("sessions = %+v", sessions)
+	}
+	if got := c.Backends(); len(got) != 2 || got[0] != "claude" || got[1] != "codex" {
+		t.Fatalf("backends = %v", got)
+	}
+	models, err := c.Models(t.Context(), "codex")
+	if err != nil || len(models) != 1 || models[0].ID != "gpt-test" || models[0].DefaultEffort != "high" {
+		t.Fatalf("models = %+v, %v", models, err)
+	}
+	if _, err := c.Models(t.Context(), "missing"); err == nil {
+		t.Fatal("missing model catalog should fail")
 	}
 }
 

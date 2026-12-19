@@ -71,6 +71,8 @@ func run(args []string) error {
 		"path to SR Code's plugin API socket (srcode serve creates it in its data dir)")
 	statePath := fs.String("state", defaultStatePath(),
 		"session→thread map file; threads are re-adopted across restarts")
+	configPath := fs.String("config", defaultConfigPath(),
+		"JSON config with trusted_workspaces; a missing file preserves unrestricted access")
 	defaultCwd := fs.String("default-cwd", "/tmp",
 		"default cwd for Lark guest sessions")
 	cli.LegacyAlias(fs, "usher-socket", "srcode-socket")
@@ -95,6 +97,15 @@ func run(args []string) error {
 	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	trustedWorkspaces, err := loadLarkConfig(*configPath)
+	if err != nil {
+		return err
+	}
+	if trustedWorkspaces == nil {
+		logger.Warn("lark: no trusted workspace config; all workspaces allowed", "config", *configPath)
+	} else {
+		logger.Info("lark: trusted workspaces loaded", "config", *configPath, "count", len(trustedWorkspaces))
+	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
@@ -111,11 +122,12 @@ func run(args []string) error {
 	}
 
 	hub, err := NewHub(newLarkClient(*appID, secret, baseURL), router, Config{
-		AppID:           *appID,
-		ChatID:          *chatID,
-		StatePath:       *statePath,
-		AllowedUserIDs:  splitIDs(*allowedUsers),
-		GuestDefaultCwd: *defaultCwd,
+		AppID:             *appID,
+		ChatID:            *chatID,
+		StatePath:         *statePath,
+		AllowedUserIDs:    splitIDs(*allowedUsers),
+		GuestDefaultCwd:   *defaultCwd,
+		TrustedWorkspaces: trustedWorkspaces,
 	}, logger)
 	if err != nil {
 		return fmt.Errorf("init hub: %w", err)
@@ -198,4 +210,11 @@ func defaultStatePath() string {
 		return filepath.Join(dir, "lark-threads.json")
 	}
 	return "lark-threads.json"
+}
+
+func defaultConfigPath() string {
+	if dir := pluginapi.DefaultDataDir(); dir != "" {
+		return filepath.Join(dir, "lark-config.json")
+	}
+	return "lark-config.json"
 }
