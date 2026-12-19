@@ -76,12 +76,19 @@ func TestCreateWizardCanonicalSession(t *testing.T) {
 		"model": "gpt-test",
 	}))
 	reasoningJSON, _ := json.Marshal(reasoning.Card.Data)
-	if !strings.Contains(string(reasoningJSON), "gpt-test#high") || !strings.Contains(string(reasoningJSON), "multiline_text") {
+	if !strings.Contains(string(reasoningJSON), "gpt-test#high") || strings.Contains(string(reasoningJSON), "multiline_text") {
 		t.Fatalf("reasoning card = %s", reasoningJSON)
+	}
+	prompt := h.HandleCardAction(context.Background(), createAction(testChat, testUser, "om_wizard", "r", draft.ID, map[string]any{
+		"reasoning": "gpt-test#high",
+	}))
+	promptJSON, _ := json.Marshal(prompt.Card.Data)
+	if !strings.Contains(string(promptJSON), "multiline_text") {
+		t.Fatalf("prompt card = %s", promptJSON)
 	}
 
 	created := h.HandleCardAction(context.Background(), createAction(testChat, testUser, "om_wizard", "c", draft.ID, map[string]any{
-		"reasoning": "gpt-test#high", "prompt": "fix the bug",
+		"prompt": "fix the bug",
 	}))
 	if created.Card == nil || len(r.started) != 1 {
 		t.Fatalf("create response = %+v, started = %+v", created, r.started)
@@ -102,7 +109,7 @@ func TestCreateWizardCanonicalSession(t *testing.T) {
 	}
 
 	h.HandleCardAction(context.Background(), createAction(testChat, testUser, "om_wizard", "c", draft.ID, map[string]any{
-		"reasoning": "gpt-test#high", "prompt": "duplicate",
+		"prompt": "duplicate",
 	}))
 	if len(r.started) != 1 {
 		t.Fatalf("duplicate submission created another session: %+v", r.started)
@@ -125,8 +132,11 @@ func TestCreateWizardGuestSession(t *testing.T) {
 	h.HandleCardAction(context.Background(), createAction("oc_foreign", testUser, "om_guest_wizard", "m", draft.ID, map[string]any{
 		"model": "default",
 	}))
+	h.HandleCardAction(context.Background(), createAction("oc_foreign", testUser, "om_guest_wizard", "r", draft.ID, map[string]any{
+		"reasoning": "default",
+	}))
 	h.HandleCardAction(context.Background(), createAction("oc_foreign", testUser, "om_guest_wizard", "c", draft.ID, map[string]any{
-		"reasoning": "default", "prompt": "summarize this",
+		"prompt": "summarize this",
 	}))
 
 	if len(r.started) != 1 || r.started[0].model != "" || r.started[0].initial != "summarize this" {
@@ -180,7 +190,7 @@ func TestGuestFlagsRejectUntrustedWorkspace(t *testing.T) {
 }
 
 func TestCreateSubmitHasFormComponentName(t *testing.T) {
-	for _, kind := range []string{"n", "m", "c"} {
+	for _, kind := range []string{"n", "m", "r", "c"} {
 		submit := createSubmit("Submit", decisionValue{Kind: kind, ID: "draft"})
 		if submit["name"] != "submit_"+kind || submit["form_action_type"] != "submit" {
 			t.Errorf("submit %q = %+v", kind, submit)
