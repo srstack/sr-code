@@ -169,6 +169,8 @@ allowlist behavior.
   threads are re-adopted across restarts.
 - Sessions can be created in the web UI or through Lark's wizard / creation
   flags. Archive and delete stay in the web UI.
+- Sessions created through Lark use Auto approval by default, matching the
+  web UI's New session default.
 - A single-select `AskUserQuestion` shows tappable option buttons; any
   single question can also be answered by typing in the thread. Multi-question
   prompts fall back to the web UI.

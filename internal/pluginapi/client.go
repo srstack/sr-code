@@ -110,7 +110,8 @@ func (c *Client) StartSession(cwd, initialMsg, model string) (string, error) {
 }
 
 // StartSessionWithBackend asks the router to spawn a session on an explicitly
-// selected backend. Empty backend preserves model inference/default behavior.
+// selected backend with Auto approval, matching the web new-session default.
+// Empty backend preserves model inference/default behavior.
 func (c *Client) StartSessionWithBackend(backend, cwd, initialMsg, model string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), startTimeout)
 	defer cancel()
