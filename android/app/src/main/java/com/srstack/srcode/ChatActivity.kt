@@ -1,170 +1,385 @@
 package com.srstack.srcode
 
-import android.app.Activity
+import android.app.Dialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.graphics.Color
+import android.graphics.Typeface
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.Gravity
 import android.view.View
-import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
+import android.view.ViewGroup
+import android.widget.*
+import org.json.JSONObject
 
-class ChatActivity : Activity() {
-    private lateinit var store: ServerStore
+class ChatActivity : ComposerActivity() {
     private lateinit var server: ServerConfig
+    private lateinit var store: ServerStore
+    private lateinit var api: ApiClient
     private lateinit var sessionId: String
-    private lateinit var title: TextView
-    private lateinit var transcript: LinearLayout
-    private lateinit var interactions: LinearLayout
+    private lateinit var backend: String
+    private lateinit var heading: TextView
+    private lateinit var subtitle: TextView
+    private lateinit var review: TextView
     private lateinit var input: EditText
-    private lateinit var send: android.widget.Button
+    private lateinit var send: ImageView
+    private lateinit var composer: LinearLayout
+    private lateinit var list: ListView
+    private val messages = Messages()
+    private lateinit var earlier: TextView
+    private lateinit var jump: TextView
+    private var info: SessionItem? = null
+    private var conversation = Transcript(emptyList(), "", 0)
+    private var pending: PendingInteraction? = null
+    private var dialog: Dialog? = null
+    private var sending = false
+    private var responding = false
+    private var limit = 60
+    private var active = false
+    private var generation = 0
+    private var readStamp = ""
     private val handler = Handler(Looper.getMainLooper())
-    private var loading = false
-    private var transcriptHash = 0
-    private var interactionHash = 0
-    private val poller = object : Runnable {
-        override fun run() {
-            load()
-            handler.postDelayed(this, 5000)
+    private val refresh = Runnable { load() }
+
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
+        store = ServerStore(this)
+        server = store.get(intent.getStringExtra("server_id").orEmpty()) ?: return finish()
+        sessionId = intent.getStringExtra("session_id").orEmpty()
+        backend = intent.getStringExtra("backend").orEmpty()
+        api = ApiClient(server)
+        val root = vertical(14, 10)
+        root.isFocusableInTouchMode = true
+        heading = label(intent.getStringExtra("title").orEmpty().ifBlank { sessionId.take(12) }, 17f, ink, true).single()
+        subtitle = label("Connecting…", 13f, muted).single()
+        root.addView(horizontal().apply {
+            addView(iconAction(R.drawable.ic_back, "Back") { finish() })
+            space(12)
+            stretch(vertical().apply { addView(heading); space(3); addView(subtitle) })
+            space(8)
+            addView(iconAction(R.drawable.ic_more, "Session options") { options() })
+        })
+        earlier = action("Load earlier messages", false) { limit += 60; load() }
+        earlier.visibility = View.GONE
+        jump = label("↓   Latest messages", 14f, accent, true).apply {
+            gravity = Gravity.CENTER
+            minHeight = dp(40)
+            visibility = View.GONE
+            setOnClickListener { bottom() }
         }
+        list = ListView(this).apply {
+            divider = null
+            selector = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+            setPadding(0, dp(12), 0, dp(12))
+            clipToPadding = false
+            addHeaderView(vertical().apply { addView(earlier) }, null, false)
+            adapter = messages
+            setOnScrollListener(object : AbsListView.OnScrollListener {
+                override fun onScrollStateChanged(view: AbsListView, state: Int) = Unit
+                override fun onScroll(view: AbsListView, first: Int, count: Int, total: Int) {
+                    if (first + count >= total && nearBottom(view)) {
+                        jump.visibility = View.GONE
+                        acknowledge()
+                    }
+                }
+            })
+        }
+        root.stretch(list)
+        root.addView(jump)
+        review = action("", false) { pending?.let { showReview(it) } }.apply { visibility = View.GONE }
+        root.addView(review)
+        root.space(8)
+        root.addView(attachmentRow)
+        send = iconAction(R.drawable.ic_up, "Send message", true) { sendMessage() }
+        input = input("Message ${agentDisplayName(backend)}", true).apply {
+            maxLines = 5
+            setOnFocusChangeListener(null)
+            background = null
+            setPadding(dp(10), dp(12), dp(4), dp(12))
+            onChange { send.available(!sending && (it.isNotBlank() || attachment != null)) }
+            setText(state?.getString("draft").orEmpty())
+        }
+        composer = horizontal().apply {
+            background = round(paper, 24, edge)
+            setPadding(dp(6), dp(5), dp(6), dp(5))
+            addView(pick)
+            stretch(input)
+            addView(send)
+            visibility = if (intent.getBooleanExtra("read_only", false)) View.GONE else View.VISIBLE
+        }
+        root.addView(composer)
+        showScreen(root)
     }
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        store = ServerStore(this)
-        server = store.get(intent.getStringExtra("server_id").orEmpty()) ?: run {
-            finish()
-            return
-        }
-        sessionId = intent.getStringExtra("session_id").orEmpty()
-        val root = vertical()
-        title = label(sessionId.take(12), 18f)
-        root.addView(title)
-        interactions = vertical().apply { setPadding(0, 0, 0, 0) }
-        root.addView(interactions)
-        transcript = vertical().apply { setPadding(0, 0, 0, 0) }
-        val scroll = ScrollView(this).apply {
-            addView(transcript)
-        }
-        root.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-        input = input("Message", multiline = true)
-        root.addView(input)
-        send = action("Send") { sendMessage() }
-        root.addView(send)
-        setContentView(root)
+    override fun onSaveInstanceState(out: Bundle) {
+        super.onSaveInstanceState(out)
+        out.putString("draft", input.text.toString())
     }
 
     override fun onResume() {
         super.onResume()
-        handler.post(poller)
+        active = true
+        if (::api.isInitialized) load()
     }
 
     override fun onPause() {
-        handler.removeCallbacks(poller)
+        active = false
+        generation++
+        handler.removeCallbacks(refresh)
         super.onPause()
     }
 
+    private fun nearBottom(view: AbsListView): Boolean = view.childCount == 0 ||
+        (view.lastVisiblePosition == view.count - 1 && view.getChildAt(view.childCount - 1).bottom <= view.height + dp(48))
+
+    private fun bottom() {
+        jump.visibility = View.GONE
+        list.post { list.setSelection(list.count - 1) }
+    }
+
     private fun load() {
-        if (loading) return
-        loading = true
-        val api = ApiClient(server)
+        if (!active) return
+        handler.removeCallbacks(refresh)
+        val ticket = ++generation
+        val count = limit
         background({
-            val turns = api.transcript(sessionId)
-            val pending = api.interactions(sessionId)
-            turns to pending
-        }, { (turns, pending) ->
-            loading = false
-            if (turns.hashCode() != transcriptHash) {
-                transcriptHash = turns.hashCode()
-                renderTranscript(turns)
+            val next = api.transcript(sessionId, count)
+            val requests = api.interactions(sessionId)
+            val session = try { api.sessionInfo(sessionId) } catch (error: ApiException) {
+                if (error.status == 404) null else throw error
             }
-            if (pending.hashCode() != interactionHash) {
-                interactionHash = pending.hashCode()
-                renderInteractions(pending)
+            Triple(next, requests, session)
+        }, { (next, requests, session) ->
+            if (ticket != generation) return@background
+            info = session
+            subtitle.setOnClickListener(null)
+            if (session != null) {
+                backend = session.backend
+                heading.text = sessionTitle(session)
+                composer.visibility = if (session.readOnly) View.GONE else View.VISIBLE
             }
+            subtitle.text = listOfNotNull(agentDisplayName(backend), when {
+                requests.isNotEmpty() -> "Review"
+                session?.running == true -> "Running"
+                next.turns.isEmpty() -> "Waiting for messages"
+                session?.readOnly == true -> "Read only"
+                else -> session?.model?.ifBlank { "Ready" }
+            }, session?.queued?.takeIf { it > 0 }?.let { "$it queued" }).joinToString("  ·  ")
+            updateReview(requests)
+            if (conversation != next) {
+                val old = conversation
+                val follow = old.turns.isEmpty() || nearBottom(list)
+                val first = list.firstVisiblePosition
+                val offset = list.getChildAt(0)?.top ?: 0
+                conversation = next
+                earlier.visibility = if (next.total > next.turns.size) View.VISIBLE else View.GONE
+                messages.notifyDataSetChanged()
+                val inserted = old.total - old.turns.size - (next.total - next.turns.size)
+                if (follow) bottom() else {
+                    list.setSelectionFromTop((first + inserted).coerceAtLeast(0), offset - list.paddingTop)
+                    if (next.turns.lastOrNull() != old.turns.lastOrNull()) jump.visibility = View.VISIBLE
+                }
+            }
+            list.post { acknowledge() }
+            handler.postDelayed(refresh, if (session?.running == true) 2500L else 5000L)
         }, { error ->
-            loading = false
+            if (ticket != generation) return@background
+            subtitle.setText(R.string.disconnected)
+            subtitle.setOnClickListener { load() }
+            if (error is ApiException && error.status == 401) {
+                dialog?.dismiss()
+                handleApiError(error, server, store) { load() }
+            } else handler.postDelayed(refresh, 10000)
+        })
+    }
+
+    private fun acknowledge() {
+        val stamp = conversation.unreadAt
+        if (!active || stamp.isEmpty() || stamp == readStamp || !nearBottom(list) || list.childCount == 0) return
+        readStamp = stamp
+        background({ api.markRead(sessionId, stamp) }, {}, { if (readStamp == stamp) readStamp = "" })
+    }
+
+    private fun updateReview(requests: List<PendingInteraction>) {
+        val next = requests.firstOrNull()
+        if (next != pending) dialog?.dismiss()
+        pending = next
+        review.visibility = if (next == null) View.GONE else View.VISIBLE
+        if (next != null) {
+            val prompt = if (next.toolName == "AskUserQuestion") "Reply needed" else "Review  ·  ${next.toolName}"
+            review.text = if (requests.size == 1) "$prompt   ›" else "$prompt  (1 of ${requests.size})   ›"
+            review.available(!responding)
+        }
+    }
+
+    private fun showReview(item: PendingInteraction) {
+        dialog = review(item, backend) { body -> respond(item, body) }
+    }
+
+    private fun respond(item: PendingInteraction, decision: JSONObject) {
+        if (responding || item.id != pending?.id) return
+        responding = true
+        review.available(false)
+        background({ api.respond(item.id, decision) }, {
+            responding = false
+            if (pending?.id == item.id) updateReview(emptyList())
+            load()
+        }, { error ->
+            responding = false
+            review.available(true)
             handleApiError(error, server, store) { load() }
         })
     }
 
-    private fun renderTranscript(turns: List<TurnItem>) {
-        transcript.removeAllViews()
-        if (turns.isEmpty()) {
-            transcript.addView(label("No messages yet"))
-            return
-        }
-        turns.forEach { turn ->
-            val role = if (turn.role == "user") "You" else "Assistant"
-            transcript.addView(label(role, 13f))
-            if (turn.content.isNotBlank()) {
-                transcript.addView(message(turn.content))
-            }
-            turn.parts.forEach { part ->
-                val text = when {
-                    part.type == "text" -> part.content
-                    part.toolName.isNotBlank() -> listOf(
-                        part.toolName,
-                        part.toolCommand,
-                        part.toolDetail,
-                    ).filter { it.isNotBlank() }.joinToString("\n")
-                    part.content.isNotBlank() -> part.type + "\n" + part.content
-                    else -> ""
-                }
-                if (text.isNotBlank()) transcript.addView(message(text))
-            }
-        }
-    }
-
-    private fun message(value: String): TextView = label(value, 16f).apply {
-        setTextIsSelectable(true)
-        setPadding(dp(10), dp(8), dp(10), dp(8))
-    }
-
-    private fun renderInteractions(pending: List<PendingInteraction>) {
-        interactions.removeAllViews()
-        pending.forEach { item ->
-            interactions.addView(label(item.toolName, 17f))
-            if (item.toolInput.isNotBlank()) {
-                interactions.addView(message(truncated(item.toolInput, 2000)))
-            }
-            val buttons = horizontal()
-            buttons.addWeighted(action("Allow") { respond(item, allow = true, sessionScope = false) })
-            buttons.addWeighted(action("Deny") { respond(item, allow = false, sessionScope = false) })
-            if (item.allowAlways) {
-                buttons.addWeighted(action("Allow always") { respond(item, allow = true, sessionScope = true) })
-            }
-            interactions.addView(buttons)
-        }
-    }
-
-    private fun respond(item: PendingInteraction, allow: Boolean, sessionScope: Boolean) {
-        background({
-            ApiClient(server).respond(item.id, allow, sessionScope)
-        }, {
-            load()
-        }, { error ->
-            handleApiError(error, server, store) { respond(item, allow, sessionScope) }
-        })
+    override fun onAttachmentChanged() {
+        if (::input.isInitialized) send.available(!sending && (input.text.isNotBlank() || attachment != null))
     }
 
     private fun sendMessage() {
-        val text = input.text.toString().trim()
-        if (text.isEmpty()) {
-            input.error = "Message is required"
-            return
-        }
-        send.isEnabled = false
-        background({
-            ApiClient(server).send(sessionId, text)
-        }, {
-            input.text.clear()
-            send.isEnabled = true
+        val draft = input.text.toString()
+        val image = attachment
+        if (sending || (draft.isBlank() && image == null)) return
+        sending = true
+        send.available(false)
+        val after = info?.activeTurn.orEmpty()
+        background({ api.send(sessionId, draft.trim(), after, image) }, { queued ->
+            sending = false
+            if (input.text.toString() == draft) input.text.clear()
+            if (attachment === image) selectImage(null)
+            onAttachmentChanged()
+            if (queued) toast("Message queued")
+            bottom()
             load()
         }, { error ->
-            send.isEnabled = true
-            handleApiError(error, server, store) { sendMessage() }
+            sending = false
+            onAttachmentChanged()
+            handleApiError(error, server, store) { load() }
         })
+    }
+
+    private fun options() {
+        sheet("Session options") { sheet ->
+            info?.let { session ->
+                addView(label(session.cwd, 14f, muted))
+                space(12)
+                if (session.activeTurn.isNotBlank() && !session.readOnly) {
+                    addView(action("Stop current turn", false) {
+                        sheet.dismiss()
+                        background({ api.stop(sessionId, session.activeTurn) }, { load() },
+                            { handleApiError(it, server, store) { load() } })
+                    }.apply { setTextColor(color(R.color.danger)) })
+                    space(10)
+                }
+                if (!session.readOnly) {
+                    addView(action(if (session.autoApprove) "Ask before tool calls" else "Auto-approve tool calls", false) {
+                        sheet.dismiss()
+                        background({ api.autoApprove(sessionId, !session.autoApprove) }, { load() },
+                            { handleApiError(it, server, store) { load() } })
+                    })
+                    space(10)
+                }
+            }
+            addView(action("Open session in browser", false) {
+                val url = android.net.Uri.parse(server.url + "/#/s/" + android.net.Uri.encode(sessionId))
+                try {
+                    startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, url))
+                    sheet.dismiss()
+                } catch (_: android.content.ActivityNotFoundException) { toast("No browser installed") }
+            })
+            space(10)
+            addView(action("Refresh") { sheet.dismiss(); load() })
+        }
+    }
+
+    private inner class Messages : BaseAdapter() {
+        override fun getCount() = conversation.turns.size
+        override fun getItem(position: Int) = conversation.turns[position]
+        override fun getItemId(position: Int) = position.toLong()
+        override fun isEnabled(position: Int) = false
+        override fun areAllItemsEnabled() = false
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+            val turn = getItem(position)
+            val row = convertView as? LinearLayout ?: vertical(3, 9)
+            if (row.tag == turn) return row
+            row.tag = turn
+            row.removeAllViews()
+            val user = turn.role == "user"
+            if (user) {
+                val (text, files) = splitUploads(turn.content.ifEmpty { turn.parts.joinToString("\n") { it.content } })
+                val bubble = message(text, Color.WHITE).apply {
+                    background = round(BLUE, 19)
+                    setPadding(dp(16), dp(12), dp(16), dp(12))
+                    maxWidth = (resources.displayMetrics.widthPixels * .82f).toInt()
+                }
+                if (text.isNotBlank()) row.addView(bubble, LinearLayout.LayoutParams(WRAP, WRAP).apply { gravity = Gravity.END })
+                files.forEach { file ->
+                    row.space(6)
+                    val chip = if (file.image) action("View  ·  " + file.name, false) {
+                        showImage(file.name) { api.download(sessionId, file, it) }
+                    } else label(file.name, 14f, muted)
+                    row.addView(chip, LinearLayout.LayoutParams(WRAP, WRAP).apply { gravity = Gravity.END })
+                }
+                return row
+            }
+            row.addView(horizontal().apply {
+                addView(agentIcon(backend), dp(32), dp(32))
+                space(8)
+                stretch(label(agentDisplayName(backend), 15f, ink, true))
+                val text = (listOf(turn.content) + turn.parts.filter { it.type == "text" }.map { it.content })
+                    .filter { it.isNotBlank() }.joinToString("\n")
+                if (text.isNotEmpty()) addView(iconAction(R.drawable.ic_copy, "Copy reply") {
+                    getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Reply", text))
+                    toast("Reply copied")
+                }, dp(40), dp(40))
+            })
+            if (turn.content.isNotBlank()) { row.space(8); row.addView(message(turn.content)) }
+            for (part in turn.parts) {
+                row.space(10)
+                if (part.type == "tool" || part.type == "thinking" || part.toolName.isNotBlank()) {
+                    row.addView(tool(part))
+                } else row.addView(message(part.content))
+            }
+            return row
+        }
+    }
+
+    private fun message(value: String, tint: Int? = null) = label("", 16f, tint ?: ink).apply {
+        text = if (tint == null) transcriptText(value) else value
+        setLineSpacing(dp(3).toFloat(), 1f)
+        setTextIsSelectable(true)
+    }
+
+    private fun tool(part: TurnPart) = vertical(12, 12).apply {
+        background = round(paper, 14, edge)
+        val name = part.toolName.ifBlank { part.type.replaceFirstChar { it.uppercase() } }
+        val content = listOf(part.content, part.toolDetail).filter { it.isNotBlank() }.distinct().joinToString("\n")
+        val detail = label("", 13f).apply {
+            setTextIsSelectable(true)
+            typeface = Typeface.MONOSPACE
+            visibility = View.GONE
+            setPadding(0, dp(10), 0, 0)
+        }
+        val arrow = icon(R.drawable.ic_down)
+        addView(horizontal().apply {
+            addView(icon(R.drawable.ic_terminal, accent), dp(18), dp(18))
+            space(8)
+            stretch(label(name, 14f, if (part.failed) color(R.color.danger) else ink, true))
+            if (content.isNotEmpty()) addView(arrow, dp(18), dp(18))
+        })
+        if (part.toolCommand.isNotBlank()) {
+            space(7)
+            addView(label(part.toolCommand, 13f, muted).apply { typeface = Typeface.MONOSPACE })
+        }
+        if (content.isNotEmpty()) {
+            addView(detail)
+            setOnClickListener {
+                val expand = detail.visibility == View.GONE
+                if (expand && detail.text.isEmpty()) detail.text = transcriptText(content, tool = true)
+                detail.visibility = if (expand) View.VISIBLE else View.GONE
+                arrow.rotation = if (expand) 180f else 0f
+            }
+        }
     }
 }

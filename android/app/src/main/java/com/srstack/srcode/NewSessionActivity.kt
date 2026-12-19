@@ -1,165 +1,236 @@
 package com.srstack.srcode
 
-import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
 import android.view.View
-import android.widget.AdapterView
-import android.widget.ArrayAdapter
-import android.widget.EditText
-import android.widget.ScrollView
-import android.widget.Spinner
+import android.widget.*
 
-class NewSessionActivity : Activity() {
-    private data class Choice(val id: String, val label: String) {
-        override fun toString(): String = label
-    }
-
-    private lateinit var store: ServerStore
+class NewSessionActivity : ComposerActivity() {
     private lateinit var server: ServerConfig
-    private lateinit var catalog: ModelCatalog
-    private lateinit var workspace: Spinner
-    private lateinit var customWorkspace: EditText
-    private lateinit var agent: Spinner
-    private lateinit var model: Spinner
-    private lateinit var effort: Spinner
+    private lateinit var store: ServerStore
+    private lateinit var settings: LinearLayout
     private lateinit var prompt: EditText
-    private lateinit var create: android.widget.Button
-    private var workspaces = listOf<Choice>()
-    private var models = listOf<Choice>()
-    private var efforts = listOf<Choice>()
+    private lateinit var create: TextView
+    private lateinit var custom: EditText
+    private lateinit var approval: Switch
+    private lateinit var catalog: ModelCatalog
+    private var folders = emptyList<String>()
+    private var workspace = ""
+    private var backend = ""
+    private var model = "default"
+    private var effort = ""
+    private val choices get() = catalog.models[backend].orEmpty().filter { it.id != "default" }
+    private val selected get() = choices.firstOrNull { it.id == model }
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
         store = ServerStore(this)
-        server = store.get(intent.getStringExtra("server_id").orEmpty()) ?: run {
-            finish()
-            return
+        server = store.get(intent.getStringExtra("server_id").orEmpty()) ?: return finish()
+        val root = vertical(18, 12)
+        root.isFocusableInTouchMode = true
+        root.addView(bar("New session"))
+        prompt = input("Describe a task for your agent…", true).apply {
+            minLines = 4
+            maxLines = 10
+            setText(state?.getString("task"))
         }
-        val root = vertical()
-        root.addView(label("Workspace", 18f))
-        workspace = Spinner(this)
-        root.addView(workspace)
-        customWorkspace = input("Absolute path or ~/project")
-        root.addView(customWorkspace)
-        root.addView(label("Agent", 18f))
-        agent = Spinner(this)
-        root.addView(agent)
-        root.addView(label("Model", 18f))
-        model = Spinner(this)
-        root.addView(model)
-        root.addView(label("Reasoning effort", 18f))
-        effort = Spinner(this)
-        root.addView(effort)
-        root.addView(label("First task", 18f))
-        prompt = input("What should the agent do?", multiline = true)
-        root.addView(prompt)
-        create = action("Create session") { createSession() }
-        create.isEnabled = false
+        custom = input("Absolute path or ~/project").apply { setText(state?.getString("path")) }
+        approval = Switch(this).apply {
+            isChecked = state?.getBoolean("auto") ?: true
+            contentDescription = "Auto-approve tool calls"
+        }
+        settings = vertical()
+        settings.addView(label("Loading agents…", 15f, muted))
+        val content = vertical().apply {
+            space(24)
+            addView(horizontal().apply {
+                stretch(heading("What’s the task?"))
+                addView(pick)
+            })
+            space(12)
+            addView(prompt)
+            addView(attachmentRow)
+            space(20)
+            addView(settings)
+            space(12)
+            addView(horizontal().apply {
+                background = round(paper, 16, edge)
+                setPadding(dp(16), dp(15), dp(16), dp(15))
+                stretch(vertical().apply {
+                    addView(label("Auto-approve", 16f, ink, true))
+                    space(4)
+                    addView(label("Allow commands and file edits without asking.", 13f, muted))
+                })
+                space(10)
+                addView(approval)
+                setOnClickListener { approval.toggle() }
+            })
+            space(16)
+        }
+        root.stretch(ScrollView(this).apply { addView(content) })
+        create = action("Create session") { submit() }
+        create.available(false)
         root.addView(create)
-        val scroll = ScrollView(this).apply { addView(root) }
-        setContentView(scroll)
-        load()
+        showScreen(root)
+        load(state)
     }
 
-    private fun load() {
-        background({
-            val api = ApiClient(server)
-            api.models() to api.sessions()
-        }, { (modelsResult, sessions) ->
-            catalog = modelsResult
-            val paths = sessions.map { it.cwd }.filter { it.isNotBlank() }.distinct()
-            workspaces = paths.map { Choice(it, it) } + Choice(CUSTOM_WORKSPACE, "Custom path…")
-            setChoices(workspace, workspaces)
-            setChoices(agent, catalog.backends.map { Choice(it, agentDisplayName(it)) })
-            customWorkspace.visibility = if (workspaces.size == 1) View.VISIBLE else View.GONE
-            workspace.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                    customWorkspace.visibility = if (workspaces[position].id == CUSTOM_WORKSPACE) View.VISIBLE else View.GONE
-                }
-
-                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+    private fun load(state: Bundle?) {
+        val api = ApiClient(server)
+        background({ api.models() to api.sessions() }, { (data, sessions) ->
+            catalog = data
+            folders = sessions.map { it.cwd }.filter { it.isNotBlank() }.distinct()
+            workspace = state?.getString("workspace") ?: folders.firstOrNull().orEmpty()
+            if (data.backends.isEmpty()) {
+                settings.removeAllViews()
+                settings.addView(label("No agents available on this server.", 15f, muted))
+                return@background
             }
-            agent.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                    updateModels(catalog.backends[position])
-                }
-
-                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
-            }
-            model.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                    updateEfforts(models[position].id)
-                }
-
-                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
-            }
-            if (catalog.backends.isNotEmpty()) updateModels(catalog.backends[0])
-            create.isEnabled = catalog.backends.isNotEmpty()
+            val recent = getPreferences(MODE_PRIVATE).getString(server.id, null)
+            backend = (state?.getString("backend") ?: recent)?.takeIf { it in data.backends } ?: data.backends.first()
+            model = state?.getString("model")?.takeIf { id -> choices.any { it.id == id } } ?: defaultModel()
+            effort = state?.getString("effort")?.takeIf { it in selected?.efforts.orEmpty() }.orEmpty()
+            render()
+            create.available(true)
         }, { error ->
-            handleApiError(error, server, store) { load() }
+            settings.removeAllViews()
+            settings.addView(action("Retry loading agents", false) { load(state) })
+            handleApiError(error, server, store) { load(state) }
         })
     }
 
-    private fun updateModels(backend: String) {
-        val options = catalog.models[backend].orEmpty().filterNot { it.id == "default" }
-        models = listOf(Choice("default", "Default model")) + options.map { Choice(it.id, it.label) }
-        setChoices(model, models)
-        if (models.isNotEmpty()) updateEfforts(models[0].id)
+    private fun defaultModel(): String {
+        val id = catalog.defaults[backend]
+        return choices.find { it.id == id }?.id ?: if (backend == "codex") choices.firstOrNull()?.id ?: "default" else "default"
     }
 
-    private fun updateEfforts(modelId: String) {
-        val backend = catalog.backends[agent.selectedItemPosition]
-        val option = catalog.models[backend].orEmpty().firstOrNull { it.id == modelId }
-        efforts = if (option == null) {
-            listOf(Choice("default", "Agent default"))
-        } else {
-            listOf(Choice(option.id, "Model default")) + option.efforts.map {
-                Choice("${option.id}#$it", it)
+    private fun row(title: String, value: String, agent: Boolean = false, click: () -> Unit) {
+        settings.addView(horizontal().apply {
+            background = ripple(paper, 14, edge)
+            setPadding(dp(15), dp(13), dp(14), dp(13))
+            addView(label(title, 14f, muted), dp(92), WRAP)
+            if (agent) {
+                addView(agentIcon(backend), dp(30), dp(30))
+                space(6)
+            }
+            stretch(label(value, 15f, ink, true).apply {
+                if (title == "Workspace") {
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.START
+                }
+            })
+            space(6)
+            addView(icon(R.drawable.ic_next), dp(17), dp(17))
+            setOnClickListener { click() }
+        })
+        settings.space(8)
+    }
+
+    private fun render() {
+        settings.removeAllViews()
+        row("Workspace", workspace.ifBlank { "Custom path" }) {
+            choose("Workspace", folders.map { it to it } + ("" to "Custom path…"), workspace) { workspace = it }
+        }
+        if (workspace.isEmpty()) {
+            settings.addView(custom)
+            settings.space(8)
+        }
+        row("Agent", agentDisplayName(backend), true) {
+            choose("Agent", catalog.backends.map { it to agentDisplayName(it) }, backend, true) {
+                if (backend != it) {
+                    backend = it
+                    model = defaultModel()
+                    effort = ""
+                }
             }
         }
-        setChoices(effort, efforts)
-    }
-
-    private fun setChoices(spinner: Spinner, choices: List<Choice>) {
-        spinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, choices)
-    }
-
-    private fun createSession() {
-        val selectedWorkspace = workspaces[workspace.selectedItemPosition]
-        val cwd = if (selectedWorkspace.id == CUSTOM_WORKSPACE) {
-            customWorkspace.text.toString().trim()
-        } else {
-            selectedWorkspace.id
+        val planners = choices.mapNotNull { opt -> opt.planner(backend)?.let { opt.id to it } }
+        val planner = selected?.planner(backend)
+        row("Model", if (planner != null) "Orchestrator" else selected?.label ?: "Agent default") {
+            val options = mutableListOf("default" to "Agent default")
+            choices.forEach { opt ->
+                if (opt.planner(backend) == null) options.add(opt.id to opt.label)
+                else if (opt.id == planners.first().first) options.add(opt.id to "Orchestrator")
+            }
+            choose("Model", options, if (planner == null) model else planners.first().first) {
+                model = it
+                effort = ""
+            }
         }
+        if (planner != null) row("Planner", planner) {
+            choose("Planner", planners, model) { model = it; effort = "" }
+        }
+        val levels = selected?.efforts.orEmpty()
+        if (levels.isNotEmpty()) {
+            val auto = selected?.defaultEffort?.takeIf { it.isNotBlank() }?.let { "Auto ($it)" } ?: "Auto"
+            row("Reasoning", effort.ifBlank { auto }) {
+                choose("Reasoning", listOf("" to auto) + levels.map { it to it }, effort) { effort = it }
+            }
+        }
+    }
+
+    private fun choose(title: String, items: List<Pair<String, String>>, current: String,
+                       agents: Boolean = false, select: (String) -> Unit) {
+        sheet(title) { dialog ->
+            val list = vertical()
+            fun filter(text: String) {
+                list.removeAllViews()
+                items.filter { it.first.contains(text, true) || it.second.contains(text, true) || it.first.isEmpty() }
+                    .forEach { (id, name) ->
+                        list.addView(horizontal().apply {
+                            background = ripple(if (id == current) soft else paper)
+                            minimumHeight = dp(52)
+                            setPadding(dp(12), dp(10), dp(12), dp(10))
+                            if (agents) {
+                                addView(agentIcon(id), dp(32), dp(32))
+                                space(12)
+                            }
+                            stretch(label(name, 16f, if (id == current) accent else ink, true))
+                            if (id == current) addView(icon(R.drawable.ic_check, accent), dp(20), dp(20))
+                            setOnClickListener { select(id); dialog.dismiss(); render() }
+                        })
+                    }
+                if (list.childCount == 0) list.addView(label("No matches", 15f, muted))
+            }
+            if (items.size > 5 || title == "Workspace") {
+                addView(searchBox("Search ${title.lowercase()}", ::filter))
+                space(10)
+            }
+            addView(list)
+            filter("")
+        }
+    }
+
+    private fun submit() {
+        val cwd = workspace.ifEmpty { custom.text.toString().trim() }
         val task = prompt.text.toString().trim()
-        if (cwd.isEmpty()) {
-            customWorkspace.error = "Workspace is required"
-            return
-        }
-        if (task.isEmpty()) {
-            prompt.error = "First task is required"
-            return
-        }
-        create.isEnabled = false
-        val backend = catalog.backends[agent.selectedItemPosition]
-        val modelId = efforts[effort.selectedItemPosition].id
-        background({
-            ApiClient(server).createSession(cwd, task, backend, modelId)
-        }, { sessionId ->
-            startActivity(
-                Intent(this, ChatActivity::class.java)
-                    .putExtra("server_id", server.id)
-                    .putExtra("session_id", sessionId),
-            )
+        if (cwd.isBlank()) { custom.error = "Workspace is required"; return }
+        val image = attachment
+        if (task.isBlank() && image == null) { prompt.error = "First task is required"; return }
+        create.available(false)
+        val agent = backend
+        val auto = approval.isChecked
+        val modelId = if (effort.isEmpty()) model else "$model#$effort"
+        background({ ApiClient(server).createSession(cwd, task, agent, modelId, auto, image) }, { id ->
+            getPreferences(MODE_PRIVATE).edit().putString(server.id, agent).apply()
+            startActivity(Intent(this, ChatActivity::class.java).putExtra("server_id", server.id)
+                .putExtra("session_id", id).putExtra("title", task.take(80)).putExtra("backend", agent))
             finish()
         }, { error ->
-            create.isEnabled = true
-            handleApiError(error, server, store) { createSession() }
+            create.available(true)
+            handleApiError(error, server, store) { submit() }
         })
     }
 
-    private companion object {
-        const val CUSTOM_WORKSPACE = "__custom__"
+    override fun onSaveInstanceState(out: Bundle) {
+        super.onSaveInstanceState(out)
+        out.putString("task", prompt.text.toString())
+        out.putString("path", custom.text.toString())
+        out.putBoolean("auto", approval.isChecked)
+        if (backend.isEmpty()) return
+        out.putString("workspace", workspace)
+        out.putString("backend", backend)
+        out.putString("model", model)
+        out.putString("effort", effort)
     }
 }

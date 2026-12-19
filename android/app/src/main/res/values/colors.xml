@@ -1,0 +1,16 @@
+<resources>
+    <style name="Surface" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+    <color name="canvas">#F5F7FC</color>
+    <color name="nav">#1F2635</color>
+    <color name="paper">#FFFFFF</color>
+    <color name="ink">#141C30</color>
+    <color name="muted">#596881</color>
+    <color name="edge">#E0E6F1</color>
+    <color name="accent">#2856D7</color>
+    <color name="soft">#E6EEFF</color>
+    <color name="green">#077759</color>
+    <color name="amber">#9D5400</color>
+    <color name="danger">#BC2C40</color>
+</resources>

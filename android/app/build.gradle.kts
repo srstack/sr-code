@@ -1,6 +1,18 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     kotlin("android")
+}
+
+// Keep a personal endpoint out of source control and public builds.
+val localConfig = Properties().apply {
+    rootProject.file("local.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }
+}
+val defaultServer = providers.gradleProperty("srCode.defaultServer")
+    .getOrElse(localConfig.getProperty("srCode.defaultServer", "")).trim().trimEnd('/')
+require(defaultServer.isEmpty() || defaultServer.matches(Regex("https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?"))) {
+    "srCode.defaultServer must be an HTTPS origin without credentials"
 }
 
 android {
@@ -8,6 +20,7 @@ android {
     compileSdk = 35
 
     defaultConfig {
+        resValue("string", "default_server", defaultServer)
         applicationId = "com.srstack.srcode"
         minSdk = 26
         targetSdk = 35
@@ -27,16 +40,6 @@ android {
         release {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-        }
-    }
-
-    flavorDimensions += "compatibility"
-
-    productFlavors {
-        create("legacy") {
-            dimension = "compatibility"
-            minSdk = 24
-            targetSdk = 24
         }
     }
 
