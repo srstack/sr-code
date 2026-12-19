@@ -220,12 +220,7 @@ func (d *Discovery) upsert(path string) {
 					if meta.LastEventAt.After(existing.LastEventAt) {
 						existing.LastEventAt = meta.LastEventAt
 					}
-					if meta.Runtime.Model != "" {
-						existing.Runtime.Model = meta.Runtime.Model
-					}
-					if meta.Runtime.Effort != "" {
-						existing.Runtime.Effort = meta.Runtime.Effort
-					}
+					existing.Runtime.MergeModel(meta.Runtime.Model, meta.Runtime.Effort)
 					if meta.Runtime.ContextTokens > 0 {
 						existing.Runtime.ContextTokens = meta.Runtime.ContextTokens
 					}
@@ -253,12 +248,7 @@ func (d *Discovery) upsert(path string) {
 			// step_finish) carries fresher usage than a meta read taken before
 			// the turn settled, and wholesale replacement erased it.
 			protectWindow := existing.Backend == "claude" && existing.Runtime.ContextWindow > 0
-			if meta.Runtime.Model != "" {
-				existing.Runtime.Model = meta.Runtime.Model
-			}
-			if meta.Runtime.Effort != "" {
-				existing.Runtime.Effort = meta.Runtime.Effort
-			}
+			existing.Runtime.MergeModel(meta.Runtime.Model, meta.Runtime.Effort)
 			if meta.Runtime.ContextTokens > 0 {
 				existing.Runtime.ContextTokens = meta.Runtime.ContextTokens
 			}
@@ -408,12 +398,7 @@ func (d *Discovery) UpdateRuntime(id string, runtime core.SessionRuntime) bool {
 	if !ok {
 		return false
 	}
-	if runtime.Model != "" {
-		s.Runtime.Model = runtime.Model
-	}
-	if runtime.Effort != "" {
-		s.Runtime.Effort = runtime.Effort
-	}
+	s.Runtime.MergeModel(runtime.Model, runtime.Effort)
 	if runtime.ContextTokens > 0 {
 		s.Runtime.ContextTokens = runtime.ContextTokens
 	}

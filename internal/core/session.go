@@ -62,6 +62,17 @@ type SessionRuntime struct {
 	ContextWindow int64  `json:"context_window,omitempty"`
 }
 
+// MergeModel accepts partial runtime updates. A new model invalidates the
+// previous model's effort even if the new one has no effort control.
+func (r *SessionRuntime) MergeModel(model, effort string) {
+	if model != "" && r.Model != model {
+		r.Model, r.Effort = model, ""
+	}
+	if effort != "" {
+		r.Effort = effort
+	}
+}
+
 // TranscriptSearchHit is one matching turn from a transcript substring search.
 // TurnIndex is the 0-based position of the turn within the full transcript
 // (newest last), letting a caller locate the surrounding context with a

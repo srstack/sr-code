@@ -49,6 +49,8 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"configOptions":[{"id":"model",
 IFS= read -r line
 printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"configOptions":[{"id":"effortLevel","currentValue":"low"}]}}'
 IFS= read -r line
+echo '{"jsonrpc":"2.0","id":3,"result":{"configOptions":[{"id":"model","currentValue":"amazon-ergo"}]}}'
+IFS= read -r line
 `
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -63,6 +65,9 @@ IFS= read -r line
 	rt.workers[w.id] = w
 	if events, err := rt.SendWithModel(ctx, w.id, "blocked", dir, "grok-4.7#high"); err == nil || events != nil || w.busy {
 		t.Fatalf("unconfirmed effort accepted: err=%v, busy=%v", err, w.busy)
+	}
+	if err := rt.applyModel(ctx, w, "amazon-ergo#high", map[string]string{"model": "amazon-ergo"}); err == nil {
+		t.Fatal("accepted missing effortLevel confirmation")
 	}
 	if err := rt.applyModel(ctx, &worker{id: "legacy"}, "grok-4.7#low", nil); err == nil {
 		t.Fatal("legacy session accepted an effort")

@@ -102,7 +102,7 @@ func ReadSessionMeta(path string) (core.SessionMeta, error) {
 		}
 		switch e.Type {
 		case "model_change":
-			meta.Runtime.Model = modelRef(e.Provider, e.ModelID)
+			meta.Runtime.MergeModel(modelRef(e.Provider, e.ModelID), "")
 		case "thinking_level_change":
 			meta.Runtime.Effort = e.ThinkingLevel
 		}
@@ -121,7 +121,7 @@ func ReadSessionMeta(path string) (core.SessionMeta, error) {
 			meta.LastInputAt = entryTime(e, m)
 		}
 		if m.Role == "assistant" && m.Model != "" {
-			meta.Runtime.Model = modelRef(m.Provider, m.Model)
+			meta.Runtime.MergeModel(modelRef(m.Provider, m.Model), "")
 		}
 	}
 	return meta, sc.Err()

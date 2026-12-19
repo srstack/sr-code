@@ -236,3 +236,51 @@ func TestImageToolReplay(t *testing.T) {
 		}
 	}
 }
+
+func TestOrchestratorConfigAndResume(t *testing.T) {
+	const neon = "gemini-pro-orchestrator-neon"
+	const carbon = "gemini-pro-orchestrator"
+	catalog := &ModelCatalog{cached: []backend.Model{{ID: neon}, {ID: carbon}}}
+	for _, id := range []string{neon, carbon} {
+		if err := catalog.ValidateModel(t.Context(), id); err != nil {
+			t.Fatal(err)
+		}
+		if catalog.ValidateModel(t.Context(), id+"#high") == nil {
+			t.Fatalf("%s accepted ordinary effort", id)
+		}
+	}
+	for _, tc := range []struct{ raw, model, effort string }{
+		{`{"configOptions":[{"id":"model","currentValue":"gemini-pro-orchestrator"},{"id":"other","currentValue":true}],"models":{"currentModelId":"gemini-4-neon-high"}}`, carbon, ""},
+		{`{"models":{"currentModelId":"gemini-pro-orchestrator-neon"}}`, neon, ""},
+		{`{"models":{"currentModelId":"gemini-4-neon-xhigh"}}`, "gemini-4-neon", "xhigh"},
+	} {
+		if m, e := parseLoadConfig([]byte(tc.raw)); m != tc.model || e != tc.effort {
+			t.Fatalf("resume got %q %q for %s", m, e, tc.raw)
+		}
+	}
+}
+
+func TestOrchestratorRequiresConfirmedPlanner(t *testing.T) {
+	const script = `IFS= read -r request
+case "$request" in *'"value":"gemini-pro-orchestrator-neon"'*) ;; *) exit 1;; esac
+echo '{"jsonrpc":"2.0","id":1,"result":{"configOptions":[{"id":"model","currentValue":"gemini-pro-orchestrator-neon"}]}}'
+IFS= read -r request
+echo '{"jsonrpc":"2.0","id":2,"result":{"configOptions":[{"id":"mode","currentValue":"default"}]}}'
+IFS= read -r eof`
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	conn, err := acp.Start(ctx, "sh", []string{"-c", script}, dir, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	rt := NewRuntime("", dir, 1, nil, nil)
+	w := &worker{conn: conn, id: "test", model: "gemini-4-neon", effort: "high"}
+	if err := rt.applyModel(ctx, w, "gemini-pro-orchestrator-neon"); err != nil || w.modelRef() != "gemini-pro-orchestrator-neon" {
+		t.Fatalf("switch kept stale effort or failed: %q %v", w.modelRef(), err)
+	}
+	if err := rt.applyModel(ctx, w, "gemini-pro-orchestrator"); err == nil {
+		t.Fatal("accepted unconfirmed planner")
+	}
+}

@@ -191,8 +191,12 @@ func (r *Runtime) applyModel(ctx context.Context, w *worker, model string) error
 		w.model, w.effort = base, settings["thought_level"]
 	}
 	if effort != "" && effort != w.effort {
-		if _, err := w.conn.SessionSetConfigOption(ctx, w.id, "thought_level", effort); err != nil {
+		settings, err := w.conn.SessionSetConfigOption(ctx, w.id, "thought_level", effort)
+		if err != nil {
 			return fmt.Errorf("agy set effort %q: %w", effort, err)
+		}
+		if settings["model"] != "" && settings["model"] != w.model {
+			return fmt.Errorf("agy did not confirm selection %q", model)
 		}
 		w.effort = effort
 	}
@@ -537,6 +541,13 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 		}
 
 		observed, err := w.conn.StreamPrompt(ctx, w.id, prompt, func(u acp.Update) {
+			if u.SessionUpdate == "config_option_update" {
+				if model, effort := parseOptions(u.ConfigOptions); model != "" {
+					w.model, w.effort = model, effort
+					lt.modelRef = w.modelRef()
+				}
+				return
+			}
 			if u.SessionUpdate == "usage_update" && (u.Used > 0 || u.Size > 0) {
 				used, size = u.Used, u.Size
 			}

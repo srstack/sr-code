@@ -194,18 +194,11 @@ func updateClaudeRuntime(runtime *core.SessionRuntime, raw json.RawMessage) {
 	if json.Unmarshal(raw, &msg) != nil {
 		return
 	}
-	if msg.Model != "" {
-		model, variant, hasVariant := strings.Cut(msg.Model, "#")
-		if hasVariant && variant != "" {
-			runtime.Model = model
-			runtime.Effort = variant
-		} else {
-			runtime.Model = msg.Model
-		}
-	}
+	model, variant, _ := strings.Cut(msg.Model, "#")
 	if msg.Effort != "" {
-		runtime.Effort = msg.Effort
+		variant = msg.Effort
 	}
+	runtime.MergeModel(model, variant)
 	cached := msg.Usage.CacheCreation + msg.Usage.CacheRead
 	context := msg.Usage.Input + cached + msg.Usage.Output
 	if context > 0 {

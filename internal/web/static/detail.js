@@ -24,6 +24,7 @@ import { loadSidebar, parentOf, renderSidebarSessions } from './sidebar.js';
 import { shortAgentID } from './subagents.js';
 import { loadList } from './list.js';
 import { makeDropdown } from './dropdown.js';
+import { groupModelOptions } from './model-options.js';
 
 // --- detail-private state (not shared with other modules) ---
 
@@ -439,6 +440,44 @@ function defaultModelId(backend, models, defaults) {
 const acceptsCustomModel = backend => backend === 'codex' || backend === 'claude';
 const effortLabel = id => id === 'xhigh' ? 'Extra high' : id.charAt(0).toUpperCase() + id.slice(1);
 
+// Present Orchestrator as a model with a nested planner selector but
+// expose just the selected native model ID to the rest of the composer.
+function makeModelDropdown(opts, plannerRow) {
+  let planners = [];
+  const planner = makeDropdown({
+    label: 'Planner', boundary: opts.boundary, filterable: false,
+    onChange: opts.onChange,
+  });
+  (plannerRow.querySelector('.model-mount') || plannerRow).append(planner.el);
+  const model = makeDropdown({...opts, onChange() {
+    update();
+    opts.onChange(value());
+  }});
+  const active = () => planners.length > 0 && model.getValue() === planners[0].id;
+  const value = () => active() ? planner.getValue() : model.getValue();
+  function update() {
+    plannerRow.hidden = !active();
+    if (plannerRow.hidden) planner.close();
+  }
+  return {
+    el: model.el,
+    getValue: value,
+    getDisplayLabel: () => active() ? 'Orchestrator · ' + planner.getDisplayLabel() : model.getDisplayLabel(),
+    setOptions(options, backend) {
+      const grouped = groupModelOptions(backend, options);
+      planners = grouped.planners;
+      planner.setOptions(planners);
+      model.setOptions(grouped.rows);
+    },
+    setValue(id) {
+      const isPlanner = planners.some(p => p.id === id);
+      if (isPlanner) planner.setValue(id);
+      model.setValue(isPlanner ? planners[0].id : id);
+      update();
+    },
+  };
+}
+
 function setEffortOptions(dropdown, mount, entry, preferred, current = '') {
   const levels = entry?.thinking_levels || [];
   mount.hidden = !levels.length;
@@ -488,6 +527,7 @@ export function mountSessionComposer(host, { prefillCwd, focus = false } = {}) {
           <div class="start-pickers" inert>
             <div id="new-backend"></div>
             <div id="new-model"></div>
+            <div id="new-planner" hidden></div>
             <div id="new-effort" hidden></div>
           </div>
           <div class="start-actions">
@@ -497,6 +537,7 @@ export function mountSessionComposer(host, { prefillCwd, focus = false } = {}) {
             </button>
           </div>
         </div>
+        <p class="planner-note">Antigravity manages the executor and thinking levels.</p>
       </form>
       <p id="new-session-err" class="start-error" role="alert" hidden></p>
       <section class="start-recent" aria-labelledby="start-recent-title" hidden>
@@ -545,7 +586,7 @@ export function mountSessionComposer(host, { prefillCwd, focus = false } = {}) {
     setEffortOptions(effortDD, effortMount, models.find(m => m.id === modelId), saved(effortKey()));
   }
 
-  const modelDD = makeDropdown({
+  const modelDD = makeModelDropdown({
     label: 'Model',
     boundary: host,
     placeholder: 'Model',
@@ -560,7 +601,7 @@ export function mountSessionComposer(host, { prefillCwd, focus = false } = {}) {
       remember(modelKey(), id);
       renderEffort();
     },
-  });
+  }, host.querySelector('#new-planner'));
   host.querySelector('#new-model').append(modelDD.el);
 
   function renderModels() {
@@ -573,7 +614,7 @@ export function mountSessionComposer(host, { prefillCwd, focus = false } = {}) {
         .map(m => ({ id: m.id, label: m.display_name || m.id })),
     ];
     const preferred = saved(modelKey());
-    modelDD.setOptions(options);
+    modelDD.setOptions(options, backend);
     modelDD.setValue(options.some(o => o.id === preferred) ? preferred : options[0].id);
     renderEffort();
   }
@@ -710,7 +751,9 @@ function composerMarkup(sess, readOnly) {
                 <button id="model-summary" class="model-summary" type="button" title="Model and effort settings" aria-expanded="false" hidden></button>
                 <div id="settings-pop" class="settings-pop" hidden>
                   <div class="settings-row" id="settings-row-model"><span class="settings-label">model</span><span id="model-mount" class="model-mount"></span></div>
+                  <div class="settings-row" id="settings-row-planner" hidden><span class="settings-label">planner</span><span class="model-mount"></span></div>
                   <div class="settings-row" id="settings-row-effort" hidden><span class="settings-label">effort</span><span id="effort-mount" class="model-mount"></span></div>
+                  <p class="planner-note">Antigravity manages the executor and thinking levels.</p>
                 </div>
               </div>
               <div class="session-usage-wrap">
@@ -935,7 +978,7 @@ export async function showDetail(id) {
     };
     const modelKey = 'usher.sessionModel.' + id;
     const effortKey = base => 'usher.sessionEffort.' + id + '.' + base;
-    const modelDD = makeDropdown({
+    const modelDD = makeModelDropdown({
       label: 'Model',
       placeholder: 'Model',
       allowCustom: acceptsCustomModel(backend),
@@ -952,7 +995,7 @@ export async function showDetail(id) {
         renderEffort();
         updateSummary();
       },
-    });
+    }, document.getElementById('settings-row-planner'));
     const effortDD = makeDropdown({
       label: 'Thinking level',
       placeholder: 'Auto',
@@ -996,7 +1039,7 @@ export async function showDetail(id) {
       if (override && override !== restingId && !options.some(o => o.id === override)) {
         options.push({id: override, label: choices.find(m => m.id === override)?.display_name || override});
       }
-      modelDD.setOptions(options);
+      modelDD.setOptions(options, backend);
       modelDD.setValue(override === restingId ? '' : override);
       renderEffort(pendingEffort);
       updateSummary();
@@ -1021,6 +1064,9 @@ export async function showDetail(id) {
     sendModel = () => {
       if (!persist && !pending) return '';
       const base = baseId();
+      // Re-selecting the current planner while a different one is queued
+      // must send its ID explicitly, even though its dropdown ID is empty.
+      if (backend === 'agy' && pending && base && !effort()) return base;
       return effort() && base ? base + '#' + effort() : modelDD.getValue() || '';
     };
   }

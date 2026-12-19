@@ -4262,6 +4262,10 @@ pre.raw-markdown {
 .start-pickers .dropdown-item.selected { color: var(--accent); background: var(--accent-bg); }
 .start-pickers .dropdown-check { color: currentColor; }
 .start-pickers .dropdown-item-label { white-space: normal; overflow-wrap: anywhere; }
+.planner-note { display: none; margin: 0.3rem 0.5rem; color: var(--text-muted); font-size: 0.76rem; }
+.start-toolbar:has(#new-planner:not([hidden])) + .planner-note,
+#settings-row-planner:not([hidden]) ~ .planner-note { display: block; }
+#new-planner .dropdown-trigger::before { content: "Planner"; color: var(--text-faint); font-weight: 400; }
 #new-effort .dropdown-trigger::before { content: "Thinking"; color: var(--text-faint); font-weight: 400; }
 #new-effort .dropdown-value { color: var(--text); }
 .start-actions {
@@ -4331,13 +4335,13 @@ pre.raw-markdown {
   .folder-menu [role="option"] > svg + strong { grid-column: 2; }
   .folder-menu span { grid-column: 2; grid-row: 2; }
   .folder-menu span + svg { grid-column: 3; }
-  .start-toolbar:has(#new-effort:not([hidden])) {
+  .start-toolbar:has(:is(#new-effort, #new-planner):not([hidden])) {
     display: grid;
     grid-template-columns: minmax(0, max-content) minmax(0, 1fr) auto;
   }
-  .start-pickers:has(#new-effort:not([hidden])) { display: contents; }
+  .start-pickers:has(:is(#new-effort, #new-planner):not([hidden])) { display: contents; }
   #new-model { grid-column: 2 / -1; }
-  #new-effort { grid-column: 1 / 3; }
+  #new-effort, #new-planner { grid-column: 1 / 3; }
   .start-pickers .dropdown { width: fit-content; }
   #new-backend { max-width: 42cqi; }
 }

@@ -679,3 +679,16 @@ func TestParallelResultsSameRecord(t *testing.T) {
 		t.Fatalf("lost or misattributed a result: %+v", turn)
 	}
 }
+
+func TestModelSwitchClearsPreviousEffort(t *testing.T) {
+	var runtime core.SessionRuntime
+	updateClaudeRuntime(&runtime, []byte(`{"model":"gemini-4-neon#high"}`))
+	updateClaudeRuntime(&runtime, []byte(`{"model":"gemini-4-neon","usage":{"input_tokens":4}}`))
+	if runtime.Effort != "high" {
+		t.Fatal("partial usage update cleared effort")
+	}
+	updateClaudeRuntime(&runtime, []byte(`{"model":"gemini-pro-orchestrator"}`))
+	if runtime.Model != "gemini-pro-orchestrator" || runtime.Effort != "" || runtime.ContextTokens != 4 {
+		t.Fatalf("after switching to Orchestrator: %+v", runtime)
+	}
+}

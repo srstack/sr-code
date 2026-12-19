@@ -469,7 +469,9 @@ func (c *Conn) SessionSetConfigOption(ctx context.Context, id, configID, value s
 		return nil, err
 	}
 	values := configValues(raw)
-	if actual, ok := values[configID]; ok && actual != value {
+	if actual, ok := values[configID]; !ok {
+		return nil, fmt.Errorf("acp: agent did not confirm %s %q", configID, value)
+	} else if actual != value {
 		return nil, fmt.Errorf("acp: requested %s %q, agent returned %q", configID, value, actual)
 	}
 	return values, nil
