@@ -35,8 +35,8 @@ android {
     productFlavors {
         create("legacy") {
             dimension = "compatibility"
-            minSdk = 23
-            targetSdk = 23
+            minSdk = 24
+            targetSdk = 24
         }
     }
 
