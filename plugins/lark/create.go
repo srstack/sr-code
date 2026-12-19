@@ -31,6 +31,8 @@ type createDraft struct {
 	Restricted bool
 	Cwd        string
 	Backend    string
+	Model      string
+	Models     []backend.Model
 	Creating   bool
 	Updated    time.Time
 }
@@ -67,6 +69,7 @@ func (h *Hub) startCreateWizard(ctx context.Context, chat string, meta guestMeta
 		Restricted: h.trustedWorkspaces != nil,
 		Cwd:        workspaces[0],
 		Backend:    backends[0],
+		Model:      createDefaultSelection,
 		Updated:    time.Now(),
 	}
 	h.putCreateDraft(draft)
@@ -129,6 +132,24 @@ func (h *Hub) updateCreateDraft(id, cwd, backendName string) {
 	if draft, ok := h.createDrafts[id]; ok {
 		draft.Cwd = cwd
 		draft.Backend = backendName
+		draft.Updated = time.Now()
+	}
+}
+
+func (h *Hub) updateCreateDraftModels(id string, models []backend.Model) {
+	h.createDraftsMu.Lock()
+	defer h.createDraftsMu.Unlock()
+	if draft, ok := h.createDrafts[id]; ok {
+		draft.Models = models
+		draft.Updated = time.Now()
+	}
+}
+
+func (h *Hub) updateCreateDraftModel(id, model string) {
+	h.createDraftsMu.Lock()
+	defer h.createDraftsMu.Unlock()
+	if draft, ok := h.createDrafts[id]; ok {
+		draft.Model = model
 		draft.Updated = time.Now()
 	}
 }
@@ -212,6 +233,29 @@ func createFormCard(draft *createDraft, title string, elements arr) obj {
 	})
 }
 
+func agentDisplayName(name string) string {
+	switch name {
+	case "agy":
+		return "Antigravity"
+	case "claude":
+		return "Claude Code"
+	case "codex":
+		return "Codex"
+	case "dsh":
+		return "DeepSeek Harness"
+	case "kimi":
+		return "Kimi Code"
+	case "kiro":
+		return "Kiro"
+	case "opencode2":
+		return "OpenCode"
+	case "pi":
+		return "Pi"
+	default:
+		return name
+	}
+}
+
 func createWorkspaceCard(draft *createDraft, workspaces, backends []string) obj {
 	workspaceOptions := make([]createOption, 0, len(workspaces))
 	for _, workspace := range workspaces {
@@ -219,7 +263,7 @@ func createWorkspaceCard(draft *createDraft, workspaces, backends []string) obj 
 	}
 	backendOptions := make([]createOption, 0, len(backends))
 	for _, backendName := range backends {
-		backendOptions = append(backendOptions, createOption{Label: backendName, Value: backendName})
+		backendOptions = append(backendOptions, createOption{Label: agentDisplayName(backendName), Value: backendName})
 	}
 	elements := arr{
 		markdownEl("**Workspace**"),
@@ -233,11 +277,11 @@ func createWorkspaceCard(draft *createDraft, workspaces, backends []string) obj 
 		createSelect("backend", "Select an agent", draft.Backend, backendOptions),
 		createSubmit("Continue", decisionValue{Kind: "n", ID: draft.ID}),
 	)
-	return createFormCard(draft, "New session · 1/2", elements)
+	return createFormCard(draft, "New session · 1/3", elements)
 }
 
 func createModelOptions(models []backend.Model) []createOption {
-	options := []createOption{{Label: "Default model & reasoning", Value: createDefaultSelection}}
+	options := []createOption{{Label: "Default model", Value: createDefaultSelection}}
 	for _, model := range models {
 		if model.ID == "" || model.ID == createDefaultSelection || model.CurrentOnly {
 			continue
@@ -246,14 +290,7 @@ func createModelOptions(models []backend.Model) []createOption {
 		if name == "" {
 			name = model.ID
 		}
-		if len(model.ThinkingLevels) == 0 {
-			options = append(options, createOption{Label: name, Value: model.ID})
-			continue
-		}
-		options = append(options, createOption{Label: name + " · model default", Value: model.ID})
-		for _, effort := range model.ThinkingLevels {
-			options = append(options, createOption{Label: name + " · " + effort, Value: model.ID + "#" + effort})
-		}
+		options = append(options, createOption{Label: name, Value: model.ID})
 		if len(options) >= createModelOptionCap {
 			return options[:createModelOptionCap]
 		}
@@ -261,22 +298,70 @@ func createModelOptions(models []backend.Model) []createOption {
 	return options
 }
 
+func selectedModel(draft *createDraft) (backend.Model, bool) {
+	if draft.Model == createDefaultSelection {
+		return backend.Model{}, true
+	}
+	for _, model := range draft.Models {
+		if model.ID == draft.Model && !model.CurrentOnly {
+			return model, true
+		}
+	}
+	return backend.Model{}, false
+}
+
+func createReasoningOptions(draft *createDraft) []createOption {
+	model, ok := selectedModel(draft)
+	if !ok {
+		return nil
+	}
+	if draft.Model == createDefaultSelection {
+		return []createOption{{Label: "Agent default", Value: createDefaultSelection}}
+	}
+	options := []createOption{{Label: "Model default", Value: model.ID}}
+	for _, effort := range model.ThinkingLevels {
+		options = append(options, createOption{Label: effort, Value: model.ID + "#" + effort})
+	}
+	return options
+}
+
+func createModelDisplayName(draft *createDraft) string {
+	model, ok := selectedModel(draft)
+	if !ok || draft.Model == createDefaultSelection {
+		return "Default model"
+	}
+	if model.DisplayName != "" {
+		return model.DisplayName
+	}
+	return model.ID
+}
+
 func createModelCard(draft *createDraft, models []backend.Model, warning string) obj {
 	options := createModelOptions(models)
 	elements := arr{
-		textDiv("Workspace: " + draft.Cwd + " · Agent: " + draft.Backend),
+		textDiv("Workspace: " + draft.Cwd + " · Agent: " + agentDisplayName(draft.Backend)),
 	}
 	if warning != "" {
 		elements = append(elements, textDiv(warning))
 	}
 	elements = append(elements,
-		markdownEl("**Model / reasoning**"),
-		createSelect("model", "Select a model and reasoning level", createDefaultSelection, options),
+		markdownEl("**Model**"),
+		createSelect("model", "Select a model", createDefaultSelection, options),
+		createSubmit("Continue", decisionValue{Kind: "m", ID: draft.ID}),
+	)
+	return createFormCard(draft, "New session · 2/3", elements)
+}
+
+func createReasoningCard(draft *createDraft) obj {
+	options := createReasoningOptions(draft)
+	return createFormCard(draft, "New session · 3/3", arr{
+		textDiv("Workspace: " + draft.Cwd + " · Agent: " + agentDisplayName(draft.Backend) + " · Model: " + createModelDisplayName(draft)),
+		markdownEl("**Reasoning effort**"),
+		createSelect("reasoning", "Select a reasoning effort", options[0].Value, options),
 		markdownEl("**First task**"),
 		createInput("prompt", "What should the agent do?", true, true),
 		createSubmit("Create session", decisionValue{Kind: "c", ID: draft.ID}),
-	)
-	return createFormCard(draft, "New session · 2/2", elements)
+	})
 }
 
 func createLoadingCard(title, message string) obj {
@@ -325,15 +410,36 @@ func (h *Hub) handleCreateAction(event *callback.CardActionTriggerEvent, value d
 		draft.Cwd = cwd
 		draft.Backend = backendName
 		h.spawn(func() { h.showCreateModels(messageID, draft) })
-		return createCallbackResponse("loading models", createLoadingCard("New session · 2/2", "Loading models for "+backendName+"…"))
+		return createCallbackResponse("loading models", createLoadingCard("New session · 2/3", "Loading models for "+agentDisplayName(backendName)+"…"))
+	case "m":
+		selection := formString(req.Action.FormValue, "model")
+		if selection == "" {
+			return toast("model is required")
+		}
+		draft.Model = selection
+		if _, ok := selectedModel(&draft); !ok {
+			return toast("model is unavailable")
+		}
+		h.updateCreateDraftModel(value.ID, selection)
+		return createCallbackResponse("select reasoning", createReasoningCard(&draft))
 	case "c":
 		prompt := formString(req.Action.FormValue, "prompt")
 		if prompt == "" {
 			return toast("first task is required")
 		}
-		selection := formString(req.Action.FormValue, "model")
+		selection := formString(req.Action.FormValue, "reasoning")
 		if selection == "" {
-			return toast("model is required")
+			return toast("reasoning effort is required")
+		}
+		valid := false
+		for _, option := range createReasoningOptions(&draft) {
+			if option.Value == selection {
+				valid = true
+				break
+			}
+		}
+		if !valid {
+			return toast("reasoning effort is unavailable for this model")
 		}
 		draft, ok := h.claimCreateDraft(value.ID)
 		if !ok {
@@ -343,7 +449,7 @@ func (h *Hub) handleCreateAction(event *callback.CardActionTriggerEvent, value d
 			selection = ""
 		}
 		h.spawn(func() { h.finishCreateSession(messageID, draft, selection, prompt) })
-		return createCallbackResponse("creating session", createLoadingCard("Creating session", "Starting "+draft.Backend+" in "+draft.Cwd+"…"))
+		return createCallbackResponse("creating session", createLoadingCard("Creating session", "Starting "+agentDisplayName(draft.Backend)+" in "+draft.Cwd+"…"))
 	default:
 		return &callback.CardActionTriggerResponse{}
 	}
@@ -358,6 +464,8 @@ func (h *Hub) showCreateModels(messageID string, draft createDraft) {
 		h.logger.Warn("lark: load create models", "backend", draft.Backend, "err", err)
 		warning = "Model catalog unavailable. Only the server default is available."
 	}
+	h.updateCreateDraftModels(draft.ID, models)
+	draft.Models = models
 	if messageID != "" && h.hasCreateDraft(draft.ID) {
 		if err := h.lark.UpdateCard(ctx, messageID, cardJSON(createModelCard(&draft, models, warning))); err != nil {
 			h.logger.Warn("lark: update create models", "err", err)
@@ -416,7 +524,7 @@ func (h *Hub) finishCreateSession(messageID string, draft createDraft, model, pr
 	if modelLabel == "" {
 		modelLabel = "default"
 	}
-	summary := fmt.Sprintf("Session %s · %s · %s · %s", imutil.ShortID(sessionID), draft.Backend, draft.Cwd, modelLabel)
+	summary := fmt.Sprintf("Session %s · %s · %s · %s", imutil.ShortID(sessionID), agentDisplayName(draft.Backend), draft.Cwd, modelLabel)
 	if messageID != "" {
 		if err := h.lark.UpdateCard(ctx, messageID, cardJSON(createResultCard("Session created", summary))); err != nil {
 			h.logger.Warn("lark: finish create card", "session", sessionID, "err", err)

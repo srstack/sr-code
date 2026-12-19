@@ -1692,7 +1692,7 @@ func (h *Hub) HandleCardAction(ctx context.Context, event *callback.CardActionTr
 	if !ok {
 		return &callback.CardActionTriggerResponse{}
 	}
-	if v.Kind == "n" || v.Kind == "c" || v.Kind == "x" {
+	if v.Kind == "n" || v.Kind == "m" || v.Kind == "c" || v.Kind == "x" {
 		return h.handleCreateAction(event, v)
 	}
 	if !h.authorizedOperator(req, h.actionSession(v)) {
