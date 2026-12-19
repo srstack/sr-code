@@ -61,6 +61,32 @@ Use `--lark /path/to/srcode-lark` to select a binary. Use `--lark=` to disable
 managed startup, including when running the plugin separately. Only run
 one copy for a given bot and thread map.
 
+## Trusted workspaces
+
+To restrict which sessions Lark can mirror and control, create
+`<data-dir>/lark-config.json`:
+
+```json
+{
+  "trusted_workspaces": [
+    "/home/user/project/fs",
+    "/home/user/project/drive9",
+    "/home/user/project/ti-cli"
+  ]
+}
+```
+
+Each entry trusts that directory and its descendants. Paths are normalized and
+existing path components have symlinks resolved. The list must not be empty.
+The restriction applies to session mirroring, permission cards, inbound thread
+messages, interactive creation, and direct `--cwd` creation. In restricted
+mode the wizard lists only the trusted roots and has no custom-path input.
+
+Managed startup passes this file to the plugin explicitly. Standalone startup
+uses `lark-config.json` under SR Code's default data directory; pass `--config`
+to select another file. A missing file preserves the legacy unrestricted
+behavior. Changes take effect the next time the plugin starts.
+
 ## Run separately
 
 ```sh
@@ -76,17 +102,38 @@ export LARK_APP_SECRET=...       # from the app's credentials page
 fast when the socket is unreachable and reconnects automatically if SR Code
 restarts.
 
+## Interactive session creation
+
+When `--allowed-user-ids` is non-empty, an allowlisted user can start the
+two-step creation wizard in the mirror chat or any other group where the bot
+is present:
+
+```text
+@bot new
+```
+
+`/new`, `new session`, and `新建` are accepted too. The first card selects a
+recent or default workspace and an agent. Without a trusted-workspace config,
+an optional input accepts another absolute path or `~/project`. The second card selects a model and reasoning
+level combination and collects the first task. Continuing and submitting are
+limited to the user who opened the wizard. Drafts expire after 30 minutes,
+and duplicate submissions create only one session.
+
+The new session stays in the wizard's thread. Without a trusted-workspace
+config, the workspace list is derived from existing sessions plus
+`--default-cwd`; the wizard does not browse the filesystem.
+
 ## Guest sessions
 
-When `--allowed-user-ids` is non-empty, an allowlisted user can mention the
-bot in any Lark group where the bot is present:
+An allowlisted user can also create directly with creation flags by mentioning
+the bot in any Lark group where the bot is present:
 
 ```text
 @bot [--cwd /path] [--backend backend-name] [--model model-name] instruction
 ```
 
-The first mention creates a new SR Code session rooted at that Lark message.
-Later mentions in the same thread are turn boundaries: messages between
+The first mention with an instruction creates a new SR Code session rooted at
+that Lark message. Later mentions in the same thread are turn boundaries: messages between
 mentions are pulled from Lark history and included as background context, but
 they are not sent as prompts by themselves.
 When a thread starts from an interactive card, its visible title and content
@@ -119,8 +166,8 @@ allowlist behavior.
   produces output while the plugin runs; historical sessions are ignored.
 - The session↔thread map persists in `<data-dir>/lark-threads.json`, so
   threads are re-adopted across restarts.
-- Session lifecycle (create / archive / delete) stays in the web UI; Lark is
-  read + send only.
+- Sessions can be created in the web UI or through Lark's wizard / creation
+  flags. Archive and delete stay in the web UI.
 - A single-select `AskUserQuestion` shows tappable option buttons; any
   single question can also be answered by typing in the thread. Multi-question
   prompts fall back to the web UI.

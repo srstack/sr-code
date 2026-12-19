@@ -24,16 +24,20 @@ import (
 	"time"
 
 	"github.com/nexustar/usher/internal/attachment"
+	"github.com/nexustar/usher/internal/backend"
 	"github.com/nexustar/usher/internal/broker"
 	"github.com/nexustar/usher/internal/core"
 	"github.com/nexustar/usher/internal/hook"
 )
 
-// RouterAPI is the strict subset of router.Router served to plugins — the
-// same five methods the in-process Telegram hub consumes, plus the pending
-// list so a (re)connecting plugin can catch up on prompts it missed.
+// RouterAPI is the strict subset of router.Router served to plugins: session
+// reads and creation, agent/model catalogs, event streams, and pending
+// interactions so a (re)connecting plugin can catch up on prompts it missed.
 type RouterAPI interface {
 	GetSession(id string) (core.Session, bool)
+	ListSessions() []core.Session
+	Backends() []string
+	Models(context.Context, string) ([]backend.Model, error)
 	StartSessionWithBackend(backend, cwd, initialMsg, model string) (string, error)
 	SubscribeAllSessions() (<-chan broker.Event, func())
 	SendToSession(id, text string) error
@@ -103,7 +107,10 @@ func (s *Server) mux() *http.ServeMux {
 	mux.HandleFunc("GET /v1/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})
+	mux.HandleFunc("GET /v1/sessions", s.handleListSessions)
 	mux.HandleFunc("POST /v1/sessions", s.handleStartSession)
+	mux.HandleFunc("GET /v1/backends", s.handleBackends)
+	mux.HandleFunc("GET /v1/models", s.handleModels)
 	mux.HandleFunc("GET /v1/sessions/{id}", s.handleGetSession)
 	mux.HandleFunc("POST /v1/sessions/{id}/send", s.handleSend)
 	mux.HandleFunc("POST /v1/sessions/{id}/interrupt", s.handleInterrupt)

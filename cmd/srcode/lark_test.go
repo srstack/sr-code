@@ -90,7 +90,8 @@ while :; do sleep 0.05; done
 	}
 	got, err := os.ReadFile(filepath.Join(dir, "args"))
 	want := strings.Join([]string{"--app-id", "cli_test", "--chat-id", "oc_test", "--allowed-user-ids", "ou_one,ou_two",
-		"--srcode-socket", pluginapi.SocketPath(dir), "--state", filepath.Join(dir, "lark-threads.json"), ""}, "\n")
+		"--srcode-socket", pluginapi.SocketPath(dir), "--state", filepath.Join(dir, "lark-threads.json"),
+		"--config", filepath.Join(dir, "lark-config.json"), ""}, "\n")
 	if err != nil || string(got) != want {
 		t.Fatal("unexpected plugin arguments")
 	}
