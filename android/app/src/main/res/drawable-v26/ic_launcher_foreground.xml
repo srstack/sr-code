@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Generated from internal/web/static/icons/icon.svg by make icons. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="208" android:viewportHeight="208">
+    <group android:translateX="40" android:translateY="40">
+        <path android:fillColor="#FFFFFF" android:pathData="M103 23H55Q48 23 43 28L21 50Q16 55 21 60L35 74H63L44 55L57 42H84Z" />
+        <path android:fillColor="@color/launcher_mint" android:pathData="M25 105H73Q80 105 85 100L107 78Q112 73 107 68L93 54H65L84 73L71 86H44Z" />
+    </group>
+</vector>

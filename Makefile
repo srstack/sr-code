@@ -44,9 +44,9 @@ lark:
 test-lark:
 	cd plugins/lark && go test ./... && go vet ./...
 
-# Regenerate icon variants from the source SVG.
+# Regenerate web and Android icons with the system SVG renderer (gdk-pixbuf-thumbnailer).
 icons:
-	python3 internal/web/icons-src/gen-icons.py
+	node internal/web/icons-src/gen-icons.mjs
 
 # Remove build artifacts.
 clean:
@@ -75,5 +75,5 @@ help:
 	@echo "  install  go install (into \$$GOBIN)"
 	@echo "  dist     cross-compile linux/darwin amd64+arm64 into dist/"
 	@echo "  lark     build the Lark IM plugin (./srcode-lark)"
-	@echo "  icons    regenerate icon PNGs from icons-src/icon-raw.svg"
+	@echo "  icons    regenerate web and Android icons from static/icons/icon.svg"
 	@echo "  clean    remove $(OUTPUT) and dist/"
