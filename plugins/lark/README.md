@@ -36,7 +36,32 @@ make lark          # from the repo root; builds ./srcode-lark
 5. Get the group's `chat_id` (`oc_...`) — e.g. from the group's bot settings
    or the chat-id lookup in the API explorer.
 
-## Run
+## Start with SR Code
+
+Build both executables with `make build lark`. Put `srcode-lark` beside
+`srcode` or on `PATH`. Export the following variables in the shell or
+service environment that launches SR Code. Keep the secret in a private
+environment file outside the repository.
+
+```sh
+export LARK_APP_ID=cli_xxx
+export LARK_APP_SECRET=...
+export LARK_OC_ID=oc_xxx
+export LARK_OU_ID=ou_xxx,ou_yyy
+./srcode serve
+```
+
+`LARK_OC_ID` selects the group. `LARK_OU_ID` lists the users who can drive
+sessions. Managed startup requires all four variables and uses Feishu.
+SR Code starts one plugin after binding the socket, retries unexpected
+exits with a delay of up to one minute, and stops it on shutdown. It uses
+`plugin.sock` and `lark-threads.json` under the server's data directory.
+
+Use `--lark /path/to/srcode-lark` to select a binary. Use `--lark=` to disable
+managed startup, including when running the plugin separately. Only run
+one copy for a given bot and thread map.
+
+## Run separately
 
 ```sh
 export LARK_APP_SECRET=...       # from the app's credentials page

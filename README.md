@@ -116,7 +116,7 @@ and Cloudflare Tunnel. **Settings → Two-factor auth** adds a second factor.
 - If startup reports `no backend found`, check the agent table, the service user's PATH and the session directories. For older conversations, check archived sessions or set `--auto-archive-days 0` to disable the default seven-day filter.
 - To run in the background, adapt the binary path, PATH and agent flags in the [systemd user unit](docs/srcode.service) or [macOS LaunchAgent](docs/io.github.srstack.srcode.plist).
 - Open [main chat](http://127.0.0.1:7777/#/chat) and enter `/help` for routing commands such as `/list`, `/search` and `/send`. The selected session handles the task. For natural-language routing, set `--agent-mode llm` and `--llm-model` with an OpenAI-compatible endpoint. Use `--llm-base-url` and `--llm-api-key-env` to configure the endpoint and key source.
-- To follow sessions in a messaging app, see the Telegram flags in `./srcode serve --help` or the [Lark/Feishu plugin](plugins/lark/README.md).
+- To follow sessions in a messaging app, see the Telegram flags in `./srcode serve --help` or [start the Lark/Feishu plugin with SR Code](plugins/lark/README.md#start-with-sr-code). Build both binaries with `make build lark`.
 - `make build` builds the [Vue and TDesign components](frontend/) and embeds them alongside the [browser client](internal/web/static/). `make check` runs Go vet and tests. See the [Makefile](Makefile) for other targets.
 
 ## Origins and license

@@ -184,6 +184,8 @@ func serve(args []string) error {
 		"forum supergroup chat id to mirror sessions into; set the bot token in $TELEGRAM_BOT_TOKEN to enable")
 	tgAllowedUsers := fs.String("telegram-allowed-user-ids", "",
 		"comma-separated Telegram user ids allowed to drive sessions; empty = any member of the group")
+	larkCmd := fs.String("lark", "srcode-lark",
+		"Lark plugin executable (requires LARK_APP_ID, LARK_APP_SECRET, LARK_OC_ID and LARK_OU_ID); empty disables")
 	cli.LegacyAlias(fs, "disable-usher-tools", "disable-srcode-tools")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -193,6 +195,7 @@ func serve(args []string) error {
 	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	lark := configuredLark(*larkCmd, logger)
 
 	if *dataDir == "" {
 		return fmt.Errorf("could not resolve data dir; pass --data-dir")
@@ -538,11 +541,8 @@ func serve(args []string) error {
 	// Plugin API: out-of-process IM frontends (e.g. srcode-lark) consume the
 	// same Router seam the Telegram hub uses, over a 0600 Unix socket. Always
 	// on — it is inert until a plugin connects.
-	go func() {
-		if err := pluginapi.NewServer(r, attachmentsDir, logger).Run(ctx, pluginapi.SocketPath(*dataDir)); err != nil && ctx.Err() == nil {
-			logger.Warn("plugin api stopped", "err", err)
-		}
-	}()
+	stopPlugins := startPlugins(ctx, pluginapi.NewServer(r, attachmentsDir, logger), *dataDir, lark, logger)
+	defer stopPlugins()
 
 	themePath := filepath.Join(*dataDir, "theme.css")
 	srv := web.NewServer(*addr, hookSockPath(*dataDir), attachmentsDir, authStore, r, mainStore, agent, pushMgr, *editorURL, *uiDir, themePath, logger)
