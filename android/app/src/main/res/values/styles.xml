@@ -1,10 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.SRCode" parent="android:Theme.Material.Light.NoActionBar">
+    <style name="Theme.SRCode" parent="@style/Surface">
         <item name="android:fontFamily">sans</item>
-        <item name="android:colorAccent">#3157D5</item>
-        <item name="android:navigationBarColor">#FFFFFF</item>
-        <item name="android:statusBarColor">#F4F6FA</item>
-        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:colorAccent">@color/accent</item>
+        <item name="android:windowBackground">@color/canvas</item>
+        <item name="android:navigationBarColor">@color/nav</item>
+        <item name="android:statusBarColor">@color/canvas</item>
+        <item name="android:windowSoftInputMode">adjustResize</item>
     </style>
 </resources>

@@ -11,23 +11,36 @@ import java.net.URLEncoder
 class ApiException(val status: Int, message: String) : IOException(message)
 
 class ApiClient(private val server: ServerConfig) {
+    private fun session(item: JSONObject) = SessionItem(
+        id = item.getString("id"),
+        title = item.optString("title"),
+        cwd = item.optString("cwd"),
+        backend = item.optString("backend"),
+        status = item.optString("status"),
+        autoApprove = item.optBoolean("auto_approve"),
+        unreadAt = item.optString("unread_at"),
+        readOnly = item.optBoolean("read_only"),
+        updatedAt = timestamp(item.optString("last_input_at")).takeIf { it > 0 }
+            ?: timestamp(item.optString("last_event_at")),
+        model = item.optJSONObject("runtime")?.optString("model").orEmpty(),
+        activeTurn = item.optJSONObject("send_state")?.optString("active").orEmpty(),
+        queued = item.optJSONObject("send_state")?.optJSONArray("queue")?.length() ?: 0,
+    )
+
     fun sessions(): List<SessionItem> {
         val array = request("GET", "/api/sessions").jsonArray()
-        return buildList {
-            for (index in 0 until array.length()) {
-                val item = array.getJSONObject(index)
-                add(
-                    SessionItem(
-                        id = item.getString("id"),
-                        title = item.optString("title"),
-                        cwd = item.optString("cwd"),
-                        backend = item.optString("backend"),
-                        status = item.optString("status"),
-                        autoApprove = item.optBoolean("auto_approve"),
-                    ),
-                )
-            }
-        }
+        return List(array.length()) { session(array.getJSONObject(it)) }.sortedByDescending { it.updatedAt }
+    }
+
+    fun sessionInfo(id: String) = session(request("GET", "/api/sessions/${encode(id)}").jsonObject())
+
+    fun markRead(id: String, stamp: String) {
+        request("POST", "/api/sessions/${encode(id)}/read",
+            body = JSONObject().put("unread_at", stamp), expectedStatus = 204)
+    }
+
+    fun autoApprove(id: String, enabled: Boolean) {
+        request("POST", "/api/sessions/${encode(id)}/auto-approve", body = JSONObject().put("enabled", enabled))
     }
 
     fun login(password: String, code: String): Boolean {
@@ -40,13 +53,14 @@ class ApiClient(private val server: ServerConfig) {
         }
         val response = request("POST", "/login", form = form, allowedStatuses = intArrayOf(200, 303, 401, 429))
         if (response.status == 303) {
-            val cookie = response.headers["Set-Cookie"]?.firstOrNull()
+            val cookie = response.headers.entries.filter { it.key.equals("Set-Cookie", true) }
+                .flatMap { it.value }.firstOrNull { it.startsWith("usher_auth=") }
             if (!cookie.isNullOrBlank()) {
                 server.cookie = cookieFromHeader(cookie)
                 return true
             }
         }
-        if (response.status == 401 || response.status == 429 || response.status == 200) return false
+        if (response.status == 429) throw ApiException(429, "Too many attempts. Try again later.")
         return false
     }
 
@@ -60,6 +74,7 @@ class ApiClient(private val server: ServerConfig) {
             models[backend] = buildList {
                 for (index in 0 until options.length()) {
                     val model = options.getJSONObject(index)
+                    if (model.optBoolean("current_only")) continue
                     add(
                         ModelOption(
                             id = model.getString("id"),
@@ -71,22 +86,24 @@ class ApiClient(private val server: ServerConfig) {
                 }
             }
         }
-        return ModelCatalog(backends, models)
+        val defaults = root.optJSONObject("defaults")
+        return ModelCatalog(backends, models, backends.associateWith { defaults?.optString(it).orEmpty() })
     }
 
-    fun createSession(cwd: String, prompt: String, backend: String, model: String): String {
+    fun createSession(cwd: String, prompt: String, backend: String, model: String, autoApprove: Boolean, image: PickedImage?): String {
         val body = JSONObject()
-            .put("auto_approve", true)
+            .put("auto_approve", autoApprove)
             .put("cwd", cwd)
             .put("initial_message", prompt)
             .put("backend", backend)
             .put("model", model)
-        return request("POST", "/api/sessions", body = body, expectedStatus = 202).jsonObject().getString("id")
+        return request("POST", "/api/sessions", body = body, image = image, expectedStatus = 202).jsonObject().getString("id")
     }
 
-    fun transcript(sessionId: String): List<TurnItem> {
-        val array = request("GET", "/api/sessions/${encode(sessionId)}/transcript?limit=200").jsonArray()
-        return buildList {
+    fun transcript(sessionId: String, limit: Int): Transcript {
+        val response = request("GET", "/api/sessions/${encode(sessionId)}/transcript?limit=$limit")
+        val array = response.jsonArray()
+        val turns = buildList {
             for (index in 0 until array.length()) {
                 val turn = array.getJSONObject(index)
                 val partsJson = turn.optJSONArray("parts") ?: JSONArray()
@@ -98,8 +115,9 @@ class ApiClient(private val server: ServerConfig) {
                                 type = part.optString("type"),
                                 content = part.optString("content"),
                                 toolName = part.optString("toolName"),
-                                toolCommand = part.optString("toolCommand"),
-                                toolDetail = part.optString("toolDetail"),
+                                toolCommand = part.optString("toolCommand").ifBlank { part.optString("toolTarget") },
+                                toolDetail = toolDetail(part),
+                                failed = part.optBoolean("failed"),
                             ),
                         )
                     }
@@ -107,23 +125,47 @@ class ApiClient(private val server: ServerConfig) {
                 add(TurnItem(turn.optString("role"), turn.optString("content"), parts))
             }
         }
+        return Transcript(turns, response.header("X-Transcript-Unread"),
+            response.header("X-Transcript-Total").toIntOrNull() ?: turns.size)
     }
 
-    fun send(sessionId: String, text: String) {
-        request(
+    private fun toolDetail(part: JSONObject) = buildList {
+        add(part.optString("toolDetail"))
+        val edits = part.optJSONArray("toolEdits") ?: return@buildList
+        for (i in 0 until edits.length()) {
+            val edit = edits.getJSONObject(i)
+            add(edit.optString("path"))
+            add(edit.optString("patch").ifBlank { edit.optString("written") })
+            if (edit.optBoolean("truncated")) add("…")
+        }
+    }.filter { it.isNotBlank() }.joinToString("\n")
+
+    fun stop(sessionId: String, turn: String) {
+        require(turn.isNotBlank())
+        request("DELETE", "/api/sessions/${encode(sessionId)}/send?turn=${encode(turn)}")
+    }
+
+    fun send(sessionId: String, text: String, after: String, image: PickedImage?): Boolean {
+        val prompt = if (image == null) text else {
+            val result = request("POST", "/api/sessions/${encode(sessionId)}/upload", image = image)
+            val reference = "[file: " + result.jsonObject().getString("path") + "]"
+            listOf(text, reference).filter { it.isNotBlank() }.joinToString("\n")
+        }
+        return request(
             "POST",
             "/api/sessions/${encode(sessionId)}/send",
-            body = JSONObject().put("text", text),
+            body = JSONObject().put("text", prompt).put("after", after),
             expectedStatus = 202,
-        )
+        ).jsonObject().optBoolean("queued")
     }
 
-    fun interactions(sessionId: String): List<PendingInteraction> {
+    fun interactions(sessionId: String? = null): List<PendingInteraction> {
         val array = request("GET", "/api/interactions").jsonArray()
         return buildList {
             for (index in 0 until array.length()) {
                 val item = array.getJSONObject(index)
-                if (item.optString("session_id") != sessionId) continue
+                if (sessionId != null && item.optString("session_id") != sessionId) continue
+                val options = item.optJSONArray("options") ?: JSONArray()
                 add(
                     PendingInteraction(
                         id = item.getString("id"),
@@ -131,46 +173,66 @@ class ApiClient(private val server: ServerConfig) {
                         toolName = item.optString("tool_name").ifBlank { "Permission requested" },
                         toolInput = item.opt("tool_input")?.toString() ?: "",
                         allowAlways = item.optBoolean("allow_always"),
+                        options = List(options.length()) {
+                            val opt = options.getJSONObject(it)
+                            PermissionOption(opt.getString("optionId"), opt.optString("name"), opt.getString("kind"))
+                        },
                     ),
                 )
             }
         }
     }
 
-    fun respond(id: String, allow: Boolean, sessionScope: Boolean) {
-        val body = JSONObject()
-            .put("behavior", if (allow) "allow" else "deny")
-            .put("scope", if (sessionScope) "session" else "once")
-            .put("reason", "via Android")
+    fun respond(id: String, body: JSONObject) {
         request("POST", "/api/interactions/${encode(id)}/respond", body = body)
     }
 
     private fun encode(value: String): String = URLEncoder.encode(value, "UTF-8")
+
+    private fun connect(path: String) = (URL(normalizeBaseUrl(server.url) + path).openConnection() as HttpURLConnection).apply {
+        connectTimeout = 15_000
+        readTimeout = 30_000
+        instanceFollowRedirects = false
+        useCaches = false
+        if (server.cookie.isNotBlank()) setRequestProperty("Cookie", server.cookie)
+    }
+
+    fun download(sessionId: String, file: Upload, destination: java.io.File) {
+        val query = "batch=${encode(file.batch)}&name=${encode(file.name)}"
+        val connection = connect("/api/sessions/${encode(sessionId)}/image?$query")
+        try {
+            if (connection.responseCode != 200) throw IOException("Image unavailable")
+            connection.inputStream.use { source -> destination.outputStream().use { source.copyImageTo(it) } }
+        } finally {
+            connection.disconnect()
+        }
+    }
 
     private fun request(
         method: String,
         path: String,
         body: JSONObject? = null,
         form: String? = null,
+        image: PickedImage? = null,
         expectedStatus: Int = 200,
         allowedStatuses: IntArray = intArrayOf(expectedStatus),
     ): ApiResponse {
-        val connection = URL(server.url + path).openConnection() as HttpURLConnection
+        val connection = connect(path)
         return try {
             connection.requestMethod = method
-            connection.connectTimeout = 15_000
-            connection.readTimeout = 30_000
-            connection.instanceFollowRedirects = false
             connection.setRequestProperty("Accept", "application/json")
-            if (server.cookie.isNotBlank()) {
-                connection.setRequestProperty("Cookie", server.cookie)
-            }
             val payload = when {
                 body != null -> body.toString().toByteArray(Charsets.UTF_8)
                 form != null -> form.toByteArray(Charsets.UTF_8)
                 else -> null
             }
-            if (payload != null) {
+            if (image != null) {
+                val boundary = java.util.UUID.randomUUID().toString()
+                connection.doOutput = true
+                connection.setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
+                connection.setChunkedStreamingMode(32 * 1024)
+                connection.outputStream.buffered().use { image.write(it, boundary, body?.toString()) }
+            } else if (payload != null) {
                 connection.doOutput = true
                 connection.setRequestProperty(
                     "Content-Type",
@@ -187,7 +249,7 @@ class ApiClient(private val server: ServerConfig) {
                 val message = try {
                     JSONObject(text).optString("error")
                 } catch (_: Exception) {
-                    text
+                    ""
                 }
                 throw ApiException(status, message.ifBlank { "HTTP $status" })
             }
@@ -203,6 +265,7 @@ private data class ApiResponse(
     val body: String,
     val headers: Map<String, List<String>>,
 ) {
+    fun header(name: String) = headers.entries.firstOrNull { it.key.equals(name, true) }?.value?.firstOrNull().orEmpty()
     fun jsonObject(): JSONObject = if (body.isBlank()) JSONObject() else JSONObject(body)
     fun jsonArray(): JSONArray = if (body.isBlank()) JSONArray() else JSONArray(body)
 }

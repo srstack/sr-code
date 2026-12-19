@@ -109,13 +109,16 @@ and Cloudflare Tunnel. **Settings → Two-factor auth** adds a second factor.
 
 ## Android
 
-The native Kotlin Android app supports multiple servers, per-server sign-in,
-session browsing, chat, permission responses, and new-session pickers.
+The native Android app lets you switch servers and search sessions by project,
+agent or model. Filter for running work, unread replies or requests that need
+your attention. You can also attach images, inspect tool output, answer agent
+questions and approve or deny commands from your phone.
 
 ![Native Android session list](docs/images/android-sessions.png)
 
-See the [Android guide](android/README.md) for screenshots, build instructions,
-APK installation, and server setup. Android 8.0 or newer is supported.
+The app requires Android 8.0 or newer. See the [Android guide](android/README.md)
+for screenshots, APK installation and instructions for prefilling a server
+address in a personal build.
 
 ## Configuration and development
 

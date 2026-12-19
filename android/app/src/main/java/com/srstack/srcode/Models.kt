@@ -14,7 +14,41 @@ data class SessionItem(
     val backend: String,
     val status: String,
     val autoApprove: Boolean,
-)
+    val unreadAt: String = "",
+    val readOnly: Boolean = false,
+    val updatedAt: Long = 0L,
+    val pending: Boolean = false,
+    val model: String = "",
+    val activeTurn: String = "",
+    val queued: Int = 0,
+) {
+    val review get() = pending || status == "awaiting_permission"
+    val running get() = !review && status == "running"
+    val unread get() = !review && !running && unreadAt.isNotBlank()
+    val stateLabel get() = when {
+        review -> "Review"
+        running -> "Running"
+        unread -> "Unread"
+        readOnly -> "Read only"
+        status == "live" -> "Ready"
+        else -> "Idle"
+    }
+
+    fun matches(filter: SessionFilter, query: String): Boolean {
+        val included = when (filter) {
+            SessionFilter.All -> true
+            SessionFilter.Running -> running
+            SessionFilter.Unread -> unread
+            SessionFilter.Review -> review
+        }
+        return included && (query.isBlank() || listOf(title, cwd, id, agentDisplayName(backend), model)
+            .any { it.contains(query.trim(), ignoreCase = true) })
+    }
+}
+
+enum class SessionFilter { All, Running, Unread, Review }
+
+data class Transcript(val turns: List<TurnItem>, val unreadAt: String, val total: Int)
 
 data class TurnPart(
     val type: String,
@@ -22,6 +56,7 @@ data class TurnPart(
     val toolName: String,
     val toolCommand: String,
     val toolDetail: String,
+    val failed: Boolean = false,
 )
 
 data class TurnItem(
@@ -40,6 +75,7 @@ data class ModelOption(
 data class ModelCatalog(
     val backends: List<String>,
     val models: Map<String, List<ModelOption>>,
+    val defaults: Map<String, String> = emptyMap(),
 )
 
 data class PendingInteraction(
@@ -48,4 +84,11 @@ data class PendingInteraction(
     val toolName: String,
     val toolInput: String,
     val allowAlways: Boolean,
+    val options: List<PermissionOption> = emptyList(),
 )
+
+data class PermissionOption(val id: String, val name: String, val kind: String)
+
+fun ModelOption.planner(backend: String): String? =
+    if (backend == "agy") Regex("""Orchestrator \((.+)\)""", RegexOption.IGNORE_CASE)
+        .matchEntire(label)?.groupValues?.get(1) else null

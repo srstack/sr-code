@@ -1,0 +1,4 @@
+<resources>
+    <string name="disconnected">Disconnected · Tap to retry</string>
+    <string name="login_failed">Sign-in failed. Check the server and credentials.</string>
+</resources>

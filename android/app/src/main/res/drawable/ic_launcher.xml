@@ -1,10 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Generated from internal/web/static/icons/icon.svg by make icons. -->
-<vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="48dp" android:height="48dp"
-    android:viewportWidth="128" android:viewportHeight="128">
-    <path android:fillColor="#2454ED"
-        android:pathData="M31 0H97Q128 0 128 31V97Q128 128 97 128H31Q0 128 0 97V31Q0 0 31 0Z" />
-    <path android:fillColor="#FFFFFF" android:pathData="M103 23H55Q48 23 43 28L21 50Q16 55 21 60L35 74H63L44 55L57 42H84Z" />
-    <path android:fillColor="#6EFFE8" android:pathData="M25 105H73Q80 105 85 100L107 78Q112 73 107 68L93 54H65L84 73L71 86H44Z" />
-</vector>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/ic_launcher_background" />
+    <foreground android:drawable="@drawable/ic_launcher_foreground" />
+    <monochrome android:drawable="@drawable/ic_launcher_foreground" />
+</adaptive-icon>

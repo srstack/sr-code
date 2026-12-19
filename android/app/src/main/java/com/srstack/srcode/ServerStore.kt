@@ -42,8 +42,9 @@ class ServerStore(context: Context) {
     }
 
     fun update(id: String, name: String, url: String) {
+        val normalized = normalizeBaseUrl(url)
         val items = list().map {
-            if (it.id == id) it.copy(name = name.trim(), url = normalizeBaseUrl(url), cookie = "") else it
+            if (it.id == id) it.copy(name = name.trim(), url = normalized, cookie = if (normalized == it.url) it.cookie else "") else it
         }
         save(items, id)
     }
@@ -57,11 +58,13 @@ class ServerStore(context: Context) {
         prefs.edit().putString("current", id).apply()
     }
 
-    fun updateCookie(id: String, cookie: String) {
-        val items = list().map {
-            if (it.id == id) it.copy(cookie = cookie) else it
-        }
-        save(items, prefs.getString("current", "") ?: id)
+    fun updateCookie(server: ServerConfig): Boolean {
+        val items = list().toMutableList()
+        val index = items.indexOfFirst { it.id == server.id && it.url == server.url }
+        if (index < 0) return false
+        items[index] = items[index].copy(cookie = server.cookie)
+        save(items, prefs.getString("current", "") ?: server.id)
+        return true
     }
 
     private fun save(items: List<ServerConfig>, current: String) {
