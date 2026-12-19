@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Generated from internal/web/static/icons/icon.svg by make icons. -->
+<gradient xmlns:android="http://schemas.android.com/apk/res/android"
+    android:startX="109" android:startY="54"
+    android:endX="46" android:endY="92.25"
+    android:startColor="#50C9FF" android:endColor="#6EFFE8" />
