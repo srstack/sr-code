@@ -33,6 +33,7 @@ type createDraft struct {
 	Backend    string
 	Model      string
 	Models     []backend.Model
+	Reasoning  string
 	Creating   bool
 	Updated    time.Time
 }
@@ -70,6 +71,7 @@ func (h *Hub) startCreateWizard(ctx context.Context, chat string, meta guestMeta
 		Cwd:        workspaces[0],
 		Backend:    backends[0],
 		Model:      createDefaultSelection,
+		Reasoning:  createDefaultSelection,
 		Updated:    time.Now(),
 	}
 	h.putCreateDraft(draft)
@@ -150,6 +152,15 @@ func (h *Hub) updateCreateDraftModel(id, model string) {
 	defer h.createDraftsMu.Unlock()
 	if draft, ok := h.createDrafts[id]; ok {
 		draft.Model = model
+		draft.Updated = time.Now()
+	}
+}
+
+func (h *Hub) updateCreateDraftReasoning(id, reasoning string) {
+	h.createDraftsMu.Lock()
+	defer h.createDraftsMu.Unlock()
+	if draft, ok := h.createDrafts[id]; ok {
+		draft.Reasoning = reasoning
 		draft.Updated = time.Now()
 	}
 }
@@ -277,7 +288,7 @@ func createWorkspaceCard(draft *createDraft, workspaces, backends []string) obj 
 		createSelect("backend", "Select an agent", draft.Backend, backendOptions),
 		createSubmit("Continue", decisionValue{Kind: "n", ID: draft.ID}),
 	)
-	return createFormCard(draft, "New session · 1/3", elements)
+	return createFormCard(draft, "New session · 1/4", elements)
 }
 
 func createModelOptions(models []backend.Model) []createOption {
@@ -349,15 +360,33 @@ func createModelCard(draft *createDraft, models []backend.Model, warning string)
 		createSelect("model", "Select a model", createDefaultSelection, options),
 		createSubmit("Continue", decisionValue{Kind: "m", ID: draft.ID}),
 	)
-	return createFormCard(draft, "New session · 2/3", elements)
+	return createFormCard(draft, "New session · 2/4", elements)
 }
 
 func createReasoningCard(draft *createDraft) obj {
 	options := createReasoningOptions(draft)
-	return createFormCard(draft, "New session · 3/3", arr{
+	return createFormCard(draft, "New session · 3/4", arr{
 		textDiv("Workspace: " + draft.Cwd + " · Agent: " + agentDisplayName(draft.Backend) + " · Model: " + createModelDisplayName(draft)),
 		markdownEl("**Reasoning effort**"),
 		createSelect("reasoning", "Select a reasoning effort", options[0].Value, options),
+		createSubmit("Continue", decisionValue{Kind: "r", ID: draft.ID}),
+	})
+}
+
+func createReasoningDisplayName(draft *createDraft) string {
+	switch {
+	case draft.Reasoning == createDefaultSelection:
+		return "Agent default"
+	case draft.Reasoning == draft.Model:
+		return "Model default"
+	default:
+		return strings.TrimPrefix(draft.Reasoning, draft.Model+"#")
+	}
+}
+
+func createPromptCard(draft *createDraft) obj {
+	return createFormCard(draft, "New session · 4/4", arr{
+		textDiv("Workspace: " + draft.Cwd + " · Agent: " + agentDisplayName(draft.Backend) + " · Model: " + createModelDisplayName(draft) + " · Reasoning: " + createReasoningDisplayName(draft)),
 		markdownEl("**First task**"),
 		createInput("prompt", "What should the agent do?", true, true),
 		createSubmit("Create session", decisionValue{Kind: "c", ID: draft.ID}),
@@ -410,7 +439,7 @@ func (h *Hub) handleCreateAction(event *callback.CardActionTriggerEvent, value d
 		draft.Cwd = cwd
 		draft.Backend = backendName
 		h.spawn(func() { h.showCreateModels(messageID, draft) })
-		return createCallbackResponse("loading models", createLoadingCard("New session · 2/3", "Loading models for "+agentDisplayName(backendName)+"…"))
+		return createCallbackResponse("loading models", createLoadingCard("New session · 2/4", "Loading models for "+agentDisplayName(backendName)+"…"))
 	case "m":
 		selection := formString(req.Action.FormValue, "model")
 		if selection == "" {
@@ -422,15 +451,30 @@ func (h *Hub) handleCreateAction(event *callback.CardActionTriggerEvent, value d
 		}
 		h.updateCreateDraftModel(value.ID, selection)
 		return createCallbackResponse("select reasoning", createReasoningCard(&draft))
+	case "r":
+		selection := formString(req.Action.FormValue, "reasoning")
+		if selection == "" {
+			return toast("reasoning effort is required")
+		}
+		valid := false
+		for _, option := range createReasoningOptions(&draft) {
+			if option.Value == selection {
+				valid = true
+				break
+			}
+		}
+		if !valid {
+			return toast("reasoning effort is unavailable for this model")
+		}
+		h.updateCreateDraftReasoning(value.ID, selection)
+		draft.Reasoning = selection
+		return createCallbackResponse("enter first task", createPromptCard(&draft))
 	case "c":
 		prompt := formString(req.Action.FormValue, "prompt")
 		if prompt == "" {
 			return toast("first task is required")
 		}
-		selection := formString(req.Action.FormValue, "reasoning")
-		if selection == "" {
-			return toast("reasoning effort is required")
-		}
+		selection := draft.Reasoning
 		valid := false
 		for _, option := range createReasoningOptions(&draft) {
 			if option.Value == selection {

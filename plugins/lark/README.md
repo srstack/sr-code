@@ -105,7 +105,7 @@ restarts.
 ## Interactive session creation
 
 When `--allowed-user-ids` is non-empty, an allowlisted user can start the
-three-step creation wizard in the mirror chat or any other group where the bot
+four-step creation wizard in the mirror chat or any other group where the bot
 is present:
 
 ```text
@@ -115,8 +115,8 @@ is present:
 `/new`, `new session`, and `新建` are accepted too. The first card selects a
 recent or default workspace and an agent. Without a trusted-workspace config,
 an optional input accepts another absolute path or `~/project`. The second
-card selects a model, and the third selects that model's reasoning effort and
-collects the first task. Agent options use full display names. Continuing and
+card selects a model, the third selects that model's reasoning effort, and the
+fourth collects the first task. Agent options use full display names. Continuing and
 submitting are limited to the user who opened the wizard. Drafts expire after 30 minutes,
 and duplicate submissions create only one session.
 
