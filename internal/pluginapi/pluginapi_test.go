@@ -35,10 +35,11 @@ type fakeRouter struct {
 }
 
 type startCall struct {
-	backend string
-	cwd     string
-	initial string
-	model   string
+	backend     string
+	cwd         string
+	initial     string
+	model       string
+	autoApprove bool
 }
 
 func newFakeRouter() *fakeRouter {
@@ -101,14 +102,14 @@ func (f *fakeRouter) InterruptSession(id string) error {
 	return nil
 }
 
-func (f *fakeRouter) StartSessionWithBackend(backend, cwd, initialMsg, model string) (string, error) {
+func (f *fakeRouter) StartSessionWithApproval(backend, cwd, initialMsg, model string, autoApprove bool) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.startErr != nil {
 		return "", f.startErr
 	}
 	id := "s_new"
-	f.started = append(f.started, startCall{backend: backend, cwd: cwd, initial: initialMsg, model: model})
+	f.started = append(f.started, startCall{backend: backend, cwd: cwd, initial: initialMsg, model: model, autoApprove: autoApprove})
 	f.sessions[id] = core.Session{ID: id, Cwd: cwd}
 	return id, nil
 }
@@ -223,7 +224,7 @@ func TestStartSessionRoundTrip(t *testing.T) {
 	started := append([]startCall(nil), f.started...)
 	f.startErr = errors.New("bad cwd")
 	f.mu.Unlock()
-	if len(started) != 1 || started[0].backend != "codex" || started[0].cwd != "/tmp/work" || started[0].initial != "hello" || started[0].model != "codex-test" {
+	if len(started) != 1 || started[0].backend != "codex" || started[0].cwd != "/tmp/work" || started[0].initial != "hello" || started[0].model != "codex-test" || !started[0].autoApprove {
 		t.Fatalf("started = %+v", started)
 	}
 

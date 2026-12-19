@@ -38,7 +38,7 @@ type RouterAPI interface {
 	ListSessions() []core.Session
 	Backends() []string
 	Models(context.Context, string) ([]backend.Model, error)
-	StartSessionWithBackend(backend, cwd, initialMsg, model string) (string, error)
+	StartSessionWithApproval(backend, cwd, initialMsg, model string, autoApprove bool) (string, error)
 	SubscribeAllSessions() (<-chan broker.Event, func())
 	SendToSession(id, text string) error
 	InterruptSession(id string) error
@@ -160,7 +160,7 @@ func (s *Server) handleStartSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad request body: "+err.Error())
 		return
 	}
-	id, err := s.router.StartSessionWithBackend(req.Backend, req.Cwd, req.InitialMessage, req.Model)
+	id, err := s.router.StartSessionWithApproval(req.Backend, req.Cwd, req.InitialMessage, req.Model, true)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
