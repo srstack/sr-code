@@ -100,9 +100,8 @@ export async function loadSidebar() {
 
 export function renderSidebarSessions(allSessions) {
   if (!workspaceList) return;
-  const roots = allSessions.filter(s => !s.is_subagent);
   tree = subagentTree(allSessions);
-  const { children, unlinked } = tree;
+  const { roots, children } = tree;
   const active = tree.byId.get(currentDetailId);
   const reveal = active?.is_subagent && active.id !== activeChildID;
   activeChildID = active?.is_subagent ? active.id : null;
@@ -203,12 +202,6 @@ export function renderSidebarSessions(allSessions) {
     Date.parse(b.unread_at) - Date.parse(a.unread_at) || byRecent(a, b));
   paintSection('sidebar-pinned', 'Pinned', pinned);
 
-  const wasOpen = document.querySelector('#sidebar-unlinked details')?.open;
-  paintHTML('sidebar-unlinked', unlinked.length ? `<details>
-    <summary class="sidebar-heading">Unlinked subagents <span>${unlinked.length}</span></summary>
-    <ul class="sidebar-list">${unlinked.map(s => renderItem(s)).join('')}</ul>
-    </details>` : '');
-  if (wasOpen && unlinked.length) document.querySelector('#sidebar-unlinked details').open = true;
   renderWorkspaces(roots, labels, rows => rows.map(s => renderItem(s)).join(''));
   updateSidebarActive();
   if (reveal) {
