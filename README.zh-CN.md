@@ -79,6 +79,14 @@ dsh 和 Kimi 的可选原生网页界面分别使用端口 `7781` 和 `7783`，�
 
 如果自定义了 `--data-dir`，两条命令要使用同一个目录。直接监听非回环地址时程序会要求设置密码，隧道转发到回环地址时不会触发这项检查。参阅[远程访问指南](docs/remote-access.md)配置 Tailscale 或 Cloudflare Tunnel。还可以在 **Settings → Two-factor auth** 中启用双因素认证。
 
+## Android
+
+原生 Kotlin Android App 支持多服务器切换、独立登录、会话浏览、聊天、权限处理和新建会话选择。
+
+![原生 Android 会话列表](docs/images/android-sessions.png)
+
+查看 [Android 使用与构建指南](android/README.md)，了解界面展示、APK 构建安装和服务器配置。支持 Android 8.0 及以上版本。
+
 ## 配置与开发
 
 - 运行 `./srcode serve --help` 查看全部参数。认证信息、附件和会话偏好默认保存在 `$XDG_DATA_HOME/usher` 或 `~/.local/share/usher`。

@@ -107,6 +107,16 @@ non-loopback bind requires a password. A tunnel to loopback does not trigger
 that check. See the [remote access guide](docs/remote-access.md) for Tailscale
 and Cloudflare Tunnel. **Settings → Two-factor auth** adds a second factor.
 
+## Android
+
+The native Kotlin Android app supports multiple servers, per-server sign-in,
+session browsing, chat, permission responses, and new-session pickers.
+
+![Native Android session list](docs/images/android-sessions.png)
+
+See the [Android guide](android/README.md) for screenshots, build instructions,
+APK installation, and server setup. Android 8.0 or newer is supported.
+
 ## Configuration and development
 
 - Run `./srcode serve --help` for all flags. State defaults to `$XDG_DATA_HOME/usher` or `~/.local/share/usher`. It includes authentication data, attachments and session preferences.
