@@ -16,7 +16,7 @@ import (
 	"github.com/nexustar/usher/internal/core"
 )
 
-// Transcript reads Kimi Code 2.x agents/main/wire.jsonl. The prompt and
+// Transcript reads Kimi Code 2.x agents/<id>/wire.jsonl. The prompt and
 // committed loop events are authoritative. context.append_message also
 // contains prompt copies, system injections and replayed model context.
 type Transcript struct{}
@@ -82,6 +82,20 @@ func content(raw json.RawMessage) string {
 		}
 	}
 	return strings.Join(parts, "\n")
+}
+
+func wireAgent(path string) string {
+	dir := filepath.Dir(path)
+	if filepath.Base(filepath.Dir(dir)) == "agents" {
+		return filepath.Base(dir)
+	}
+	return "main"
+}
+
+// A wire may contain relayed events from another agent. Keep those out
+// of both the main conversation and each individual child transcript.
+func (e *record) matches(id string) bool {
+	return e.AgentID == "" || e.AgentID == id || id == "" && e.AgentID == "main"
 }
 
 func (e *record) userText() string {
@@ -153,6 +167,11 @@ func ReadMeta(path string) (core.SessionMeta, error) {
 		return core.SessionMeta{}, nil
 	}
 	meta := core.SessionMeta{ID: state.ID, Cwd: state.Cwd, Title: state.Title, StartedAt: timestamp(state.CreatedAt)}
+	if id := wireAgent(path); id != "main" {
+		meta.ParentID, meta.ID, meta.IsSubagent = state.ID, state.ID+"::"+id, true
+		meta.Title = ""
+		meta.StartedAt = time.Time{}
+	}
 	err = readMetadata(path, 0, &meta)
 	if meta.Title == "" {
 		title := []rune(meta.Prompt)
@@ -170,6 +189,7 @@ func ReadMetaTail(path string) (core.SessionMeta, error) {
 }
 
 func readMetadata(path string, tailBytes int64, meta *core.SessionMeta) error {
+	id := wireAgent(path)
 	return scan(path, tailBytes, func(line []byte) {
 		// Tool definitions and system snapshots can be much larger than
 		// the user-visible transcript. Skip them without decoding.
@@ -178,13 +198,16 @@ func readMetadata(path string, tailBytes int64, meta *core.SessionMeta) error {
 			return
 		}
 		var e record
-		if json.Unmarshal(line, &e) != nil || e.AgentID != "" && e.AgentID != "main" {
+		if json.Unmarshal(line, &e) != nil || !e.matches(id) {
 			return
 		}
 		e.updateRuntime(&meta.Runtime)
 		if text := e.userText(); text != "" {
 			if meta.Prompt == "" {
 				meta.Prompt = text
+				if meta.IsSubagent {
+					meta.StartedAt = timestamp(e.Time)
+				}
 			}
 			meta.LastInputAt = timestamp(e.Time)
 		}
@@ -192,7 +215,7 @@ func readMetadata(path string, tailBytes int64, meta *core.SessionMeta) error {
 }
 
 func (Transcript) ReadTurns(path string, limit int) ([]core.Turn, int, error) {
-	a := assembler{tasks: make(map[string]taskInfo)}
+	a := assembler{agentID: wireAgent(path), tasks: make(map[string]taskInfo)}
 	w := core.TurnWindow{Limit: limit}
 	err := scan(path, 0, func(line []byte) {
 		done, _ := a.FeedLine(line)
@@ -243,10 +266,11 @@ func (Transcript) IsTurnAborted(raw []byte) bool {
 }
 
 type assembler struct {
-	rt    core.SessionRuntime
-	cur   *core.Turn
-	tools map[string]int
-	tasks map[string]taskInfo
+	agentID string
+	rt      core.SessionRuntime
+	cur     *core.Turn
+	tools   map[string]int
+	tasks   map[string]taskInfo
 }
 
 func (a *assembler) Model() string { return a.rt.Model }
@@ -277,7 +301,7 @@ func (a *assembler) assistant(at time.Time) *core.Turn {
 
 func (a *assembler) FeedLine(line []byte) ([]core.Turn, *core.TurnPart) {
 	var e record
-	if json.Unmarshal(line, &e) != nil || e.AgentID != "" && e.AgentID != "main" {
+	if json.Unmarshal(line, &e) != nil || !e.matches(a.agentID) {
 		return nil, nil
 	}
 	at := timestamp(e.Time)

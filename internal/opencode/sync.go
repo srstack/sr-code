@@ -106,6 +106,8 @@ func (r *Runtime) persistTombstones() {
 }
 
 type sessionEntry struct {
+	ParentID  string `json:"parentID,omitempty"`
+	Agent     string `json:"agent,omitempty"`
 	ID        string `json:"id"`
 	Title     string `json:"title"`
 	Updated   int64  `json:"updated"`
@@ -123,6 +125,7 @@ type sessionEntry struct {
 // whole duration of a turn, so a timestamp-only freshness check stops syncing
 // minutes into any long turn and the UI freezes at the turn's start.
 type syncMeta struct {
+	parentID, agent  string
 	version          int
 	sourceUpdated    int64
 	sourceActivity   int64
@@ -161,6 +164,8 @@ func syncMetaLine(s sessionEntry, inflight bool, prev syncMeta, hash string) jso
 	return mustMarshal(map[string]any{
 		"type":             "system",
 		"subtype":          "sync-meta",
+		"parentID":         s.ParentID,
+		"agent":            s.Agent,
 		"sessionId":        s.ID,
 		"timestamp":        eventTime(s.Updated),
 		"uuid":             stableUUID("sync-meta", s.ID, hash),
@@ -172,6 +177,15 @@ func syncMetaLine(s sessionEntry, inflight bool, prev syncMeta, hash string) jso
 		"contentChangedAt": changedAt,
 		"fetchHash":        hash,
 	})
+}
+
+// ShadowParent exposes only the relationship recorded by OpenCode.
+func ShadowParent(path string) (parent, agent string) {
+	m, ok := readSyncMeta(path)
+	if !ok || !sessionIDPattern.MatchString(m.parentID) {
+		return "", ""
+	}
+	return m.parentID, m.agent
 }
 
 // readSyncMeta returns the marker from a shadow's tail.
@@ -200,6 +214,8 @@ func readSyncMeta(path string) (meta syncMeta, ok bool) {
 	for sc.Scan() {
 		var ev struct {
 			Subtype          string `json:"subtype"`
+			ParentID         string `json:"parentID"`
+			Agent            string `json:"agent"`
 			MetaV            int    `json:"metaV"`
 			SourceUpdated    int64  `json:"sourceUpdated"`
 			SourceActivity   int64  `json:"sourceActivity"`
@@ -214,6 +230,8 @@ func readSyncMeta(path string) (meta syncMeta, ok bool) {
 		if ev.Subtype == "sync-meta" && ev.SourceUpdated > 0 {
 			meta = syncMeta{
 				version:          ev.MetaV,
+				parentID:         ev.ParentID,
+				agent:            ev.Agent,
 				sourceUpdated:    ev.SourceUpdated,
 				sourceActivity:   ev.SourceActivity,
 				inflight:         ev.Inflight,
@@ -250,7 +268,7 @@ const inflightRefetchCeiling = 30 * time.Minute
 
 func shadowFresh(path string, s sessionEntry) bool {
 	m, ok := readSyncMeta(path)
-	if !ok || m.version < syncMetaVersion || m.sourceUpdated < s.Updated {
+	if !ok || m.parentID != s.ParentID || m.version < syncMetaVersion || m.sourceUpdated < s.Updated {
 		return false
 	}
 	if s.Activity > 0 && m.sourceActivity > 0 && m.sourceActivity != s.Activity {
@@ -340,11 +358,8 @@ func (r *Runtime) sessionEntryFor(ctx context.Context, id string) (*sessionEntry
 	if s.ID == "" || s.Location.Directory == "" {
 		return nil, nil
 	}
-	return &sessionEntry{
-		ID: s.ID, Title: s.Title, Directory: s.Location.Directory,
-		Created: s.Time.Created, Updated: s.Time.Updated,
-		Activity: s.activityTotal(),
-	}, nil
+	entry := s.entry()
+	return &entry, nil
 }
 
 // failedSync remembers (id, updated) pairs whose export already failed, so a

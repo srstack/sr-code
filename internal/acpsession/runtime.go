@@ -27,7 +27,7 @@ type Profile struct {
 	TextDeltas  bool
 	ModelChoice func(group, item Choice) backend.Model
 	// AfterPrompt runs after a successful RPC with streaming still attached.
-	AfterPrompt func(ctx context.Context, conn *acp.Conn, id string, fresh bool) error
+	AfterPrompt func(ctx context.Context, conn *acp.Conn, id string, fresh bool, started time.Time) error
 }
 
 type Runtime struct {
@@ -286,7 +286,8 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 		var answer AnswerStream
 		var settle func(context.Context) error
 		if after := r.profile.AfterPrompt; after != nil {
-			settle = func(ctx context.Context) error { return after(ctx, w.conn, w.id, fresh) }
+			startedAt := time.Now()
+			settle = func(ctx context.Context) error { return after(ctx, w.conn, w.id, fresh, startedAt) }
 		}
 		observed, err := w.conn.StreamPromptUntil(ctx, w.id, prompt, func(u acp.Update) {
 			if r.profile.TextDeltas && answer.Feed(u, emit) {

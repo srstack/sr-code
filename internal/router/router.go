@@ -143,9 +143,11 @@ func (r *Router) Backends() []string {
 	return out
 }
 
-// ReadOnly reports whether a session's backend is transcript-only — registered
-// with a nil Runtime, so it can be listed and read but never sent to.
+// ReadOnly covers both transcript-only backends and parent-owned logs.
 func (r *Router) ReadOnly(id string) bool {
+	if sess, ok := r.discovery.Get(id); ok && r.subagentReadOnly(sess) {
+		return true
+	}
 	b, ok := r.backends[r.backendOf(id)]
 	return ok && b.Runtime == nil
 }
@@ -165,7 +167,7 @@ func (r *Router) subagentReadOnly(sess core.Session) bool {
 		return false
 	}
 	switch r.backendOf(sess.ID) {
-	case "kiro", "kiro-legacy":
+	case "kiro-legacy":
 		return false
 	}
 	return true
@@ -726,9 +728,7 @@ func (r *Router) publishTurn(id string, tok *sendToken, asm backendpkg.Assembler
 		// The web refreshes cached session metadata as soon as it receives this
 		// event. Ingest the final jsonl state synchronously first instead of
 		// racing the asynchronous fsnotify Write event.
-		if path, ok := r.discovery.Path(id); ok {
-			r.discovery.Upsert(path)
-		}
+		r.discovery.Refresh(tok.backend, id)
 		ev.Raw = r.enrichExitWithTurnTimestamps(id, ev.Raw, started)
 	}
 	// Only successful terminal events qualify. Errors, stops, intermediate

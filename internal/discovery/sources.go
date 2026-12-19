@@ -10,6 +10,7 @@ import (
 	"github.com/nexustar/usher/internal/core"
 	"github.com/nexustar/usher/internal/jsonl"
 	"github.com/nexustar/usher/internal/kiro"
+	"github.com/nexustar/usher/internal/opencode"
 	piagent "github.com/nexustar/usher/internal/pi"
 )
 
@@ -203,14 +204,18 @@ func (s KiroSource) IsSessionFile(path string) bool {
 		return false
 	}
 	parts := strings.Split(rel, string(os.PathSeparator))
-	return len(parts) == 3 && strings.HasPrefix(parts[1], "sess_") && parts[2] == "messages.jsonl"
+	if len(parts) < 3 || parts[0] == ".." || !strings.HasPrefix(parts[1], "sess_") {
+		return false
+	}
+	return len(parts) == 3 && parts[2] == "messages.jsonl" ||
+		len(parts) == 4 && parts[2] == "sub-executions" && strings.HasSuffix(parts[3], ".jsonl") && len(parts[3]) > 6
 }
 
 func (s KiroSource) SessionID(path string) string {
 	if !s.IsSessionFile(path) {
 		return ""
 	}
-	return filepath.Base(filepath.Dir(path))
+	return kiro.TranscriptID(path)
 }
 
 func (s KiroSource) ReadMeta(path string) (core.SessionMeta, error) {
@@ -293,12 +298,23 @@ func (s OpenCodeSource) SessionID(path string) string {
 }
 
 func (s OpenCodeSource) ReadMeta(path string) (core.SessionMeta, error) {
-	return jsonl.ReadSessionMeta(path)
+	meta, err := jsonl.ReadSessionMeta(path)
+	if parent, agent := opencode.ShadowParent(path); parent != "" {
+		meta.ParentID, meta.IsSubagent = parent, true
+		if meta.Title == "" {
+			meta.AgentName = agent
+		}
+	}
+	return meta, err
 }
 
 // ReadMetaTail refreshes only tail-derived fields for a known session.
 func (s OpenCodeSource) ReadMetaTail(path string) (core.SessionMeta, error) {
-	return jsonl.ReadSessionMetaTail(path)
+	meta, err := jsonl.ReadSessionMetaTail(path)
+	if parent, _ := opencode.ShadowParent(path); parent != "" {
+		meta.ParentID, meta.IsSubagent = parent, true
+	}
+	return meta, err
 }
 
 // AgySource scans usher's shadow transcripts for Antigravity CLI sessions.

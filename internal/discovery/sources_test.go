@@ -119,3 +119,64 @@ func TestCodexSource_IsSessionFile(t *testing.T) {
 		}
 	}
 }
+
+func TestKiroSubExecution(t *testing.T) {
+	root := t.TempDir()
+	src := NewKiroSource(root)
+	dir := filepath.Join(root, "project", "sess_parent")
+	path := filepath.Join(dir, "sub-executions", "abc12345.jsonl")
+	writeFile(t, filepath.Join(dir, "session.json"), `{"id":"sess_parent","title":"main","workspacePaths":["/work"]}`)
+	writeFile(t, path, `{"payload":{"type":"assistant","content":"child"}}`)
+	meta, err := src.ReadMeta(path)
+	if err != nil || !meta.IsSubagent || meta.ID != "sess_parent::abc12345" || meta.ParentID != "sess_parent" || src.SessionID(path) != meta.ID || meta.Cwd != "/work" || meta.Title == "main" {
+		t.Fatalf("child %+v %v", meta, err)
+	}
+	if src.IsSessionFile(filepath.Join(dir, "tool-outputs", "abc12345.jsonl")) {
+		t.Fatal("tool output treated as child")
+	}
+}
+
+func TestOpenCodeChildMeta(t *testing.T) {
+	root := t.TempDir()
+	src := NewOpenCode2Source(root)
+	path := filepath.Join(root, "project", "ses_Child.jsonl")
+	writeFile(t, path, `{"type":"ai-title","aiTitle":"Check UI"}
+{"type":"system","subtype":"sync-meta","sourceUpdated":100,"agent":"explore","parentID":"ses_Parent"}`)
+	meta, err := src.ReadMeta(path)
+	if err != nil || !meta.IsSubagent || meta.ParentID != "ses_Parent" || meta.Title != "Check UI" {
+		t.Fatalf("child %+v %v", meta, err)
+	}
+	tail, err := src.ReadMetaTail(path)
+	if err != nil || !tail.IsSubagent || tail.ParentID != meta.ParentID {
+		t.Fatalf("tail %+v %v", tail, err)
+	}
+}
+
+func TestLegacyKiroChildTitle(t *testing.T) {
+	root := t.TempDir()
+	src := NewKiroLegacySource(root)
+	path := filepath.Join(root, "cli", "child.jsonl")
+	writeFile(t, path, "")
+	writeFile(t, filepath.Join(root, "cli", "child.json"), `{"title":"Review migration","parent_session_id":"owner"}`)
+	meta, err := src.ReadMeta(path)
+	if err != nil || !meta.IsSubagent || meta.ParentID != "owner" || meta.Title != "Review migration" || meta.AgentName == "kiro" {
+		t.Fatalf("child %+v %v", meta, err)
+	}
+}
+
+func TestRefreshKimiBeforeFirstWatchEvent(t *testing.T) {
+	root := t.TempDir()
+	d, err := NewMulti(nil, NewKimiSource(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.watcher.Close()
+	dir := filepath.Join(root, "wd_test", "session_demo")
+	writeFile(t, filepath.Join(dir, "state.json"), `{"id":"session_demo","cwd":"/tmp"}`)
+	wire := filepath.Join(dir, "agents", "main", "wire.jsonl")
+	writeFile(t, wire, `{"type":"turn.prompt","agentId":"main","input":"hello","time":1000}`)
+	d.Refresh("kimi", "session_demo")
+	if path, ok := d.Path("session_demo"); !ok || path != wire {
+		t.Fatalf("missing session on first turn exit: %q", path)
+	}
+}
