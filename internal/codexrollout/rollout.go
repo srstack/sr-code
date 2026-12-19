@@ -249,12 +249,7 @@ func ReadSessionMeta(path string) (core.SessionMeta, error) {
 				Effort string `json:"effort"`
 			}
 			if json.Unmarshal(l.Payload, &p) == nil {
-				if p.Model != "" {
-					meta.Runtime.Model = p.Model
-				}
-				if p.Effort != "" {
-					meta.Runtime.Effort = p.Effort
-				}
+				meta.Runtime.MergeModel(p.Model, p.Effort)
 			}
 		}
 	}

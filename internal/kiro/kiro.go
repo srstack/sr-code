@@ -248,8 +248,12 @@ func (r *Runtime) applyModel(ctx context.Context, w *worker, model string, setti
 		}
 	}
 	if effort != "" && effort != settings["effortLevel"] {
-		if _, err := w.conn.SessionSetConfigOption(ctx, w.id, "effortLevel", effort); err != nil {
+		confirmed, err := w.conn.SessionSetConfigOption(ctx, w.id, "effortLevel", effort)
+		if err != nil {
 			return fmt.Errorf("kiro set effort %q: %w", effort, err)
+		}
+		if confirmed["model"] != "" && confirmed["model"] != name {
+			return fmt.Errorf("kiro did not confirm selection %q", model)
 		}
 	}
 	return nil

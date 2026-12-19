@@ -29,6 +29,7 @@ const SHELL = [
   '/terminal.js',
   '/interaction.js',
   '/dropdown.js',
+  '/model-options.js',
   '/filesview.js',
   '/files-highlight.js',
   '/trajectory.js',

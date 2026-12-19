@@ -108,12 +108,7 @@ func (e *record) userText() string {
 func (e *record) updateRuntime(rt *core.SessionRuntime) {
 	switch e.Type {
 	case "profile.bind", "config.update":
-		if e.ModelAlias != "" {
-			rt.Model = e.ModelAlias
-		}
-		if e.ThinkingEffort != "" {
-			rt.Effort = e.ThinkingEffort
-		}
+		rt.MergeModel(e.ModelAlias, e.ThinkingEffort)
 	case "usage.record":
 		if e.UsageScope == "" || e.UsageScope == "turn" {
 			rt.ContextTokens = e.Usage.InputOther + e.Usage.InputCacheRead + e.Usage.InputCacheCreation + e.Usage.Output

@@ -68,20 +68,39 @@ func (e agySessionEntry) updatedTime() time.Time {
 
 func parseLoadConfig(raw json.RawMessage) (model, effort string) {
 	var doc struct {
-		ConfigOptions []struct {
-			ID           string `json:"id"`
-			CurrentValue string `json:"currentValue"`
-		} `json:"configOptions"`
+		ConfigOptions json.RawMessage `json:"configOptions"`
+		Models        struct {
+			Current string `json:"currentModelId"`
+		} `json:"models"`
 	}
 	if json.Unmarshal(raw, &doc) != nil {
 		return "", ""
 	}
-	for _, co := range doc.ConfigOptions {
+	model, effort = parseOptions(doc.ConfigOptions)
+	if model == "" {
+		return splitAgyModel(doc.Models.Current)
+	}
+	return model, effort
+}
+
+func parseOptions(raw json.RawMessage) (model, effort string) {
+	var options []struct {
+		ID      string `json:"id"`
+		Current any    `json:"currentValue"`
+	}
+	if json.Unmarshal(raw, &options) != nil {
+		return "", ""
+	}
+	for _, co := range options {
+		value, ok := co.Current.(string)
+		if !ok {
+			continue
+		}
 		switch co.ID {
 		case "model":
-			model = co.CurrentValue
+			model = value
 		case "thought_level", "effortLevel":
-			effort = co.CurrentValue
+			effort = value
 		}
 	}
 	return model, effort
