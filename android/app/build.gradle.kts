@@ -30,6 +30,16 @@ android {
         }
     }
 
+    flavorDimensions += "compatibility"
+
+    productFlavors {
+        create("legacy") {
+            dimension = "compatibility"
+            minSdk = 23
+            targetSdk = 23
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
