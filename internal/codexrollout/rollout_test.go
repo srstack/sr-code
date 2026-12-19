@@ -699,3 +699,20 @@ func TestMCPCompletionUpdatesRunningCard(t *testing.T) {
 		t.Fatalf("completed = %+v", turn)
 	}
 }
+
+func TestSubagentParentFormats(t *testing.T) {
+	for _, tc := range []struct{ source, parent, name string }{
+		{`"source":{"subagent":"review"},"thread_source":"subagent","forked_from_id":"root"`, "root", "review"},
+		{`"source":{"subagent":{"thread_spawn":{"parent_thread_id":"nested","agent_nickname":"Ada"}}},"forked_from_id":"other"`, "nested", "Ada"},
+		{`"source":"vscode","forked_from_id":"ordinary"`, "", ""},
+	} {
+		path := filepath.Join(t.TempDir(), "rollout.jsonl")
+		if err := os.WriteFile(path, []byte(`{"type":"session_meta","payload":{"id":"child",`+tc.source+`}}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		meta, err := ReadSessionMeta(path)
+		if err != nil || meta.IsSubagent != (tc.parent != "") || meta.ParentID != tc.parent || meta.AgentName != tc.name {
+			t.Errorf("%s: %+v %v", tc.source, meta, err)
+		}
+	}
+}

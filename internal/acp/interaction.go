@@ -16,6 +16,25 @@ type interactionTurn struct {
 	tools map[string]Update
 }
 
+// SetBackgroundInteractions lets a session-bound worker ask for approval
+// during a later task notification, after the foreground context is gone.
+// Only explicitly session-addressed requests use this fallback.
+func (c *Conn) SetBackgroundInteractions(id string, enabled bool) {
+	c.updateMu.Lock()
+	defer c.updateMu.Unlock()
+	if c.background != nil {
+		if enabled && c.background.id == id {
+			return
+		}
+		c.background.stop()
+		c.background = nil
+	}
+	if enabled && c.turn != nil && c.turn.id == id && c.turn.ctx.Err() == nil {
+		ctx, stop := context.WithCancel(context.Background())
+		c.background = &interactionTurn{id: id, ctx: ctx, stop: stop, tools: map[string]Update{}}
+	}
+}
+
 func (t *interactionTurn) observe(u Update) {
 	if u.ToolCallID == "" {
 		return

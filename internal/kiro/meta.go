@@ -4,15 +4,31 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/nexustar/usher/internal/core"
 )
 
+// TranscriptID scopes sub-execution logs to their owning Kiro session.
+func TranscriptID(path string) string {
+	dir := filepath.Dir(path)
+	if filepath.Base(dir) == "sub-executions" {
+		return filepath.Base(filepath.Dir(dir)) + "::" + strings.TrimSuffix(filepath.Base(path), ".jsonl")
+	}
+	return filepath.Base(dir)
+}
+
 // ReadSessionMeta builds the discovery descriptor from session.json plus the
 // transcript tail (last user prompt time, latest context usage).
 func ReadSessionMeta(path string) (core.SessionMeta, error) {
-	meta := core.SessionMeta{ID: filepath.Base(filepath.Dir(path))}
-	s, err := readSessionJSON(filepath.Dir(path))
+	meta := core.SessionMeta{ID: TranscriptID(path)}
+	dir := filepath.Dir(path)
+	if filepath.Base(dir) == "sub-executions" {
+		dir = filepath.Dir(dir)
+		meta.ParentID = filepath.Base(dir)
+		meta.IsSubagent = true
+	}
+	s, err := readSessionJSON(dir)
 	if err != nil {
 		return meta, err
 	}
@@ -31,6 +47,10 @@ func ReadSessionMeta(path string) (core.SessionMeta, error) {
 	}
 	if meta.LastEventAt.IsZero() {
 		meta.LastEventAt = s.LastModifiedAt
+	}
+	if meta.IsSubagent {
+		meta.Title = "Subagent"
+		meta.StartedAt, meta.LastInputAt = meta.LastEventAt, meta.LastEventAt
 	}
 	fillTail(path, &meta)
 	return meta, nil

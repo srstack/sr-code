@@ -59,3 +59,33 @@ func TestLiveV2FetchInflight(t *testing.T) {
 		t.Error("shadowFresh = true for a mid-turn session")
 	}
 }
+
+// TestLiveV2Children uses the native service as the source of truth. Mirror
+// only children, and only into this test's temporary shadow directory.
+func TestLiveV2Children(t *testing.T) {
+	rt, root := liveRuntime(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	entries, err := v2ListSessions(ctx, rt.Cmd())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := 0
+	for _, s := range entries {
+		if s.ParentID == "" {
+			continue
+		}
+		path := logPath(root, s.Directory, s.ID)
+		if err := v2FetchSession(ctx, rt, s, path); err != nil {
+			t.Fatal(err)
+		}
+		if parent, _ := ShadowParent(path); parent != s.ParentID {
+			t.Fatal("child lost parent in mirror")
+		}
+		seen++
+	}
+	if seen == 0 {
+		t.Skip("no native child sessions")
+	}
+	t.Logf("mirrored %d children out of %d sessions", seen, len(entries))
+}

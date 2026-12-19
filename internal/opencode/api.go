@@ -168,6 +168,7 @@ func apiDelete(ctx context.Context, cmd, path string) error {
 type v2Session struct {
 	ID       string `json:"id"`
 	ParentID string `json:"parentID"`
+	Agent    string `json:"agent"`
 	Title    string `json:"title"`
 	Time     struct {
 		Created int64 `json:"created"`
@@ -177,6 +178,19 @@ type v2Session struct {
 		Directory string `json:"directory"`
 	} `json:"location"`
 	Tokens *tokenUsage `json:"tokens"`
+}
+
+func (s v2Session) entry() sessionEntry {
+	return sessionEntry{
+		ID:        s.ID,
+		ParentID:  s.ParentID,
+		Agent:     s.Agent,
+		Title:     s.Title,
+		Directory: s.Location.Directory,
+		Created:   s.Time.Created,
+		Updated:   s.Time.Updated,
+		Activity:  s.activityTotal(),
+	}
 }
 
 // activityTotal is the session's cumulative token sum — a liveness signal
@@ -195,8 +209,8 @@ type v2Page struct {
 	} `json:"cursor"`
 }
 
-// v2ListSessions returns root sessions (subagent children excluded) across
-// all projects, newest first, capped at 500.
+// v2ListSessions returns sessions including read-only children across
+// all projects, newest first. Children do not consume the root budget.
 //
 // The API's cursor.next is always set — even past the end, where it returns
 // the same page again — so pagination stops when a page adds no new ids.
@@ -204,7 +218,8 @@ func v2ListSessions(ctx context.Context, cmd string) ([]sessionEntry, error) {
 	var out []sessionEntry
 	seen := map[string]bool{}
 	cursor := ""
-	for pages := 0; pages < 10 && len(out) < 500; pages++ {
+	roots := 0
+	for pages := 0; pages < 10 && roots < 500; pages++ {
 		params := []string{"limit=200"}
 		if cursor != "" {
 			params = append(params, "cursor="+cursor)
@@ -222,18 +237,14 @@ func v2ListSessions(ctx context.Context, cmd string) ([]sessionEntry, error) {
 				continue
 			}
 			seen[s.ID] = true
-			if s.ID == "" || s.ParentID != "" || s.Location.Directory == "" {
+			if s.ID == "" || s.Location.Directory == "" {
 				continue
 			}
 			added++
-			out = append(out, sessionEntry{
-				ID:        s.ID,
-				Title:     s.Title,
-				Directory: s.Location.Directory,
-				Created:   s.Time.Created,
-				Updated:   s.Time.Updated,
-				Activity:  s.activityTotal(),
-			})
+			if s.ParentID == "" {
+				roots++
+			}
+			out = append(out, s.entry())
 		}
 		if page.Cursor.Next == "" || len(page.Data) == 0 || added == 0 {
 			break

@@ -8,7 +8,7 @@ import {
   restoreDraft, clearDraft, growPrompt, appendDraft,
   draftFiles, setDraftFiles, promptText, displaySessionTitle,
   pushSendHistory, historyNavigate, resetHistoryNav,
-  registerRefreshSubtitle, loadModelCatalogs, refreshAgyModels, fetchSessions,
+  getLastSessions, registerRefreshSubtitle, loadModelCatalogs, refreshAgyModels, fetchSessions,
 } from './state.js';
 import {
   renderMarkdown, appendChatMessage, renderToolPart, renderThinkingPart,
@@ -20,7 +20,8 @@ import { setupTerminal } from './terminal.js';
 import { setupSendQueue } from './sendqueue.js';
 import { setupFilesPanel, fileQuote } from './filesview.js';
 import { render as renderTrajectory } from './trajectory.js';
-import { loadSidebar } from './sidebar.js';
+import { loadSidebar, parentOf, renderSidebarSessions } from './sidebar.js';
+import { shortAgentID } from './subagents.js';
 import { loadList } from './list.js';
 import { makeDropdown } from './dropdown.js';
 
@@ -811,6 +812,7 @@ export async function showDetail(id) {
   const readOnly = !!sess.read_only;
 
   if (sess.is_subagent) {
+    renderSidebarSessions(getLastSessions());
     root.innerHTML = `
       <div class="detail-row">
       <div class="detail-col"><div id="chat-scroll" class="chat-area session-transcript" data-backend="${esc(sess.backend || '')}"></div><div id="traj-root" class="traj-root" hidden></div></div>
@@ -1148,6 +1150,12 @@ export async function showDetail(id) {
   if (epoch !== detailEpoch || id !== currentDetailId || !chatEl.isConnected) return;
   openEventStream(id, chatEl, queue, followSessionModel);
 }
+
+window.addEventListener('subagent-updated', ({ detail: id }) => {
+  if (id === currentDetailId && document.getElementById('chat-scroll')?.dataset.sessionId === id) {
+    loadTranscript(id);
+  }
+});
 
 // Subagents are read-only and intentionally do not stream partial output.
 // Their lightweight server-side watcher emits subprocess.exit when a child
@@ -1633,11 +1641,13 @@ function renderSessionSubtitle(sess) {
   // session. The chevron sits OUTSIDE the truncating title span so a long
   // title can't ellipsize it away.
   if (sess.is_subagent) {
+    const parent = parentOf(sess.id);
+    const back = parent ? `<a class="subagent-parent" href="#/s/${encodeURIComponent(parent.id)}" title="${esc(parent.title || parent.id)}">‹ Parent</a>` : '';
     subtitle.innerHTML =
       backendMark(sess.backend) +
       `<span class="subtitle-left">` +
-        `<strong class="session-title">${esc(displaySessionTitle(sess.title) || sess.agent_name || '(subagent)')}</strong>` +
-        `<span class="session-id">${esc(sess.id.slice(0, 8))}</span>` +
+        back + `<strong class="session-title">${esc(displaySessionTitle(sess.title) || sess.agent_name || 'Subagent')}</strong>` +
+        `<span class="session-id">${esc(shortAgentID(sess.id))}</span>` +
         `<span class="session-cwd">${esc(sess.cwd || '')}</span>` +
       `</span>`;
     return;

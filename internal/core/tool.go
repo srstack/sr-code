@@ -38,6 +38,19 @@ func (p *TurnPart) RecordToolInput(raw json.RawMessage) {
 	}
 	name := strings.ToLower(toolNameCleaner.Replace(p.ToolName))
 	switch name {
+	case "agent", "task", "subagent", "spawnagent", "invokesubagent", "dispatchagent", "delegatetask":
+		role, _ := argText(args, "subagent_type", "agent_type", "agent", "role", "TypeName", "Role")
+		task, _ := argText(args, "description", "subject", "task", "message", "prompt", "Prompt", "task_id", "taskId")
+		if task != "" {
+			p.ToolTarget, _ = bounded(task, 512)
+		}
+		if role != "" {
+			p.ToolDetail, _ = bounded(role, 128)
+		}
+	case "subagentresponse":
+		if response, _ := argText(args, "response"); response != "" {
+			p.ToolDetail, _ = bounded(response, 8192)
+		}
 	case "bash", "shell", "localshell", "exec", "execcommand", "execute", "runcommand", "executebash":
 		if cmd, _ := argText(args, "command", "cmd", "CommandLine", "command_line"); cmd != "" {
 			cmd, _ = bounded(cmd, 8192)
@@ -80,7 +93,7 @@ func (p *TurnPart) RecordToolInput(raw json.RawMessage) {
 			}
 			p.ToolDetail = strings.Join(fields, " · ")
 		}
-	case "websearch", "searchweb", "webfetch", "fetchurl", "readurlcontent", "fetch", "skill", "taskoutput", "taskget", "taskstop", "taskupdate", "task", "agent", "taskcreate":
+	case "websearch", "searchweb", "webfetch", "fetchurl", "readurlcontent", "fetch", "skill", "taskoutput", "taskget", "taskstop", "taskupdate", "taskcreate":
 		if target, _ := argText(args, "url", "Url", "query", "Query", "skill", "description", "subject", "task_id", "taskId"); target != "" {
 			p.ToolTarget, _ = bounded(target, 2048)
 		}

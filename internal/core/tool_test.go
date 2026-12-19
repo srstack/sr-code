@@ -73,3 +73,18 @@ func TestTaskDetails(t *testing.T) {
 		t.Fatal(p)
 	}
 }
+
+func TestDelegationToolDetails(t *testing.T) {
+	for _, tc := range []struct{ name, args string }{
+		{"invoke_subagent", `{"TypeName":"review","Prompt":"verify"}`},
+		{"subagent", `{"agent":"review","description":"verify","prompt":"longer"}`},
+		{"Agent", `{"subagent_type":"review","description":"verify"}`},
+		{"spawn_agent", `{"agent_type":"review","message":"verify"}`},
+	} {
+		p := TurnPart{ToolName: tc.name}
+		p.RecordToolInput([]byte(tc.args))
+		if p.ToolTarget != "verify" || p.ToolDetail != "review" {
+			t.Errorf("%s %+v", tc.name, p)
+		}
+	}
+}

@@ -10,6 +10,7 @@ import {
   editorUrl, pendingPermissionCount,
 } from './state.js';
 import { statusDot, backendMark } from './render.js';
+import { subagentTree, shortAgentID } from './subagents.js';
 import { loadList } from './list.js';
 
 // --- sidebar-private state ---
@@ -18,6 +19,9 @@ import { loadList } from './list.js';
 // from restarting (jumping back to its bright peak) on every poll.
 const lastSessionSections = new Map();
 const subagentExpanded = new Set();
+let activeChildID;
+let tree = subagentTree([]);
+export function parentOf(id) { return tree.parent.get(id); }
 const workspaceList = document.getElementById('sidebar-sessions');
 const reorderWorkspaces = document.getElementById('sidebar-reorder');
 const WORKSPACE_ORDER_KEY = 'usher.workspaceOrder';
@@ -76,9 +80,20 @@ export async function loadSidebar() {
     // sidebar from this cache on selection, and it must still see subagents
     // or expanded child rows would blink out until the next poll. Unread
     // bookkeeping stays root-only — subagents are read-only and never run.
+    const previous = tree.byId.get(currentDetailId);
+    const previousOwner = parentOf(currentDetailId);
     setLastSessions(sessions);
     renderSidebarSessions(sessions);
-    updateSidebarActive();
+    const current = tree.byId.get(currentDetailId);
+    // Some child logs never emit a top-level turn completion marker.
+    if (current?.is_subagent) {
+      if (current.last_event_at !== previous?.last_event_at) {
+        window.dispatchEvent(new CustomEvent('subagent-updated', { detail: current.id }));
+      }
+      if (parentOf(current.id)?.id !== previousOwner?.id || current.title !== previous?.title) {
+        refreshSubtitle(current.id);
+      }
+    }
     updateTabBadge();
   } catch {/* server may be down briefly */}
 }
@@ -86,16 +101,16 @@ export async function loadSidebar() {
 export function renderSidebarSessions(allSessions) {
   if (!workspaceList) return;
   const roots = allSessions.filter(s => !s.is_subagent);
-  const children = new Map();
-  for (const s of allSessions) {
-    if (!s.is_subagent || !s.parent_id) continue;
-    if (!children.has(s.parent_id)) children.set(s.parent_id, []);
-    children.get(s.parent_id).push(s);
+  tree = subagentTree(allSessions);
+  const { children, unlinked } = tree;
+  const active = tree.byId.get(currentDetailId);
+  const reveal = active?.is_subagent && active.id !== activeChildID;
+  activeChildID = active?.is_subagent ? active.id : null;
+  if (reveal) {
+    for (let owner = parentOf(active.id); owner; owner = parentOf(owner.id)) {
+      subagentExpanded.add(owner.id);
+    }
   }
-  // Keep the parent expanded while its subagent is the one on screen, so the
-  // active child row stays visible across the 5s re-render.
-  const active = allSessions.find(s => s.id === currentDetailId);
-  if (active?.is_subagent && active.parent_id) subagentExpanded.add(active.parent_id);
   const visible = roots.filter(s => !s.archived);
   const needsReview = s => s.status === 'awaiting_permission' || pendingPermissionCount(s.id) > 0;
   const review = visible.filter(needsReview);
@@ -104,13 +119,7 @@ export function renderSidebarSessions(allSessions) {
   const pinned = visible.filter(s => s.pinned && !isUnread(s) && !needsReview(s) && s.status !== 'running');
   const labels = workspaceLabels(new Set(roots.map(s => s.cwd).filter(Boolean)));
 
-  // A single row. Subagent rows (child=true) are read-only: indented link,
-  // no kebab. A root row carries the kebab, which offers "Show subagents"
-  // when the session has any — the only way to reveal its children.
-  const renderRow = (s, {child = false, showWorkspace = false} = {}) => {
-    // Every session opens usher's detail view, including transcript-only dsh
-    // sessions (rendered read-only). The native dsh UI stays reachable from
-    // the Interfaces list, not from these rows.
+  const renderRow = (s, depth, showWorkspace) => {
     const href = '#/s/' + encodeURIComponent(s.id);
     const permissions = pendingPermissionCount(s.id);
     const dot = permissions || s.status === 'awaiting_permission'
@@ -121,16 +130,21 @@ export function renderSidebarSessions(allSessions) {
     const auto = s.auto_approve
       ? '<span class="auto-dot" title="auto-approve enabled">ϟ</span>'
       : '';
-    const title = s.title || '(untitled)';
+    const title = s.title || (s.agent_name?.startsWith('agent-') ? '' : s.agent_name) || (s.is_subagent ? 'Subagent' : '(untitled)');
     const mark = backendMark(s.backend);
-    if (child) {
-      return `<li class="sidebar-item subagent-row">
-        <a href="${esc(href)}" data-route="s:${esc(s.id)}" title="${esc(title)}">${mark}${dot}${auto}${esc(title)}</a>
+    const subs = children.get(s.id) || [];
+    const expanded = subagentExpanded.has(s.id);
+    const toggle = subs.length ? `<button type="button" class="subagent-toggle" data-id="${esc(s.id)}"
+      aria-expanded="${expanded}" aria-label="${expanded ? 'Hide' : 'Show'} ${subs.length} subagents" title="Subagents">
+      <span aria-hidden="true">›</span>${subs.length}</button>` : '';
+    if (s.is_subagent) {
+      return `<li class="sidebar-item subagent-row" style="--depth:${Math.min(depth, 5)}">
+        ${toggle}<a href="${esc(href)}" data-route="s:${esc(s.id)}" title="${esc(title)}">
+        ${mark}${dot}<span>${esc(title)}</span><small>${esc(shortAgentID(s.id))}</small></a>
       </li>`;
     }
     const liClass = s.archived ? 'sidebar-item archived-row' : 'sidebar-item';
     const workspace = labels.get(s.cwd) || 'Unknown workspace';
-    const subs = children.get(s.id) || [];
     const archAction = s.archived ? 'unarchive' : 'archive';
     const archTitle = s.archived ? 'unarchive' : 'archive';
     // Transcript-only backends (e.g. dsh) can't be deleted, so hide the
@@ -150,7 +164,7 @@ export function renderSidebarSessions(allSessions) {
         </a>`
       : `<a href="${esc(href)}" data-route="s:${esc(s.id)}" title="${esc(title)}">${mark}${dot}${auto}${esc(title)}</a>`;
     return `<li class="${liClass}">
-      ${link}
+      ${toggle}${link}
       <span class="row-actions">
         <button class="row-action-btn" type="button" data-quick="${archAction}" data-id="${esc(s.id)}" title="${archTitle}" aria-label="${archTitle}">
           ${s.archived
@@ -164,18 +178,15 @@ export function renderSidebarSessions(allSessions) {
         data-pinned="${s.pinned ? '1' : '0'}"
         data-status="${esc(s.status || '')}"
         data-new-cwd="${esc(s.cwd || '')}"
-        data-subagents="${subs.length}"
         data-readonly="${s.read_only ? '1' : '0'}"
         aria-label="session actions" title="more">⋮</button>
     </li>`;
   };
 
-  // A root row, plus its subagent rows when the user has toggled them on.
-  const renderItem = (s, showWorkspace = false) => {
-    let html = renderRow(s, {showWorkspace});
+  const renderItem = (s, showWorkspace = false, depth = 0) => {
+    let html = renderRow(s, depth, showWorkspace);
     if (subagentExpanded.has(s.id)) {
-      const subs = (children.get(s.id) || []).slice().sort(byRecent);
-      html += subs.map(sub => renderRow(sub, {child: true})).join('');
+      for (const sub of children.get(s.id) || []) html += renderItem(sub, false, depth + 1);
     }
     return html;
   };
@@ -192,8 +203,19 @@ export function renderSidebarSessions(allSessions) {
     Date.parse(b.unread_at) - Date.parse(a.unread_at) || byRecent(a, b));
   paintSection('sidebar-pinned', 'Pinned', pinned);
 
+  const wasOpen = document.querySelector('#sidebar-unlinked details')?.open;
+  paintHTML('sidebar-unlinked', unlinked.length ? `<details>
+    <summary class="sidebar-heading">Unlinked subagents <span>${unlinked.length}</span></summary>
+    <ul class="sidebar-list">${unlinked.map(s => renderItem(s)).join('')}</ul>
+    </details>` : '');
+  if (wasOpen && unlinked.length) document.querySelector('#sidebar-unlinked details').open = true;
   renderWorkspaces(roots, labels, rows => rows.map(s => renderItem(s)).join(''));
   updateSidebarActive();
+  if (reveal) {
+    for (const link of document.querySelectorAll('#sidebar .subagent-row a[aria-current="page"]')) {
+      for (let box = link.closest('details'); box; box = box.parentElement.closest('details')) box.open = true;
+    }
+  }
 }
 
 function renderWorkspaces(roots, labels, renderItems) {
@@ -456,9 +478,7 @@ function openKebabPopover(btn) {
     ? `<a class="kebab-item" data-action="editor" target="usher-editor"
          href="${esc(editorUrl.split('{cwd}').join(cwd))}">Open in editor</a>`
     : '';
-  // Subagents are hidden by default; the kebab is the per-session opt-in to
-  // reveal (or re-hide) this session's read-only child transcripts.
-  const subCount = parseInt(btn.dataset.subagents || '0', 10);
+  const subCount = tree.children.get(id)?.length || 0;
   const subItem = subCount > 0
     ? `<button type="button" class="kebab-item" data-action="subagents" data-id="${esc(id)}">${
         subagentExpanded.has(id) ? 'Hide' : 'Show'} subagents</button>`
@@ -507,6 +527,11 @@ function openKebabPopover(btn) {
 }
 
 document.addEventListener('click', (e) => {
+  const toggle = e.target.closest('.subagent-toggle');
+  if (toggle) {
+    handleKebabAction('subagents', toggle.dataset.id);
+    return;
+  }
   const quick = e.target.closest('.row-action-btn');
   if (quick) {
     e.preventDefault();
@@ -571,7 +596,7 @@ function cancelLongPress() {
 
 if (sidebarEl) {
   sidebarEl.addEventListener('touchstart', (e) => {
-    if (e.touches.length !== 1) return;
+    if (e.touches.length !== 1 || e.target.closest('.subagent-toggle')) return;
     const li = e.target.closest('.sidebar-item');
     const kebab = li && li.querySelector('.kebab-btn');
     if (!kebab) return;
@@ -662,9 +687,10 @@ async function handleKebabAction(action, id, stamp) {
     return;
   }
   if (action === 'subagents') {
+    activeChildID = currentDetailId; // A manual collapse wins over auto-reveal on the next poll.
     if (subagentExpanded.has(id)) subagentExpanded.delete(id);
     else subagentExpanded.add(id);
-    loadSidebar();
+    renderSidebarSessions(getLastSessions());
     return;
   }
   if (action === 'rename') {

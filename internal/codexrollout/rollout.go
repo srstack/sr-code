@@ -20,6 +20,7 @@ package codexrollout
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/json"
 	"io"
 	"os"
@@ -170,25 +171,41 @@ func ReadSessionMeta(path string) (core.SessionMeta, error) {
 		switch l.Type {
 		case "session_meta":
 			var p struct {
-				ID             string `json:"id"`
-				Cwd            string `json:"cwd"`
-				ParentThreadID string `json:"parent_thread_id"`
-				ThreadSource   string `json:"thread_source"`
-				AgentNickname  string `json:"agent_nickname"`
-				AgentPath      string `json:"agent_path"`
+				ID             string          `json:"id"`
+				Cwd            string          `json:"cwd"`
+				ParentThreadID string          `json:"parent_thread_id"`
+				ThreadSource   string          `json:"thread_source"`
+				ForkedFromID   string          `json:"forked_from_id"`
+				Source         json.RawMessage `json:"source"`
+				AgentNickname  string          `json:"agent_nickname"`
+				AgentPath      string          `json:"agent_path"`
 			}
 			if err := json.Unmarshal(l.Payload, &p); err == nil {
 				if p.ID != "" {
 					meta.ID = p.ID
 				}
 				meta.Cwd = p.Cwd
-				meta.IsSubagent = p.ThreadSource == "subagent"
-				if meta.IsSubagent {
-					meta.ParentID = p.ParentThreadID
+				// Older rollouts put spawn metadata under source.subagent.
+				// Review threads only record forked_from_id, which on its
+				// own is also used for ordinary, independently resumable forks.
+				var source struct {
+					Subagent json.RawMessage `json:"subagent"`
 				}
-				meta.AgentName = p.AgentNickname
-				if meta.AgentName == "" {
-					meta.AgentName = p.AgentPath
+				_ = json.Unmarshal(p.Source, &source)
+				var sub struct {
+					Spawn struct {
+						Parent string `json:"parent_thread_id"`
+						Name   string `json:"agent_nickname"`
+						Role   string `json:"agent_role"`
+					} `json:"thread_spawn"`
+				}
+				var kind string
+				_ = json.Unmarshal(source.Subagent, &sub)
+				_ = json.Unmarshal(source.Subagent, &kind)
+				meta.IsSubagent = p.ThreadSource == "subagent" || kind != "" || sub.Spawn.Parent != ""
+				if meta.IsSubagent {
+					meta.ParentID = cmp.Or(p.ParentThreadID, sub.Spawn.Parent, p.ForkedFromID)
+					meta.AgentName = cmp.Or(p.AgentNickname, sub.Spawn.Name, p.AgentPath, sub.Spawn.Role, kind)
 				}
 			}
 		case "event_msg":

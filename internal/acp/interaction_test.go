@@ -161,3 +161,59 @@ IFS= read -r eof
 		t.Fatal("approval survived cancellation")
 	}
 }
+
+func TestBackgroundApprovalAfterPrompt(t *testing.T) {
+	// Use a second RPC as a barrier so requests arrive strictly after
+	// StreamPromptUntil has detached the foreground handler.
+	script := `IFS= read -r prompt
+echo '{"id":1,"result":{"stopReason":"end_turn"}}'
+IFS= read -r barrier
+echo '{"id":"wrong","method":"session/request_permission","params":{"sessionId":"other","toolCall":{"title":"Other"}}}'
+IFS= read -r reply
+case "$reply" in *'"outcome":"cancelled"'*) ;; *) exit 1 ;; esac
+echo '{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":"late","title":"Shell","rawInput":{"command":"echo finished"}}}}'
+echo '{"id":"late","method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"late"},"options":[{"optionId":"yes","kind":"allow_once"}]}}'
+IFS= read -r reply
+case "$reply" in *'"optionId":"yes"'*) ;; *) exit 2 ;; esac
+echo '{"id":2,"result":{}}'
+IFS= read -r eof
+`
+	h := hook.New("")
+	pending, unsubscribe := h.SubscribePending()
+	defer unsubscribe()
+	c, err := StartWorker("sh", []string{"-c", script}, t.TempDir(), h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	foreground, end := context.WithCancel(ctx)
+	_, err = c.StreamPromptUntil(foreground, "s", "go", func(Update) {}, func(context.Context) error {
+		c.SetBackgroundInteractions("s", true)
+		return nil
+	})
+	end()
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.Call(ctx, "barrier", nil)
+		done <- err
+	}()
+	select {
+	case p := <-pending:
+		if p.SessionID != "s" || p.ToolName != "Shell" || !strings.Contains(string(p.ToolInput), "echo finished") {
+			t.Fatalf("wrong approval: %+v", p)
+		}
+		if err := h.Respond(p.ID, hook.Response{Behavior: "allow"}); err != nil {
+			t.Fatal(err)
+		}
+	case err := <-done:
+		t.Fatalf("missing approval: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

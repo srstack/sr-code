@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -77,21 +78,82 @@ done
 }
 
 func TestWaitForIdleStopsAtWorkerBoundary(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "session_demo.lock")
+	home := t.TempDir()
+	const id = "session_demo"
+	path := filepath.Join(home, "locks", "sessions", id+".lock")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(path, []byte(`{"pid":123}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	exited := make(chan struct{})
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := waitForIdle(ctx, path, 123, exited); err != context.Canceled {
+	if _, err := waitForIdle(ctx, home, id, 123, exited, time.Now()); err != context.Canceled {
 		t.Fatalf("ignored cancellation: %v", err)
 	}
 	close(exited)
-	if err := waitForIdle(t.Context(), path, 123, exited); err == nil {
+	if _, err := waitForIdle(t.Context(), home, id, 123, exited, time.Now()); err == nil {
 		t.Fatal("worker exited with a stale lock but turn reported success")
 	}
-	if err := waitForIdle(t.Context(), path, 456, exited); err != nil {
+	if _, err := waitForIdle(t.Context(), home, id, 456, exited, time.Now()); err != nil {
 		t.Fatalf("waited for a different client: %v", err)
+	}
+}
+
+func TestBackgroundOnly(t *testing.T) {
+	const end = `{"type":"turn.ended","time":1100,"agentId":"main","reason":"completed","continuation":"background"}` + "\n"
+	const done = `{"type":"prompt.completed","time":1101,"agentId":"main","reason":"completed"}` + "\n"
+	path := filepath.Join(t.TempDir(), "wire.jsonl")
+	for _, tc := range []struct {
+		name, wire string
+		want       bool
+	}{
+		{"background", end + done, true},
+		{"pending", end, false},
+		{"prompt alone", done, false},
+		{"chained", strings.Replace(end, "background", "turn", 1) + done, false},
+		{"ordinary", strings.Replace(end, "background", "none", 1) + done, false},
+		{"cancelled", end + strings.Replace(done, "completed\"}", "cancelled\"}", 1), false},
+		{"next turn", end + done + `{"type":"turn.prompt","time":1200}`, false},
+		{"task finishing", end + done + `{"type":"task.terminated","time":1200}`, false},
+		{"partial", end + done + `{"type":`, false},
+		{"another agent", strings.ReplaceAll(end+done, "main", "child"), false},
+		{"previous prompt", strings.ReplaceAll(end+done, "110", "90"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(path, []byte(tc.wire), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if got := backgroundOnly(path, time.UnixMilli(1000)); got != tc.want {
+				t.Fatalf("backgroundOnly=%v", got)
+			}
+		})
+	}
+}
+
+func TestForegroundCompletesWithBackgroundLock(t *testing.T) {
+	home := t.TempDir()
+	const id = "session_demo"
+	wire := filepath.Join(home, "sessions", "wd_demo", id, "agents", "main", "wire.jsonl")
+	lock := filepath.Join(home, "locks", "sessions", id+".lock")
+	for path, body := range map[string]string{lock: `{"pid":123}`, wire: `{"type":"turn.ended","time":1100,"reason":"completed","continuation":"background"}
+{"type":"prompt.completed","time":1101,"reason":"completed"}
+`} {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if bg, err := waitForIdle(ctx, home, id, 123, make(chan struct{}), time.UnixMilli(1000)); err != nil || !bg {
+		t.Fatalf("background=%v err=%v", bg, err)
+	}
+	if _, err := os.Stat(lock); err != nil {
+		t.Fatal("worker's lock removed")
 	}
 }

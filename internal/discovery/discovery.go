@@ -136,6 +136,23 @@ func (d *Discovery) addWatches() error {
 // this so the id resolves immediately instead of racing the watcher.
 func (d *Discovery) Upsert(path string) { d.upsert(path) }
 
+// Refresh ingests a completed turn before the creation overlay disappears.
+// A new session can finish before the first debounced write is observed.
+func (d *Discovery) Refresh(backend, id string) {
+	if path, ok := d.Path(id); ok {
+		d.upsert(path)
+		return
+	}
+	for _, s := range d.sources {
+		if lookup, ok := s.(interface{ LookupSession(string) string }); ok && s.Backend() == backend {
+			if path := lookup.LookupSession(id); path != "" {
+				d.upsert(path)
+				return
+			}
+		}
+	}
+}
+
 // IsExternallyArchived reports whether a source's native metadata marks id as
 // archived (e.g. dsh's workspace.json). It is read on demand so changes made
 // in the native UI take effect without a usher restart.
@@ -199,6 +216,7 @@ func (d *Discovery) upsert(path string) {
 		if !needTitle && existing.Cwd != "" && existing.Prompt != "" {
 			if tr, ok := src.(TailMetaReader); ok {
 				if meta, err := tr.ReadMetaTail(path); err == nil {
+					applySubagentMeta(&existing, meta)
 					if meta.LastEventAt.After(existing.LastEventAt) {
 						existing.LastEventAt = meta.LastEventAt
 					}
@@ -248,7 +266,6 @@ func (d *Discovery) upsert(path string) {
 				existing.Runtime.ContextWindow = meta.Runtime.ContextWindow
 			}
 			if existing.Cwd == "" || existing.Prompt == "" || existing.LastInputAt.IsZero() || needTitle {
-				applySubagentMeta(&existing, meta)
 				if existing.Cwd == "" {
 					existing.Cwd = meta.Cwd
 				}
@@ -272,6 +289,7 @@ func (d *Discovery) upsert(path string) {
 					existing.LastInputAt = meta.LastInputAt
 				}
 			}
+			applySubagentMeta(&existing, meta)
 		}
 		d.mu.Lock()
 		d.sessions[id] = existing

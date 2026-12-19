@@ -49,8 +49,8 @@ func TestNativeWire(t *testing.T) {
 	state := filepath.Join(dir, "state.json")
 	put(state, `{"id":"session_example","cwd":"/work","title":"Test","createdAt":1000}`)
 	src := discovery.NewKimiSource(root)
-	if src.SessionID(path) != "session_example" || src.IsSessionFile(filepath.Join(dir, "agents", "helper", "wire.jsonl")) || src.IsSessionFile(state) {
-		t.Fatal("expected only the primary agent to be discoverable")
+	if src.SessionID(path) != "session_example" || src.SessionID(filepath.Join(dir, "agents", "helper", "wire.jsonl")) != "session_example::helper" || src.IsSessionFile(state) {
+		t.Fatal("agent transcripts must have distinct IDs")
 	}
 	meta, err := src.ReadMeta(path)
 	if err != nil || meta.Cwd != "/work" || meta.Prompt != "first" || meta.LastInputAt.UnixMilli() != 1600 || meta.Runtime.Model != "demo/plain" || meta.Runtime.Effort != "off" || meta.Runtime.ContextTokens != 10 {
@@ -114,5 +114,32 @@ func TestBackgroundTaskExitAfterLaunch(t *testing.T) {
 	p := turns[0].Parts[0]
 	if !p.Failed || p.DurationMs != 12 || p.Content != "started" || p.ToolDetail != "Background task · failed · Exit 2 · In /repo" {
 		t.Fatal(p)
+	}
+}
+
+func TestChildWireIsolated(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "wd_test", "session_test")
+	path := filepath.Join(dir, "agents", "helper", "wire.jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte(`{"id":"session_test","cwd":"/work","title":"parent"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	log := `{"type":"turn.prompt","agentId":"helper","input":"child task","time":1000}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"content.part","part":{"type":"text","text":"parent output"}}}
+{"type":"context.append_loop_event","agentId":"helper","event":{"type":"content.part","part":{"type":"text","text":"child output"}}}`
+	if err := os.WriteFile(path, []byte(log), 0600); err != nil {
+		t.Fatal(err)
+	}
+	src := discovery.NewKimiSource(root)
+	meta, err := src.ReadMeta(path)
+	if err != nil || !meta.IsSubagent || meta.ParentID != "session_test" || meta.ID != "session_test::helper" || meta.Title != "child task" {
+		t.Fatalf("child meta %+v %v", meta, err)
+	}
+	turns, n, err := (kimi.Transcript{}).ReadTurns(path, 0)
+	if err != nil || n != 2 || len(turns[1].Parts) != 1 || turns[1].Parts[0].Content != "child output" {
+		t.Fatalf("child turns %+v %v", turns, err)
 	}
 }

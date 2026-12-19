@@ -29,17 +29,18 @@ type Conn struct {
 	pending map[int64]chan rpcResult
 	nextID  int64
 
-	onUpdate  func(Update)
-	hooks     *hook.Manager
-	cwd       string
-	turn      *interactionTurn // guarded by updateMu
-	writeMu   sync.Mutex
-	writeErr  error
-	done      chan struct{}
-	closeOnce sync.Once
-	process   *os.Process
-	updateMu  sync.RWMutex
-	errTail   *tailBuffer
+	onUpdate   func(Update)
+	hooks      *hook.Manager
+	cwd        string
+	turn       *interactionTurn // guarded by updateMu
+	background *interactionTurn // guarded by updateMu
+	writeMu    sync.Mutex
+	writeErr   error
+	done       chan struct{}
+	closeOnce  sync.Once
+	process    *os.Process
+	updateMu   sync.RWMutex
+	errTail    *tailBuffer
 }
 
 // tailBuffer keeps the last bytes of a stream for error messages.
@@ -157,6 +158,11 @@ func start(ctx context.Context, name string, args []string, dir string, onUpdate
 	go func() {
 		_ = cmd.Wait()
 		close(c.done)
+		c.updateMu.RLock()
+		if c.background != nil {
+			c.background.stop()
+		}
+		c.updateMu.RUnlock()
 	}()
 	return c, nil
 }
@@ -203,6 +209,12 @@ func (c *Conn) readLoop(onRequest func(id json.RawMessage, m ServerRequest)) {
 			} else {
 				c.updateMu.RLock()
 				turn := c.turn
+				if turn == nil && c.background != nil {
+					var p struct{ SessionID string }
+					if json.Unmarshal(req.Params, &p) == nil && p.SessionID == c.background.id {
+						turn = c.background
+					}
+				}
 				c.updateMu.RUnlock()
 				c.dispatchInteraction(turn, req)
 			}
@@ -215,14 +227,19 @@ func (c *Conn) readLoop(onRequest func(id json.RawMessage, m ServerRequest)) {
 			}
 			c.updateMu.RLock()
 			h, turn := c.onUpdate, c.turn
+			if turn == nil {
+				turn = c.background
+			}
 			c.updateMu.RUnlock()
-			if json.Unmarshal(line, &m) == nil && h != nil {
+			if (h != nil || turn != nil) && json.Unmarshal(line, &m) == nil {
 				u := m.Params.Update
 				u.SessionID = m.Params.SessionID
 				if turn != nil && turn.id == u.SessionID {
 					turn.observe(u)
 				}
-				h(u)
+				if h != nil {
+					h(u)
+				}
 			}
 		}
 	}
@@ -303,6 +320,9 @@ func (c *Conn) Close() error {
 		c.updateMu.RLock()
 		if c.turn != nil {
 			c.turn.stop()
+		}
+		if c.background != nil {
+			c.background.stop()
 		}
 		c.updateMu.RUnlock()
 		go func() {

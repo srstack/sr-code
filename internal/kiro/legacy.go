@@ -305,7 +305,6 @@ func ReadLegacySessionMeta(path string) (core.SessionMeta, error) {
 	if sc.ParentSessionID != "" {
 		meta.IsSubagent = true
 		meta.ParentID = sc.ParentSessionID
-		meta.AgentName = "kiro"
 	}
 	if mi := sc.SessionState.RtsModelState.ModelInfo; mi.ModelID != "" {
 		meta.Runtime.Model = mi.ModelID

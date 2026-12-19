@@ -342,3 +342,25 @@ done
 		t.Fatalf("calls=%s runtime=%s err=%v", log, runtime, err)
 	}
 }
+
+func TestForkWithSubagentToolStaysIndependent(t *testing.T) {
+	root := t.TempDir()
+	parent, branch := filepath.Join(root, "root.jsonl"), filepath.Join(root, "branch.jsonl")
+	if err := os.WriteFile(parent, []byte(`{"type":"session","id":"root"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	header, _ := json.Marshal(map[string]string{"type": "session", "id": "fork", "parentSession": parent})
+	payload := `
+{"type":"message","id":"tool","message":{"role":"assistant","content":[{"type":"toolCall","name":"subagent","id":"t","arguments":{"agent":"review","task":"Check UI"}}]}}`
+	if err := os.WriteFile(branch, append(header, payload...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m, err := ReadSessionMeta(branch)
+	if err != nil || m.ParentID != "root" || m.IsSubagent {
+		t.Fatalf("ordinary fork %+v %v", m, err)
+	}
+	turns, n, err := (Transcript{}).ReadTurns(branch, 0)
+	if err != nil || n != 1 || len(turns[0].Parts) != 1 || turns[0].Parts[0].ToolTarget != "Check UI" || turns[0].Parts[0].ToolDetail != "review" {
+		t.Fatalf("delegation %+v %v", turns, err)
+	}
+}
