@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -68,12 +69,19 @@ func TestCreateWizardCanonicalSession(t *testing.T) {
 		t.Fatalf("next response = %+v", next)
 	}
 	msgs = f.messages()
-	if len(msgs) != 2 || msgs[1].kind != "update" || !strings.Contains(msgs[1].body, "gpt-test#high") || !strings.Contains(msgs[1].body, "multiline_text") {
+	if len(msgs) != 2 || msgs[1].kind != "update" || !strings.Contains(msgs[1].body, "gpt-test") || strings.Contains(msgs[1].body, "gpt-test#high") {
 		t.Fatalf("model card = %+v", msgs)
+	}
+	reasoning := h.HandleCardAction(context.Background(), createAction(testChat, testUser, "om_wizard", "m", draft.ID, map[string]any{
+		"model": "gpt-test",
+	}))
+	reasoningJSON, _ := json.Marshal(reasoning.Card.Data)
+	if !strings.Contains(string(reasoningJSON), "gpt-test#high") || !strings.Contains(string(reasoningJSON), "multiline_text") {
+		t.Fatalf("reasoning card = %s", reasoningJSON)
 	}
 
 	created := h.HandleCardAction(context.Background(), createAction(testChat, testUser, "om_wizard", "c", draft.ID, map[string]any{
-		"model": "gpt-test#high", "prompt": "fix the bug",
+		"reasoning": "gpt-test#high", "prompt": "fix the bug",
 	}))
 	if created.Card == nil || len(r.started) != 1 {
 		t.Fatalf("create response = %+v, started = %+v", created, r.started)
@@ -94,7 +102,7 @@ func TestCreateWizardCanonicalSession(t *testing.T) {
 	}
 
 	h.HandleCardAction(context.Background(), createAction(testChat, testUser, "om_wizard", "c", draft.ID, map[string]any{
-		"model": "gpt-test#high", "prompt": "duplicate",
+		"reasoning": "gpt-test#high", "prompt": "duplicate",
 	}))
 	if len(r.started) != 1 {
 		t.Fatalf("duplicate submission created another session: %+v", r.started)
@@ -114,8 +122,11 @@ func TestCreateWizardGuestSession(t *testing.T) {
 	h.HandleCardAction(context.Background(), createAction("oc_foreign", testUser, "om_guest_wizard", "n", draft.ID, map[string]any{
 		"workspace": "/tmp", "custom_workspace": "", "backend": "claude",
 	}))
+	h.HandleCardAction(context.Background(), createAction("oc_foreign", testUser, "om_guest_wizard", "m", draft.ID, map[string]any{
+		"model": "default",
+	}))
 	h.HandleCardAction(context.Background(), createAction("oc_foreign", testUser, "om_guest_wizard", "c", draft.ID, map[string]any{
-		"model": "default", "prompt": "summarize this",
+		"reasoning": "default", "prompt": "summarize this",
 	}))
 
 	if len(r.started) != 1 || r.started[0].model != "" || r.started[0].initial != "summarize this" {
@@ -169,7 +180,7 @@ func TestGuestFlagsRejectUntrustedWorkspace(t *testing.T) {
 }
 
 func TestCreateSubmitHasFormComponentName(t *testing.T) {
-	for _, kind := range []string{"n", "c"} {
+	for _, kind := range []string{"n", "m", "c"} {
 		submit := createSubmit("Submit", decisionValue{Kind: kind, ID: "draft"})
 		if submit["name"] != "submit_"+kind || submit["form_action_type"] != "submit" {
 			t.Errorf("submit %q = %+v", kind, submit)
@@ -183,7 +194,7 @@ func TestCreateModelOptions(t *testing.T) {
 		{ID: "reasoning", ThinkingLevels: []string{"low", "high"}},
 		{ID: "configured", CurrentOnly: true},
 	})
-	if len(options) != 5 {
+	if len(options) != 3 {
 		t.Fatalf("options = %+v", options)
 	}
 	for _, option := range options {
@@ -191,7 +202,29 @@ func TestCreateModelOptions(t *testing.T) {
 			t.Fatalf("current-only model exposed: %+v", options)
 		}
 	}
-	if options[0].Value != "default" || options[1].Value != "plain" || options[2].Value != "reasoning" || options[3].Value != "reasoning#low" || options[4].Value != "reasoning#high" {
+	if options[0].Value != "default" || options[1].Value != "plain" || options[2].Value != "reasoning" {
 		t.Fatalf("options = %+v", options)
+	}
+}
+
+func TestCreateReasoningOptions(t *testing.T) {
+	draft := &createDraft{Model: "reasoning", Models: []backend.Model{{
+		ID: "reasoning", ThinkingLevels: []string{"low", "high"},
+	}}}
+	options := createReasoningOptions(draft)
+	if len(options) != 3 || options[0].Value != "reasoning" || options[1].Value != "reasoning#low" || options[2].Value != "reasoning#high" {
+		t.Fatalf("reasoning options = %+v", options)
+	}
+}
+
+func TestAgentDisplayNames(t *testing.T) {
+	want := map[string]string{
+		"agy": "Antigravity", "claude": "Claude Code", "codex": "Codex",
+		"dsh": "DeepSeek Harness", "kimi": "Kimi Code", "kiro": "Kiro", "opencode2": "OpenCode",
+	}
+	for backendName, label := range want {
+		if got := agentDisplayName(backendName); got != label {
+			t.Errorf("agentDisplayName(%q) = %q, want %q", backendName, got, label)
+		}
 	}
 }
