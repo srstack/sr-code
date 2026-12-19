@@ -11,3 +11,8 @@
 /.playwright-cli/
 /frontend/node_modules/
 /internal/web/static/components/
+/.android-build/
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/local.properties
