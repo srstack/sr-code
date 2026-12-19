@@ -194,6 +194,7 @@ func createInput(name, placeholder string, multiline, required bool) obj {
 
 func createSubmit(label string, value decisionValue) obj {
 	button := button(label, "primary", value)
+	button["name"] = "submit_" + value.Kind
 	button["form_action_type"] = "submit"
 	return button
 }

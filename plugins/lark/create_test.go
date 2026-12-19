@@ -168,6 +168,15 @@ func TestGuestFlagsRejectUntrustedWorkspace(t *testing.T) {
 	}
 }
 
+func TestCreateSubmitHasFormComponentName(t *testing.T) {
+	for _, kind := range []string{"n", "c"} {
+		submit := createSubmit("Submit", decisionValue{Kind: kind, ID: "draft"})
+		if submit["name"] != "submit_"+kind || submit["form_action_type"] != "submit" {
+			t.Errorf("submit %q = %+v", kind, submit)
+		}
+	}
+}
+
 func TestCreateModelOptions(t *testing.T) {
 	options := createModelOptions([]backend.Model{
 		{ID: "plain"},
