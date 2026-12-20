@@ -21,6 +21,7 @@ data class SessionItem(
     val model: String = "",
     val activeTurn: String = "",
     val queued: Int = 0,
+    val lastEventAt: Long = 0L,
 ) {
     val review get() = pending || status == "awaiting_permission"
     val running get() = !review && status == "running"

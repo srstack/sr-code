@@ -44,6 +44,7 @@ class ServerStore(context: Context) {
     fun update(id: String, name: String, url: String) {
         val normalized = normalizeBaseUrl(url)
         val items = list().map {
+            if (it.id == id && it.url != normalized) saveWorkspacePins(id, emptyList())
             if (it.id == id) it.copy(name = name.trim(), url = normalized, cookie = if (normalized == it.url) it.cookie else "") else it
         }
         save(items, id)
@@ -51,7 +52,19 @@ class ServerStore(context: Context) {
 
     fun delete(id: String) {
         val items = list().filterNot { it.id == id }
+        saveWorkspacePins(id, emptyList())
         save(items, items.firstOrNull()?.id ?: "")
+    }
+
+    fun workspacePins(id: String): List<String> {
+        val raw = prefs.getString("workspacePins.$id", null) ?: return emptyList()
+        val array = JSONArray(raw)
+        return List(array.length()) { array.getString(it) }.distinct()
+    }
+
+    fun saveWorkspacePins(id: String, paths: List<String>) {
+        val value = if (paths.isEmpty()) null else JSONArray(paths).toString()
+        prefs.edit().putString("workspacePins.$id", value).apply()
     }
 
     fun select(id: String) {

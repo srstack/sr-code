@@ -47,7 +47,7 @@ starting a new one on the same port.
 
 | Task | Where to go |
 | --- | --- |
-| Find a conversation | Press **Ctrl+K** or **Cmd+K** to search by title, folder or agent. Pin a session or reorder workspaces in the sidebar. |
+| Find a conversation | Press **Ctrl+K** or **Cmd+K** to search by title, folder or agent. Pin a session or workspace in the sidebar. The last workspace you pin appears first. |
 | Check progress | **Running** shows active work. **Needs attention** groups sessions waiting for a decision. Enable notifications in **Settings** to follow work away from the tab. |
 | Catch up on replies | **Unread** groups sessions that finished while you were away, newest first. Reach the bottom of the conversation or choose **Mark as read** from the session menu (long-press on mobile). Read status syncs across devices. |
 | Send more context | Paste a screenshot or attach a file. Queue follow-ups during a turn, move a queued message back to the input to edit it, or remove it. |
@@ -109,10 +109,14 @@ and Cloudflare Tunnel. **Settings → Two-factor auth** adds a second factor.
 
 ## Android
 
-The native Android app lets you switch servers and search sessions by project,
-agent or model. Filter for running work, unread replies or requests that need
+The native Android app groups sessions by workspace. Tap the pin next to a
+workspace to move it to the top or **+** to start a session there. The most
+recently pinned workspace comes first. Other workspaces follow in order of
+latest activity. Pins are local to each browser or Android server profile.
+You can switch servers, search by project, agent or model, and filter for running work, unread replies or requests that need
 your attention. You can also attach images, inspect tool output, answer agent
-questions and approve or deny commands from your phone.
+questions and approve or deny commands from your phone. On unfolded phones
+and other wide windows, [view sessions and chat side by side](docs/images/android-unfolded.png).
 
 ![Native Android session list](docs/images/android-sessions.png)
 

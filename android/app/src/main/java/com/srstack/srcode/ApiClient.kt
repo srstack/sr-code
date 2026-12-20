@@ -11,21 +11,25 @@ import java.net.URLEncoder
 class ApiException(val status: Int, message: String) : IOException(message)
 
 class ApiClient(private val server: ServerConfig) {
-    private fun session(item: JSONObject) = SessionItem(
-        id = item.getString("id"),
-        title = item.optString("title"),
-        cwd = item.optString("cwd"),
-        backend = item.optString("backend"),
-        status = item.optString("status"),
-        autoApprove = item.optBoolean("auto_approve"),
-        unreadAt = item.optString("unread_at"),
-        readOnly = item.optBoolean("read_only"),
-        updatedAt = timestamp(item.optString("last_input_at")).takeIf { it > 0 }
-            ?: timestamp(item.optString("last_event_at")),
-        model = item.optJSONObject("runtime")?.optString("model").orEmpty(),
-        activeTurn = item.optJSONObject("send_state")?.optString("active").orEmpty(),
-        queued = item.optJSONObject("send_state")?.optJSONArray("queue")?.length() ?: 0,
-    )
+    private fun session(item: JSONObject): SessionItem {
+        val eventAt = timestamp(item.optString("last_event_at"))
+        return SessionItem(
+            id = item.getString("id"),
+            title = item.optString("title"),
+            cwd = item.optString("cwd"),
+            backend = item.optString("backend"),
+            status = item.optString("status"),
+            autoApprove = item.optBoolean("auto_approve"),
+            unreadAt = item.optString("unread_at"),
+            readOnly = item.optBoolean("read_only"),
+            updatedAt = timestamp(item.optString("last_input_at")).takeIf { it > 0 }
+                ?: eventAt,
+            lastEventAt = eventAt,
+            model = item.optJSONObject("runtime")?.optString("model").orEmpty(),
+            activeTurn = item.optJSONObject("send_state")?.optString("active").orEmpty(),
+            queued = item.optJSONObject("send_state")?.optJSONArray("queue")?.length() ?: 0,
+        )
+    }
 
     fun sessions(): List<SessionItem> {
         val array = request("GET", "/api/sessions").jsonArray()

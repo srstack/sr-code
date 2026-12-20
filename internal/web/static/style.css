@@ -360,7 +360,8 @@ textarea:focus-visible, summary:focus-visible {
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  padding: 0.42rem 3.2rem 0.42rem 0.6rem;
+  min-height: 2.25rem;
+  padding: 0.42rem 4.75rem 0.42rem 0.6rem;
   border-radius: var(--radius-sm);
   color: var(--text-muted);
   font-weight: 650;
@@ -387,36 +388,30 @@ details[open] > .interfaces-toggle::after { transform: rotate(45deg); }
 .workspace-toggle:hover { background: var(--bg-hover); }
 .sidebar-workspace > details > ul,
 .sidebar-workspace .workspace-archive { margin-left: 0.68rem; }
-.workspace-reorder,
+.workspace-actions {
+  position: absolute;
+  display: flex;
+  gap: 0.125rem;
+  right: 0.2rem;
+  top: 0.125rem;
+}
 .workspace-action {
+  display: grid;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  padding: 0;
   border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--text-muted);
   font: inherit;
+  text-decoration: none;
   cursor: pointer;
 }
-.workspace-reorder { padding: 0.2rem 0.4rem; }
-.workspace-action {
-  display: grid;
-  place-items: center;
-  height: 1.5rem;
-  width: 1.5rem;
-  text-decoration: none;
-}
-.workspace-reorder:enabled:hover,
-.workspace-action:not(:disabled):hover { background: var(--bg-hover); color: var(--text); }
-.workspace-reorder:disabled,
-.workspace-action:disabled { opacity: 0.5; cursor: default; }
-.workspace-new,
-.workspace-order-controls {
-  position: absolute;
-  right: 0.2rem;
-  top: 0.24rem;
-}
-.workspace-order-controls { display: none; }
-.is-reordering .workspace-order-controls { display: flex; }
-.is-reordering .workspace-new { display: none; }
+.workspace-action:hover { background: var(--bg-hover); color: var(--text); }
+.workspace-pin[aria-pressed="true"] { background: var(--accent-bg); color: var(--accent); }
+.workspace-pin[aria-pressed="true"] svg { fill: currentColor; }
 .workspace-archive {
   padding-left: 0.35rem;
 }

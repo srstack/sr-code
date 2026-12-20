@@ -11,6 +11,7 @@ import {
 } from './state.js';
 import { statusDot, backendMark } from './render.js';
 import { subagentTree, shortAgentID } from './subagents.js';
+import { byRecent, groupWorkspaces, toggleWorkspacePin } from './workspaces.js';
 import { loadList } from './list.js';
 
 // --- sidebar-private state ---
@@ -23,23 +24,15 @@ let activeChildID;
 let tree = subagentTree([]);
 export function parentOf(id) { return tree.parent.get(id); }
 const workspaceList = document.getElementById('sidebar-sessions');
-const reorderWorkspaces = document.getElementById('sidebar-reorder');
-const WORKSPACE_ORDER_KEY = 'usher.workspaceOrder';
-let workspaceOrder = [];
-try {
-  const savedOrder = JSON.parse(localStorage.getItem(WORKSPACE_ORDER_KEY) || '[]');
-  if (Array.isArray(savedOrder)) {
-    workspaceOrder = [...new Set(savedOrder.filter(cwd => typeof cwd === 'string'))];
-  }
-} catch {/* private mode or corrupt preference */}
-
-// Discovery sorts by last user input and falls back to the last event when
-// the input timestamp is missing, including transcripts with Go's zero time.
-const recencyKey = s => {
-  const input = Date.parse(s.last_input_at);
-  return input > 0 ? input : (Date.parse(s.last_event_at) || 0);
-};
-const byRecent = (a, b) => recencyKey(b) - recencyKey(a) || a.id.localeCompare(b.id);
+const WORKSPACE_PINS_KEY = 'srcode.workspacePins';
+function readPins() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(WORKSPACE_PINS_KEY) || '[]');
+    if (Array.isArray(saved)) return [...new Set(saved.filter(path => typeof path === 'string'))];
+  } catch {/* private mode or corrupt preference */}
+  return [];
+}
+let workspacePins = readPins();
 
 function paintHTML(id, html) {
   const element = document.getElementById(id);
@@ -212,23 +205,10 @@ export function renderSidebarSessions(allSessions) {
 }
 
 function renderWorkspaces(roots, labels, renderItems) {
-  const groups = new Map();
-  for (const session of roots.sort(byRecent)) {
-    const cwd = session.cwd || '';
-    if (!groups.has(cwd)) groups.set(cwd, {current: [], archived: []});
-    const group = groups.get(cwd);
-    (session.archived ? group.archived : group.current).push(session);
-  }
-  const order = new Map(workspaceOrder.map((cwd, index) => [cwd, index]));
-  const sorted = [...groups].sort(([a, first], [b, second]) =>
-    (order.get(a) ?? order.size) - (order.get(b) ?? order.size) ||
-    Number(!first.current.length) - Number(!second.current.length) ||
-    byRecent(first.current[0] ?? first.archived[0], second.current[0] ?? second.archived[0]));
-  if (reorderWorkspaces) {
-    reorderWorkspaces.disabled = sorted.length < 2 && !workspaceList.classList.contains('is-reordering');
-  }
-
-  const html = sorted.map(([cwd, {current, archived}], index) => {
+  const sorted = groupWorkspaces(roots, workspacePins);
+  const html = sorted.map(([cwd, {current, archived}]) => {
+    const pinned = workspacePins.includes(cwd);
+    const pinAction = pinned ? 'Unpin workspace' : 'Pin workspace';
     const label = labels.get(cwd) || 'Unknown workspace';
     const workspace = esc(cwd);
     const archive = archived.length ? `<details class="workspace-archive" data-disclosure="archive:${workspace}">
@@ -243,12 +223,15 @@ function renderWorkspaces(roots, labels, renderItems) {
         <summary class="workspace-toggle" title="${esc(cwd || label)}"><span>${esc(label)}</span></summary>
         ${currentList}${archive}
       </details>
-      ${newSession}
-      <div class="workspace-order-controls">
-        <button class="workspace-action" type="button" data-move="-1" ${index === 0 ? 'disabled' : ''}
-                title="Move up" aria-label="Move ${esc(label)} up">↑</button>
-        <button class="workspace-action" type="button" data-move="1" ${index === sorted.length - 1 ? 'disabled' : ''}
-                title="Move down" aria-label="Move ${esc(label)} down">↓</button>
+      <div class="workspace-actions">
+        <button type="button" class="workspace-action workspace-pin" aria-pressed="${pinned}"
+                title="${pinAction}" aria-label="${pinAction} ${esc(label)}">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+               stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M14 3L21 10L18 11L14 15L13 20L4 11L9 10L13 6ZM8.5 15.5L3 21"/>
+          </svg>
+        </button>
+        ${newSession}
       </div>
     </li>`;
   }).join('') || '<li class="sidebar-empty">No workspaces yet</li>';
@@ -262,29 +245,23 @@ function renderWorkspaces(roots, labels, renderItems) {
   }
 }
 
-if (workspaceList && reorderWorkspaces) {
-  reorderWorkspaces.addEventListener('click', () => {
-    const reordering = workspaceList.classList.toggle('is-reordering');
-    reorderWorkspaces.setAttribute('aria-pressed', String(reordering));
-    reorderWorkspaces.textContent = reordering ? 'Done' : 'Reorder';
-    reorderWorkspaces.disabled = !reordering && workspaceList.querySelectorAll(':scope > [data-workspace]').length < 2;
-  });
+if (workspaceList) {
   workspaceList.addEventListener('click', event => {
-    const button = event.target.closest('button[data-move]');
+    const button = event.target.closest('.workspace-pin');
     if (!button) return;
-    const groups = [...workspaceList.querySelectorAll(':scope > [data-workspace]')];
-    const from = groups.indexOf(button.closest('[data-workspace]'));
-    const to = from + Number(button.dataset.move);
-    if (from < 0 || to < 0 || to >= groups.length) return;
-    [groups[from], groups[to]] = [groups[to], groups[from]];
-    workspaceOrder = groups.map(item => item.dataset.workspace);
+    const cwd = button.closest('[data-workspace]').dataset.workspace;
+    workspacePins = toggleWorkspacePin(workspacePins, cwd);
     try {
-      localStorage.setItem(WORKSPACE_ORDER_KEY, JSON.stringify(workspaceOrder));
-    } catch {/* private mode */}
+      localStorage.setItem(WORKSPACE_PINS_KEY, JSON.stringify(workspacePins));
+    } catch {/* keep the in-memory pins in private mode */}
     renderSidebarSessions(getLastSessions());
-    const moved = workspaceList.children[to];
-    const next = moved.querySelector(`button[data-move="${button.dataset.move}"]:enabled`);
-    (next || moved.querySelector('button[data-move]:enabled'))?.focus();
+    const moved = [...workspaceList.children].find(item => item.dataset.workspace === cwd);
+    moved?.querySelector('.workspace-pin')?.focus();
+  });
+  window.addEventListener('storage', event => {
+    if (event.key !== WORKSPACE_PINS_KEY && event.key !== null) return;
+    workspacePins = readPins();
+    renderSidebarSessions(getLastSessions());
   });
 }
 

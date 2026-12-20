@@ -17,6 +17,7 @@ const SHELL = [
   '/state.js',
   '/render.js',
   '/sidebar.js',
+  '/workspaces.js',
   '/subagents.js',
   '/session-switcher.js',
   '/component-ui.js',

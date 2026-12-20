@@ -16,6 +16,28 @@ does not use a WebView or a cross-platform UI runtime.
 
 ## Using the app
 
+Sessions are grouped by workspace on both narrow and wide screens. By default,
+the most recently active workspace appears first. If two folders share a name, the
+list includes enough of their parent paths to tell them apart. Tap a folder
+to collapse or expand it, or tap **+** beside it to start a session there.
+Searching or changing filters reveals matching sessions. Clear the search
+and return to **All** to restore the groups you collapsed.
+
+Tap the pin beside a workspace to keep it at the top. The last one you pin
+appears first. Tap it again to return that workspace to its place by latest
+activity, including new agent replies. The app stores pins on this device
+for each server separately. Browser pins are saved in that browser.
+
+On foldables such as the Mate X6, SR Code uses two panes when the window
+has at least 600 dp of usable width. Select a session on the left to open
+its conversation on the right. Folding the phone or narrowing the window
+keeps the current chat, draft and attached image visible. Use Back to
+return to the session list. Changing the window size alone does not open
+a conversation or mark it as read.
+
+On wide screens the new-session form places the task and attachment beside
+the workspace, agent and model settings. The form stacks on narrow screens.
+
 **Running** shows active work. **Review** collects requests for a decision,
 including questions. **Unread** shows completed replies. Reaching the latest
 reply sends the server a receipt for that version of the conversation.
@@ -36,9 +58,13 @@ The screens below use a local demo server with sample data.
 
 ![Android server switcher](../docs/images/android-servers.png)
 
-### Browse sessions
+### Browse sessions by workspace
 
 ![Android session list](../docs/images/android-sessions.png)
+
+### Unfolded display
+
+![Session list and conversation on an unfolded display](../docs/images/android-unfolded.png)
 
 ### Chat and questions
 
@@ -71,6 +97,25 @@ Install the debug APK on a connected device with USB debugging enabled.
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
+### Signed release APK
+
+To sign local release builds, set `srCode.releaseSigningDir` in the untracked
+`android/local.properties` to an absolute directory outside the repository.
+It must contain a PKCS12 keystore named `release.p12` with alias `srcode`
+and a `release.pass` file containing the password shared by the store and key.
+Restrict access to both files and keep the same key for updates.
+
+From `android/`, with Android SDK Build-Tools on your path, run
+
+```sh
+./gradlew :app:assembleRelease
+apksigner verify --verbose --print-certs --min-sdk-version 23 app/build/outputs/apk/release/app-release.apk
+```
+
+The verification starts at API 23 to check the V1 signature alongside V2
+and V3. The app still requires API 26 or later. Without a signing directory,
+Gradle produces `app-release-unsigned.apk`, which cannot be installed directly.
+
 ### Optional default address
 
 To prefill the first connection screen for a personal build, add
@@ -97,11 +142,13 @@ for trusted local networks; HTTPS is recommended for remote access.
 ## Project layout
 
 - `MainActivity.kt` — server management and session list
-- `ChatActivity.kt` — transcript, messages and read receipts
+- `SessionGroups.kt` — workspace labels, filtering and grouping
+- `Workspace.kt` — adaptive session list and conversation layout
+- `ChatPane.kt` — transcript, messages and read receipts
 - `Interactions.kt` — question forms and permission responses
 - `NewSessionActivity.kt` — new-session picker and prompt
 - `ApiClient.kt` — SR Code HTTP API and JSON mapping
 - `ServerStore.kt` — per-server settings and cookies
-- `FormattingTest.kt` and `MobileTest.kt` — local JVM unit tests
+- `FormattingTest.kt`, `MobileTest.kt`, `SessionGroupsTest.kt` and `WorkspaceTest.kt` — local JVM unit tests
 
 The app uses package ID `com.srstack.srcode`, requires SDK 26 and targets SDK 35.

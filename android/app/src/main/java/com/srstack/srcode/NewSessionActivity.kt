@@ -41,7 +41,7 @@ class NewSessionActivity : ComposerActivity() {
         }
         settings = vertical()
         settings.addView(label("Loading agents…", 15f, muted))
-        val content = vertical().apply {
+        val task = vertical().apply {
             space(24)
             addView(horizontal().apply {
                 stretch(heading("What’s the task?"))
@@ -51,6 +51,8 @@ class NewSessionActivity : ComposerActivity() {
             addView(prompt)
             addView(attachmentRow)
             space(20)
+        }
+        val controls = vertical().apply {
             addView(settings)
             space(12)
             addView(horizontal().apply {
@@ -67,6 +69,24 @@ class NewSessionActivity : ComposerActivity() {
             })
             space(16)
         }
+        val content = vertical().apply {
+            addView(task)
+            addView(controls)
+        }
+        root.addOnLayoutChangeListener { _, left, _, right, _, _, _, _, _ ->
+            val wide = right - left >= dp(TWO_PANE_DP)
+            val direction = if (wide) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+            if (content.orientation != direction) {
+                content.orientation = direction
+                for (column in listOf(task, controls)) {
+                    column.layoutParams = if (wide) LinearLayout.LayoutParams(0, WRAP, 1f)
+                        else LinearLayout.LayoutParams(MATCH, WRAP)
+                }
+                task.setPaddingRelative(0, 0, if (wide) dp(14) else 0, 0)
+                controls.setPaddingRelative(if (wide) dp(10) else 0, if (wide) dp(24) else 0, 0, 0)
+                prompt.minLines = if (wide) 10 else 4
+            }
+        }
         root.stretch(ScrollView(this).apply { addView(content) })
         create = action("Create session") { submit() }
         create.available(false)
@@ -80,7 +100,8 @@ class NewSessionActivity : ComposerActivity() {
         background({ api.models() to api.sessions() }, { (data, sessions) ->
             catalog = data
             folders = sessions.map { it.cwd }.filter { it.isNotBlank() }.distinct()
-            workspace = state?.getString("workspace") ?: folders.firstOrNull().orEmpty()
+            workspace = state?.getString("workspace") ?: intent.getStringExtra("workspace")
+                ?: folders.firstOrNull().orEmpty()
             if (data.backends.isEmpty()) {
                 settings.removeAllViews()
                 settings.addView(label("No agents available on this server.", 15f, muted))
@@ -213,8 +234,8 @@ class NewSessionActivity : ComposerActivity() {
         val modelId = if (effort.isEmpty()) model else "$model#$effort"
         background({ ApiClient(server).createSession(cwd, task, agent, modelId, auto, image) }, { id ->
             getPreferences(MODE_PRIVATE).edit().putString(server.id, agent).apply()
-            startActivity(Intent(this, ChatActivity::class.java).putExtra("server_id", server.id)
-                .putExtra("session_id", id).putExtra("title", task.take(80)).putExtra("backend", agent))
+            setResult(RESULT_OK, Intent().putExtra("server_id", server.id)
+                .putExtra("workspace", cwd).putExtra("session_id", id).putExtra("title", task.take(80)).putExtra("backend", agent))
             finish()
         }, { error ->
             create.available(true)

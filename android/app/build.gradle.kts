@@ -9,6 +9,8 @@ plugins {
 val localConfig = Properties().apply {
     rootProject.file("local.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }
 }
+val releaseKeys = localConfig.getProperty("srCode.releaseSigningDir")
+    ?.takeIf { it.isNotBlank() }?.let { rootProject.file(it) }
 val defaultServer = providers.gradleProperty("srCode.defaultServer")
     .getOrElse(localConfig.getProperty("srCode.defaultServer", "")).trim().trimEnd('/')
 require(defaultServer.isEmpty() || defaultServer.matches(Regex("https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?"))) {
@@ -24,8 +26,8 @@ android {
         applicationId = "com.srstack.srcode"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 6
+        versionName = "0.1.5"
         testInstrumentationRunner = "android.test.InstrumentationTestRunner"
     }
 
@@ -34,10 +36,24 @@ android {
             enableV1Signing = true
             enableV2Signing = true
         }
+        releaseKeys?.let { dir ->
+            create("release") {
+                storeFile = dir.resolve("release.p12")
+                storeType = "PKCS12"
+                storePassword = dir.resolve("release.pass").readText().trimEnd()
+                keyAlias = "srcode"
+                keyPassword = storePassword
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+                enableV4Signing = false
+            }
+        }
     }
 
     buildTypes {
         release {
+            signingConfig = signingConfigs.findByName("release")
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }

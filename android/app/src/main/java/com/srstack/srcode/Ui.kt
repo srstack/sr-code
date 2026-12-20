@@ -171,12 +171,25 @@ fun Activity.sheet(title: String, build: LinearLayout.(Dialog) -> Unit): Dialog 
     }
     dialog.setContentView(ScrollView(this).apply { addView(body) })
     dialog.window?.apply {
-        setGravity(Gravity.BOTTOM)
         setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
         setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
-        setLayout(MATCH, WRAP)
     }
+    // Use the activity bounds, not display pixels (multi-window and foldables).
+    val anchor = window.decorView
+    fun resize() {
+        val wide = anchor.width >= dp(TWO_PANE_DP)
+        dialog.window?.apply {
+            setGravity(if (wide) Gravity.CENTER else Gravity.BOTTOM)
+            setLayout(if (wide) dp(520) else MATCH, WRAP)
+        }
+    }
+    val listener = View.OnLayoutChangeListener { _, l, _, r, _, oldL, _, oldR, _ ->
+        if (r - l != oldR - oldL) resize()
+    }
+    anchor.addOnLayoutChangeListener(listener)
+    dialog.setOnDismissListener { anchor.removeOnLayoutChangeListener(listener) }
     dialog.show()
+    resize()
     return dialog
 }
 
@@ -193,12 +206,12 @@ fun <T> Activity.background(block: () -> T, onSuccess: (T) -> Unit, onError: (Ex
 
 fun Activity.toast(value: String) = Toast.makeText(this, value, Toast.LENGTH_SHORT).show()
 
-fun Activity.handleApiError(error: Exception, server: ServerConfig, store: ServerStore, retry: () -> Unit) {
+fun Activity.handleApiError(error: Exception, server: ServerConfig, store: ServerStore, retry: () -> Unit): Dialog? {
     if (error !is ApiException || error.status != 401) {
         toast(error.message ?: "Request failed")
-        return
+        return null
     }
-    sheet("Sign in") { dialog ->
+    return sheet("Sign in") { dialog ->
         addView(label(server.url, 15f, if (server.url.startsWith("https:")) accent else color(R.color.danger), true))
         space(16)
         val password = input("Password").apply {
