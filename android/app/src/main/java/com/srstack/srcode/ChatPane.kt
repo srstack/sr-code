@@ -297,6 +297,10 @@ internal class ChatPane(
     }
 
     private inner class Messages : BaseAdapter() {
+        // Keep expansion through polling, row reuse and loading earlier turns.
+        // A present key means the turn is expanded. Its set tracks open details.
+        private val expanded = mutableMapOf<Int, MutableSet<Int>>()
+
         override fun getCount() = conversation.turns.size
         override fun getItem(position: Int) = conversation.turns[position]
         override fun getItemId(position: Int) = position.toLong()
@@ -305,8 +309,11 @@ internal class ChatPane(
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View = with(host) {
             val turn = getItem(position)
             val row = convertView as? LinearLayout ?: vertical(3, 9)
-            if (row.tag == turn) return row
-            row.tag = turn
+            val index = conversation.total - count + position
+            val open = expanded[index]
+            val key = Triple(index, turn, open != null)
+            if (row.tag == key) return row
+            row.tag = key
             row.removeAllViews()
             val user = turn.role == "user"
             if (user) {
@@ -339,11 +346,34 @@ internal class ChatPane(
                     toast("Reply copied")
                 }, dp(40), dp(40))
             })
+            val activity = turn.activitySummary()
+            if (activity != null) row.addView(horizontal().apply {
+                minimumHeight = dp(44)
+                background = ripple(Color.TRANSPARENT)
+                addView(icon(R.drawable.ic_down).apply {
+                    rotation = if (open == null) -90f else 0f
+                }, dp(18), dp(18))
+                space(6)
+                stretch(label(activity.label, 13f, muted).single())
+                if (activity.failed > 0) {
+                    space(8)
+                    addView(label("${activity.failed} failed", 13f, color(R.color.danger), true))
+                }
+                contentDescription = (if (open == null) "Show " else "Hide ") + activity.label +
+                    if (activity.failed > 0) ", ${activity.failed} failed" else ""
+                setOnClickListener {
+                    if (open == null) expanded[index] = mutableSetOf() else expanded.remove(index)
+                    notifyDataSetChanged()
+                }
+            })
             if (turn.content.isNotBlank()) { row.space(8); row.addView(message(turn.content)) }
-            for (part in turn.parts) {
+            for ((partIndex, part) in turn.parts.withIndex()) {
+                if (part.isActivity && open == null) continue
                 row.space(10)
-                if (part.type == "tool" || part.type == "thinking" || part.toolName.isNotBlank()) {
-                    row.addView(tool(part))
+                if (part.isActivity && open != null) {
+                    row.addView(tool(part, partIndex in open) { show ->
+                        if (show) open.add(partIndex) else open.remove(partIndex)
+                    })
                 } else row.addView(message(part.content))
             }
             return row
@@ -356,7 +386,7 @@ internal class ChatPane(
         setTextIsSelectable(true)
     }
 
-    private fun Activity.tool(part: TurnPart) = vertical(12, 12).apply {
+    private fun Activity.tool(part: TurnPart, initiallyOpen: Boolean, onToggle: (Boolean) -> Unit) = vertical(12, 12).apply {
         background = round(paper, 14, edge)
         val name = part.toolName.ifBlank { part.type.replaceFirstChar { it.uppercase() } }
         val content = listOf(part.content, part.toolDetail).filter { it.isNotBlank() }.distinct().joinToString("\n")
@@ -366,24 +396,33 @@ internal class ChatPane(
             visibility = View.GONE
             setPadding(0, dp(10), 0, 0)
         }
+        val expandable = content.isNotEmpty() || part.toolCommand.isNotBlank()
         val arrow = icon(R.drawable.ic_down)
         addView(horizontal().apply {
             addView(icon(R.drawable.ic_terminal, accent), dp(18), dp(18))
             space(8)
-            stretch(label(name, 14f, if (part.failed) color(R.color.danger) else ink, true))
-            if (content.isNotEmpty()) addView(arrow, dp(18), dp(18))
+            stretch(label(name, 14f, ink, true).single())
+            if (part.failed) addView(label("Failed", 13f, color(R.color.danger), true))
+            if (expandable) addView(arrow, dp(18), dp(18))
         })
-        if (part.toolCommand.isNotBlank()) {
+        val command = part.toolCommand.takeIf { it.isNotBlank() }?.let {
             space(7)
-            addView(label(part.toolCommand, 13f, muted).apply { typeface = Typeface.MONOSPACE })
+            label(it, 13f, muted).apply { typeface = Typeface.MONOSPACE }.also { addView(it) }
         }
-        if (content.isNotEmpty()) {
-            addView(detail)
-            setOnClickListener {
-                val expand = detail.visibility == View.GONE
-                if (expand && detail.text.isEmpty()) detail.text = transcriptText(content, tool = true)
+        if (expandable) {
+            if (content.isNotEmpty()) addView(detail)
+            fun show(expand: Boolean) {
+                command?.setSingleLine(!expand)
+                command?.ellipsize = if (expand) null else android.text.TextUtils.TruncateAt.END
+                if (expand && content.isNotEmpty() && detail.text.isEmpty()) detail.text = transcriptText(content, tool = true)
                 detail.visibility = if (expand) View.VISIBLE else View.GONE
                 arrow.rotation = if (expand) 180f else 0f
+            }
+            show(initiallyOpen)
+            setOnClickListener {
+                val expand = detail.visibility == View.GONE
+                show(expand)
+                onToggle(expand)
             }
         }
     }

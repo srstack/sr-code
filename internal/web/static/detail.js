@@ -1755,7 +1755,6 @@ function appendLiveDelta(d) {
   const lt = ensureLiveTurn();
   if (!lt) return;
   if (!lt.preview) {
-    lt.node.querySelector('.live-action:not([open])')?.classList.remove('live-action');
     lt.preview = document.createElement('div');
     lt.preview.className = 'content stream-preview';
     lt.node.appendChild(lt.preview);
@@ -1835,12 +1834,6 @@ function appendLivePart(d) {
     lt.node.insertBefore(partNode, lt.preview);
     lt.partNodes.push(partNode);
     lt.parts.push(p);
-  }
-  if (p.type !== 'thinking') {
-    lt.node.querySelector('.live-action:not([open])')?.classList.remove('live-action');
-    if (p.type === 'tool' && !lt.preview && partNode.matches('.tool-details')) {
-      partNode.classList.add('live-action');
-    }
   }
   if (tail) appendLiveDelta({ delta: tail });
   if (p.type === 'tool' || p.type === 'thinking') updateTurnActivity(lt.node, lt.parts, chat, true);
