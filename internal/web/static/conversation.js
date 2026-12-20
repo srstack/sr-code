@@ -1,9 +1,14 @@
-import { promptSummary } from './state.js';
+import { currentDetailId, promptSummary } from './state.js';
 
 // Keep native, namespaced and flattened MCP calls in sync with core.IsImageTool.
 export function isImageTool(name) {
   return /(^|__)show_image$/.test(name) || /^(?:mcp_)?(?:srcode|usher)_show_image$/.test(name)
     || /^@?srcode\/show_image$/.test(name);
+}
+
+// Only skip a tool in the summary when it actually renders inline.
+export function inlineToolImage(p) {
+  return !p.failed && currentDetailId && (p.toolCommand || p.toolTarget) && isImageTool(p.toolName);
 }
 
 // Remember a content block, not a percentage of the transcript. The dock,
@@ -58,14 +63,14 @@ export function toolKind(name) {
   }
 }
 
-function summarizeActivity(parts, cwd, live) {
+export function summarizeActivity(parts, cwd, live) {
   const counts = {read: 0, edit: 0, command: 0, search: 0, fetch: 0, task: 0, other: 0};
   const reads = new Set();
   const files = new Map();
   let pending = 0, thinking = false, failed = 0;
   for (const p of parts) {
     if (p.type === 'thinking') thinking = true;
-    if (p.type !== 'tool' || (p.toolTarget && isImageTool(p.toolName))) continue;
+    if (p.type !== 'tool' || inlineToolImage(p)) continue;
     const kind = p.toolEdits?.length ? 'edit' : toolKind(p.toolName || '');
     if (p.failed) failed++;
     if (live && !p.content && !p.failed) {
@@ -95,9 +100,8 @@ function summarizeActivity(parts, cwd, live) {
   if (counts.task) labels.push(count(counts.task, 'task operation'));
   if (counts.command) labels.push(count(counts.command, 'command'));
   if (counts.other) labels.push(count(counts.other, 'tool call'));
-  if (failed) labels.push(`${failed} failed`);
   if (!labels.length && thinking) labels.push('Reasoning');
-  return { label: labels.join(' · '), files };
+  return { label: labels.join(' · '), failed, files };
 }
 
 function renderRelatedFiles(turn, files) {
@@ -139,21 +143,20 @@ function renderRelatedFiles(turn, files) {
 // their own open state, including when the reader expands an in-flight turn.
 export function updateTurnActivity(turn, parts, chat, live = false) {
   if (!live) {
-    turn.querySelectorAll('.live-action').forEach(n => n.classList.remove('live-action'));
     for (const tool of turn.querySelectorAll('.tool-details.running')) {
       tool.classList.remove('running');
       tool.querySelector('.tool-duration')?.remove();
       tool.querySelector('.tool-body').textContent = 'No output recorded';
     }
   }
-  const {label, files} = summarizeActivity(parts, chat.dataset.cwd, live);
+  const {label, failed, files} = summarizeActivity(parts, chat.dataset.cwd, live);
   const role = turn.querySelector(':scope > .role');
   let toggle = role.querySelector('.turn-activity');
   if (label && !toggle) {
     toggle = document.createElement('button');
     toggle.type = 'button';
     toggle.className = 'turn-activity';
-    toggle.innerHTML = '<span class="activity-summary"></span>';
+    toggle.innerHTML = '<span class="activity-summary"></span><span class="activity-failures"></span>';
     toggle.setAttribute('aria-expanded', 'false');
     turn.classList.add('activity-folded');
     role.append(toggle);
@@ -168,7 +171,8 @@ export function updateTurnActivity(turn, parts, chat, live = false) {
   }
   if (toggle) {
     toggle.firstChild.textContent = label;
-    toggle.title = label;
+    toggle.lastChild.textContent = failed ? ` · ${failed} failed` : '';
+    toggle.title = toggle.textContent;
   }
   if (!live) renderRelatedFiles(turn, files);
 }

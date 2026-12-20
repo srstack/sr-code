@@ -4,7 +4,7 @@ import {
   esc, splitPrompt, renderMode, setRenderModeValue, renderPillMd, renderPillRaw,
   isNearBottom, suppressAppendScroll, currentDetailId, currentDraftKey,
 } from './state.js';
-import { isImageTool, readingPosition, restoreReadingPosition, toolKind, updateTurnActivity } from './conversation.js';
+import { inlineToolImage, readingPosition, restoreReadingPosition, toolKind, updateTurnActivity } from './conversation.js';
 
 // renderMarkdown turns assistant/user content into safe HTML using the
 // vendored marked (GFM: tables, task lists, nested lists, strikethrough,
@@ -430,7 +430,7 @@ export function renderToolPart(p, live = false) {
   // show_image renders as an inline image (not a collapsible tool block). The
   // path travels only as an encodeURIComponent'd query param, so it can't break
   // out of the attribute; /image resolves+validates it against the session cwd.
-  if (!p.failed && target && currentDetailId && isImageTool(name)) {
+  if (inlineToolImage(p)) {
     const src = '/api/sessions/' + encodeURIComponent(currentDetailId) +
       '/image?path=' + encodeURIComponent(target);
     const fname = target.split('/').pop() || 'image';
@@ -444,8 +444,6 @@ export function renderToolPart(p, live = false) {
       '<img loading="lazy" decoding="async" alt="' + esc(fname) + '" src="' + esc(src) + '"' + dimAttrs + '>' +
       '</a><div class="tool-image-source">' + renderRawSource(source) + '</div></div>';
   }
-  const expandByDefault = p.failed || (!live && /^(Edit|Write)$/i.test(name));
-  const openAttr = expandByDefault ? ' open' : '';
   // Inline SVG, not a text glyph (⧉ renders as tofu on fonts without coverage).
   const copyIcon =
     '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">' +
@@ -467,7 +465,7 @@ export function renderToolPart(p, live = false) {
     ? renderToolOutput(changes.output, p, kind)
     : pending ? '<div class="tool-body tool-running"><span class="tool-running-dot"></span>running…</div>'
       : changes.html && p.content ? '' : '<div class="tool-body">No output recorded</div>');
-  return `<details class="tool-details${pending ? ' running' : ''}${p.failed ? ' failed' : ''}"${openAttr}>` +
+  return `<details class="tool-details${pending ? ' running' : ''}${p.failed ? ' failed' : ''}">` +
     `<summary><span class="tool-label">${label}${targetHtml}</span>${suffix}${copy}</summary>` +
     bodyHtml +
     `</details>`;

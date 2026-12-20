@@ -1385,9 +1385,11 @@ td.cwd { font-size: 0.75rem; }
 }
 .turn-activity::before { content: ''; height: 0.85rem; border-left: 1px solid var(--border-strong); }
 .activity-summary { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.activity-failures { flex: none; color: var(--danger-text); }
+.activity-failures:empty { display: none; }
 .turn-activity:is(:hover, [aria-expanded="true"]) { color: var(--accent); background: var(--bg-accent); }
 .activity-folded > .thinking-details,
-.activity-folded > .tool-details:not(.failed):not(.live-action) { display: none; }
+.activity-folded > .tool-details { display: none; }
 .related-files {
   display: flex;
   align-items: center;
