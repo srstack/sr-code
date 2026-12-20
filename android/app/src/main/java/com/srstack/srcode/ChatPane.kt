@@ -1,5 +1,6 @@
 package com.srstack.srcode
 
+import android.app.Activity
 import android.app.Dialog
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -14,12 +15,16 @@ import android.view.ViewGroup
 import android.widget.*
 import org.json.JSONObject
 
-class ChatActivity : ComposerActivity() {
-    private lateinit var server: ServerConfig
-    private lateinit var store: ServerStore
-    private lateinit var api: ApiClient
-    private lateinit var sessionId: String
-    private lateinit var backend: String
+internal class ChatPane(
+    private val host: MainActivity,
+    private val server: ServerConfig,
+    val target: Bundle,
+    draft: Bundle?,
+) {
+    val sessionId = requireNotNull(target.getString("session_id"))
+    private val api = ApiClient(server)
+    private var backend = target.getString("backend").orEmpty()
+    private var closed = false
     private lateinit var heading: TextView
     private lateinit var subtitle: TextView
     private lateinit var review: TextView
@@ -34,7 +39,6 @@ class ChatActivity : ComposerActivity() {
     private var conversation = Transcript(emptyList(), "", 0)
     private var pending: PendingInteraction? = null
     private var dialog: Dialog? = null
-    private var sending = false
     private var responding = false
     private var limit = 60
     private var active = false
@@ -43,19 +47,13 @@ class ChatActivity : ComposerActivity() {
     private val handler = Handler(Looper.getMainLooper())
     private val refresh = Runnable { load() }
 
-    override fun onCreate(state: Bundle?) {
-        super.onCreate(state)
-        store = ServerStore(this)
-        server = store.get(intent.getStringExtra("server_id").orEmpty()) ?: return finish()
-        sessionId = intent.getStringExtra("session_id").orEmpty()
-        backend = intent.getStringExtra("backend").orEmpty()
-        api = ApiClient(server)
+    val view: View = with(host) {
         val root = vertical(14, 10)
         root.isFocusableInTouchMode = true
-        heading = label(intent.getStringExtra("title").orEmpty().ifBlank { sessionId.take(12) }, 17f, ink, true).single()
+        heading = label(target.getString("title").orEmpty().ifBlank { sessionId.take(12) }, 17f, ink, true).single()
         subtitle = label("Connecting…", 13f, muted).single()
         root.addView(horizontal().apply {
-            addView(iconAction(R.drawable.ic_back, "Back") { finish() })
+            addView(iconAction(R.drawable.ic_back, "Back") { closeChat() })
             space(12)
             stretch(vertical().apply { addView(heading); space(3); addView(subtitle) })
             space(8)
@@ -98,8 +96,8 @@ class ChatActivity : ComposerActivity() {
             setOnFocusChangeListener(null)
             background = null
             setPadding(dp(10), dp(12), dp(4), dp(12))
-            onChange { send.available(!sending && (it.isNotBlank() || attachment != null)) }
-            setText(state?.getString("draft").orEmpty())
+            setText(draft?.getString("draft").orEmpty())
+            onChange { onAttachmentChanged() }
         }
         composer = horizontal().apply {
             background = round(paper, 24, edge)
@@ -107,32 +105,43 @@ class ChatActivity : ComposerActivity() {
             addView(pick)
             stretch(input)
             addView(send)
-            visibility = if (intent.getBooleanExtra("read_only", false)) View.GONE else View.VISIBLE
+            visibility = if (target.getBoolean("read_only", false)) View.GONE else View.VISIBLE
         }
         root.addView(composer)
-        showScreen(root)
+        root
     }
 
-    override fun onSaveInstanceState(out: Bundle) {
-        super.onSaveInstanceState(out)
-        out.putString("draft", input.text.toString())
+    fun saveDraft() = Bundle().apply {
+        putString("draft", input.text.toString())
+        putString("image", host.attachment?.uri?.toString())
     }
 
-    override fun onResume() {
-        super.onResume()
+    fun resume() {
         active = true
-        if (::api.isInitialized) load()
+        load()
     }
 
-    override fun onPause() {
+    fun pause() {
         active = false
         generation++
         handler.removeCallbacks(refresh)
-        super.onPause()
+    }
+
+    fun close() {
+        pause()
+        closed = true
+        dialog?.dismiss()
+        // The picker belongs to the activity and moves with the active composer.
+        composer.removeView(host.pick)
+        (host.attachmentRow.parent as? ViewGroup)?.removeView(host.attachmentRow)
+    }
+
+    private fun <T> background(block: () -> T, success: (T) -> Unit, failure: (Exception) -> Unit) {
+        host.background(block, { if (!closed) success(it) }, { if (!closed) failure(it) })
     }
 
     private fun nearBottom(view: AbsListView): Boolean = view.childCount == 0 ||
-        (view.lastVisiblePosition == view.count - 1 && view.getChildAt(view.childCount - 1).bottom <= view.height + dp(48))
+        (view.lastVisiblePosition == view.count - 1 && view.getChildAt(view.childCount - 1).bottom <= view.height + host.dp(48))
 
     private fun bottom() {
         jump.visibility = View.GONE
@@ -157,6 +166,7 @@ class ChatActivity : ComposerActivity() {
             subtitle.setOnClickListener(null)
             if (session != null) {
                 backend = session.backend
+                input.hint = "Message ${agentDisplayName(backend)}"
                 heading.text = sessionTitle(session)
                 composer.visibility = if (session.readOnly) View.GONE else View.VISIBLE
             }
@@ -190,7 +200,7 @@ class ChatActivity : ComposerActivity() {
             subtitle.setOnClickListener { load() }
             if (error is ApiException && error.status == 401) {
                 dialog?.dismiss()
-                handleApiError(error, server, store) { load() }
+                host.chatError(error)
             } else handler.postDelayed(refresh, 10000)
         })
     }
@@ -215,7 +225,7 @@ class ChatActivity : ComposerActivity() {
     }
 
     private fun showReview(item: PendingInteraction) {
-        dialog = review(item, backend) { body -> respond(item, body) }
+        dialog = host.review(item, backend) { body -> respond(item, body) }
     }
 
     private fun respond(item: PendingInteraction, decision: JSONObject) {
@@ -229,37 +239,30 @@ class ChatActivity : ComposerActivity() {
         }, { error ->
             responding = false
             review.available(true)
-            handleApiError(error, server, store) { load() }
+            host.chatError(error)
         })
     }
 
-    override fun onAttachmentChanged() {
-        if (::input.isInitialized) send.available(!sending && (input.text.isNotBlank() || attachment != null))
+    fun onAttachmentChanged() {
+        send.available(!host.isSending(sessionId) && (input.text.isNotBlank() || host.attachment != null))
     }
 
     private fun sendMessage() {
         val draft = input.text.toString()
-        val image = attachment
-        if (sending || (draft.isBlank() && image == null)) return
-        sending = true
-        send.available(false)
-        val after = info?.activeTurn.orEmpty()
-        background({ api.send(sessionId, draft.trim(), after, image) }, { queued ->
-            sending = false
-            if (input.text.toString() == draft) input.text.clear()
-            if (attachment === image) selectImage(null)
-            onAttachmentChanged()
-            if (queued) toast("Message queued")
-            bottom()
-            load()
-        }, { error ->
-            sending = false
-            onAttachmentChanged()
-            handleApiError(error, server, store) { load() }
-        })
+        val image = host.attachment
+        if (draft.isBlank() && image == null) return
+        host.sendMessage(server, sessionId, draft, image, info?.activeTurn.orEmpty())
     }
 
-    private fun options() {
+    fun sent(draft: String, image: PickedImage?) {
+        if (input.text.toString() == draft) input.text.clear()
+        if (host.attachment?.uri == image?.uri) host.selectImage(null)
+        onAttachmentChanged()
+        bottom()
+        load()
+    }
+
+    private fun options() = with(host) {
         sheet("Session options") { sheet ->
             info?.let { session ->
                 addView(label(session.cwd, 14f, muted))
@@ -268,7 +271,7 @@ class ChatActivity : ComposerActivity() {
                     addView(action("Stop current turn", false) {
                         sheet.dismiss()
                         background({ api.stop(sessionId, session.activeTurn) }, { load() },
-                            { handleApiError(it, server, store) { load() } })
+                            { host.chatError(it) })
                     }.apply { setTextColor(color(R.color.danger)) })
                     space(10)
                 }
@@ -276,7 +279,7 @@ class ChatActivity : ComposerActivity() {
                     addView(action(if (session.autoApprove) "Ask before tool calls" else "Auto-approve tool calls", false) {
                         sheet.dismiss()
                         background({ api.autoApprove(sessionId, !session.autoApprove) }, { load() },
-                            { handleApiError(it, server, store) { load() } })
+                            { host.chatError(it) })
                     })
                     space(10)
                 }
@@ -299,7 +302,7 @@ class ChatActivity : ComposerActivity() {
         override fun getItemId(position: Int) = position.toLong()
         override fun isEnabled(position: Int) = false
         override fun areAllItemsEnabled() = false
-        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View = with(host) {
             val turn = getItem(position)
             val row = convertView as? LinearLayout ?: vertical(3, 9)
             if (row.tag == turn) return row
@@ -311,9 +314,11 @@ class ChatActivity : ComposerActivity() {
                 val bubble = message(text, Color.WHITE).apply {
                     background = round(BLUE, 19)
                     setPadding(dp(16), dp(12), dp(16), dp(12))
-                    maxWidth = (resources.displayMetrics.widthPixels * .82f).toInt()
                 }
-                if (text.isNotBlank()) row.addView(bubble, LinearLayout.LayoutParams(WRAP, WRAP).apply { gravity = Gravity.END })
+                if (text.isNotBlank()) row.addView(bubble, LinearLayout.LayoutParams(WRAP, WRAP).apply {
+                    gravity = Gravity.END
+                    marginStart = dp(44)
+                })
                 files.forEach { file ->
                     row.space(6)
                     val chip = if (file.image) action("View  ·  " + file.name, false) {
@@ -345,13 +350,13 @@ class ChatActivity : ComposerActivity() {
         }
     }
 
-    private fun message(value: String, tint: Int? = null) = label("", 16f, tint ?: ink).apply {
-        text = if (tint == null) transcriptText(value) else value
-        setLineSpacing(dp(3).toFloat(), 1f)
+    private fun message(value: String, tint: Int? = null) = host.label("", 16f, tint ?: host.ink).apply {
+        text = if (tint == null) host.transcriptText(value) else value
+        setLineSpacing(host.dp(3).toFloat(), 1f)
         setTextIsSelectable(true)
     }
 
-    private fun tool(part: TurnPart) = vertical(12, 12).apply {
+    private fun Activity.tool(part: TurnPart) = vertical(12, 12).apply {
         background = round(paper, 14, edge)
         val name = part.toolName.ifBlank { part.type.replaceFirstChar { it.uppercase() } }
         val content = listOf(part.content, part.toolDetail).filter { it.isNotBlank() }.distinct().joinToString("\n")

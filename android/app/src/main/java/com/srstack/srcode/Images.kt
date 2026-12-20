@@ -85,10 +85,10 @@ fun Activity.showImage(name: String, fetch: (File) -> Unit) {
 }
 
 abstract class ComposerActivity : Activity() {
-    protected var attachment: PickedImage? = null
+    internal var attachment: PickedImage? = null
         private set
-    protected lateinit var attachmentRow: LinearLayout
-    protected lateinit var pick: ImageView
+    internal lateinit var attachmentRow: LinearLayout
+    internal lateinit var pick: ImageView
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -115,7 +115,7 @@ abstract class ComposerActivity : Activity() {
         out.putString("image", attachment?.uri?.toString())
     }
 
-    protected fun selectImage(uri: Uri?) {
+    internal fun selectImage(uri: Uri?) {
         val image = uri?.takeIf { it.scheme == "content" }?.let { PickedImage(contentResolver, it) }
         attachment = image
         attachmentRow.removeAllViews()

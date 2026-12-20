@@ -7,14 +7,16 @@
         android:fullBackupContent="@xml/backup_rules"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@drawable/ic_launcher"
+        android:resizeableActivity="true"
         android:label="SR Code"
         android:supportsRtl="true"
         android:theme="@style/Theme.SRCode"
         android:usesCleartextTraffic="true">
-        <activity android:name=".NewSessionActivity" />
-        <activity android:name=".ChatActivity" />
+        <activity android:name=".NewSessionActivity"
+            android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation" />
         <activity
             android:name=".MainActivity"
+            android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
