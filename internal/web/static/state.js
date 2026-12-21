@@ -175,7 +175,7 @@ export function refreshSubtitle(id) { if (_refreshSubtitleFn) _refreshSubtitleFn
 
 // Count unique sessions that are unread or awaiting permission.
 export function updateTabBadge() {
-  const attention = new Set(lastSessions.filter(isUnread).map(s => s.id));
+  const attention = new Set(lastSessions.filter(s => !s.is_automation && isUnread(s)).map(s => s.id));
   for (const id of pendingPermissionCounts.keys()) attention.add(id);
   const n = attention.size;
   document.title = n > 0 ? `(${n}) SR Code` : 'SR Code';

@@ -26,8 +26,8 @@ android {
         applicationId = "com.srstack.srcode"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "0.1.6"
+        versionCode = 12
+        versionName = "0.1.11"
         testInstrumentationRunner = "android.test.InstrumentationTestRunner"
     }
 

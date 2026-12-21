@@ -26,12 +26,13 @@ class NewSessionActivity : ComposerActivity() {
         super.onCreate(state)
         store = ServerStore(this)
         server = store.get(intent.getStringExtra("server_id").orEmpty()) ?: return finish()
-        val root = vertical(18, 12)
+        val root = vertical(14, 10)
         root.isFocusableInTouchMode = true
-        root.addView(bar("New session"))
-        prompt = input("Describe a task for your agent…", true).apply {
-            minLines = 4
-            maxLines = 10
+        root.addView(bar("New chat"))
+        root.space(12)
+        prompt = input("Message your agent…", true).apply {
+            minLines = 2
+            maxLines = 5
             setText(state?.getString("task"))
         }
         custom = input("Absolute path or ~/project").apply { setText(state?.getString("path")) }
@@ -42,15 +43,16 @@ class NewSessionActivity : ComposerActivity() {
         settings = vertical()
         settings.addView(label("Loading agents…", 15f, muted))
         val task = vertical().apply {
-            space(24)
-            addView(horizontal().apply {
-                stretch(heading("What’s the task?"))
-                addView(pick)
-            })
-            space(12)
-            addView(prompt)
             addView(attachmentRow)
-            space(20)
+            addView(horizontal().apply {
+                background = round(paper, 20, edge)
+                setPadding(dp(4), dp(5), dp(6), dp(5))
+                addView(pick)
+                prompt.background = null
+                prompt.setOnFocusChangeListener(null)
+                prompt.setPadding(dp(10), dp(10), dp(6), dp(10))
+                stretch(prompt)
+            })
         }
         val controls = vertical().apply {
             addView(settings)
@@ -69,26 +71,30 @@ class NewSessionActivity : ComposerActivity() {
             })
             space(16)
         }
+        val options = ScrollView(this).apply { addView(controls) }
+        val editor = ScrollView(this).apply { addView(task) }
         val content = vertical().apply {
-            addView(task)
-            addView(controls)
+            stretch(options)
+            addView(editor)
         }
+        root.stretch(content)
         root.addOnLayoutChangeListener { _, left, _, right, _, _, _, _, _ ->
             val wide = right - left >= dp(TWO_PANE_DP)
             val direction = if (wide) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
             if (content.orientation != direction) {
                 content.orientation = direction
-                for (column in listOf(task, controls)) {
-                    column.layoutParams = if (wide) LinearLayout.LayoutParams(0, WRAP, 1f)
-                        else LinearLayout.LayoutParams(MATCH, WRAP)
-                }
-                task.setPaddingRelative(0, 0, if (wide) dp(14) else 0, 0)
-                controls.setPaddingRelative(if (wide) dp(10) else 0, if (wide) dp(24) else 0, 0, 0)
-                prompt.minLines = if (wide) 10 else 4
+                options.layoutParams = if (wide) LinearLayout.LayoutParams(0, MATCH, 1f)
+                    else LinearLayout.LayoutParams(MATCH, 0, 1f)
+                editor.layoutParams = if (wide) LinearLayout.LayoutParams(0, MATCH, 1f)
+                    else LinearLayout.LayoutParams(MATCH, WRAP)
+                controls.setPaddingRelative(0, 0, if (wide) dp(10) else 0, 0)
+                task.setPaddingRelative(if (wide) dp(10) else 0, 0, 0, 0)
+                prompt.maxLines = if (wide) 12 else 5
+                prompt.minLines = if (wide) 8 else 2
             }
         }
-        root.stretch(ScrollView(this).apply { addView(content) })
-        create = action("Create session") { submit() }
+        root.space(10)
+        create = action("Send message") { submit() }
         create.available(false)
         root.addView(create)
         showScreen(root)
@@ -99,7 +105,9 @@ class NewSessionActivity : ComposerActivity() {
         val api = ApiClient(server)
         background({ api.models() to api.sessions() }, { (data, sessions) ->
             catalog = data
-            folders = sessions.map { it.cwd }.filter { it.isNotBlank() }.distinct()
+            val pins = store.workspacePins(server.id).withIndex().associate { it.value to it.index }
+            folders = sessions.filterNot { it.automation }.sortedWith(recentSessions).map { it.cwd }.filter { it.isNotBlank() }
+                .distinct().sortedBy { pins[it] ?: Int.MAX_VALUE }
             workspace = state?.getString("workspace") ?: intent.getStringExtra("workspace")
                 ?: folders.firstOrNull().orEmpty()
             if (data.backends.isEmpty()) {
@@ -149,6 +157,7 @@ class NewSessionActivity : ComposerActivity() {
 
     private fun render() {
         settings.removeAllViews()
+        prompt.hint = "Message ${agentDisplayName(backend)}"
         row("Workspace", workspace.ifBlank { "Custom path" }) {
             choose("Workspace", folders.map { it to it } + ("" to "Custom path…"), workspace) { workspace = it }
         }
@@ -226,18 +235,25 @@ class NewSessionActivity : ComposerActivity() {
         val cwd = workspace.ifEmpty { custom.text.toString().trim() }
         val task = prompt.text.toString().trim()
         if (cwd.isBlank()) { custom.error = "Workspace is required"; return }
-        val image = attachment
-        if (task.isBlank() && image == null) { prompt.error = "First task is required"; return }
+        val images = attachments
+        if (task.isBlank() && images.isEmpty()) { prompt.error = "First task is required"; return }
         create.available(false)
+        val createLabel = create.text
+        create.text = when (images.size) {
+            0 -> "Creating session…"
+            1 -> "Uploading image…"
+            else -> "Uploading ${images.size} images…"
+        }
         val agent = backend
         val auto = approval.isChecked
         val modelId = if (effort.isEmpty()) model else "$model#$effort"
-        background({ ApiClient(server).createSession(cwd, task, agent, modelId, auto, image) }, { id ->
+        background({ ApiClient(server).createSession(cwd, task, agent, modelId, auto, images) }, { id ->
             getPreferences(MODE_PRIVATE).edit().putString(server.id, agent).apply()
             setResult(RESULT_OK, Intent().putExtra("server_id", server.id)
                 .putExtra("workspace", cwd).putExtra("session_id", id).putExtra("title", task.take(80)).putExtra("backend", agent))
             finish()
         }, { error ->
+            create.text = createLabel
             create.available(true)
             handleApiError(error, server, store) { submit() }
         })

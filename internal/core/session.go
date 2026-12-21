@@ -1,7 +1,10 @@
 // Package core holds shared types referenced by multiple internal packages.
 package core
 
-import "time"
+import (
+	"sort"
+	"time"
+)
 
 // Status describes a session's relationship to usher's interactive process
 // pool. "live" means usher holds a warm claude process for it (idle, ready to
@@ -19,22 +22,23 @@ const (
 // Session is the backend-neutral projection of a discovered conversation
 // transcript. Subagent sessions are read-only children of a root session.
 type Session struct {
-	ID          string    `json:"id"`
-	ParentID    string    `json:"parent_id,omitempty"`
-	IsSubagent  bool      `json:"is_subagent,omitempty"`
-	AgentName   string    `json:"agent_name,omitempty"`
-	Cwd         string    `json:"cwd"`
-	Title       string    `json:"title"`
-	Prompt      string    `json:"-"`
-	Status      Status    `json:"status"`
-	StartedAt   time.Time `json:"started_at"`
-	LastEventAt time.Time `json:"last_event_at"`
+	ID            string    `json:"id"`
+	ParentID      string    `json:"parent_id,omitempty"`
+	IsSubagent    bool      `json:"is_subagent,omitempty"`
+	IsAutomation  bool      `json:"is_automation,omitempty"`
+	AutomationKey string    `json:"-"`
+	AgentName     string    `json:"agent_name,omitempty"`
+	Cwd           string    `json:"cwd"`
+	Title         string    `json:"title"`
+	Prompt        string    `json:"-"`
+	Status        Status    `json:"status"`
+	StartedAt     time.Time `json:"started_at"`
+	LastEventAt   time.Time `json:"last_event_at"`
 
 	// LastInputAt is the time of the most recent genuine user prompt. Unlike
 	// LastEventAt (file mtime) it ignores assistant streaming, tool turns, and
-	// the untimed metadata claude writes on pause/kill, so it is the sidebar
-	// sort key and auto-archive clock: a session only reorders when the user
-	// talks to it. Seeded from jsonl at discovery, stamped on usher sends.
+	// untimed metadata written on pause/kill. It remains the auto-archive
+	// clock even when a later agent event moves the session up the list.
 	LastInputAt time.Time `json:"last_input_at"`
 
 	// Backend names the agent CLI this session belongs to ("claude" or "codex").
@@ -42,6 +46,28 @@ type Session struct {
 	// discovery from the Source that found the session's log.
 	Backend string         `json:"backend"`
 	Runtime SessionRuntime `json:"runtime"`
+}
+
+// ActivityAt includes recent replies and sessions without an input timestamp.
+func (s *Session) ActivityAt() time.Time {
+	t := s.LastEventAt
+	if s.LastInputAt.After(t) {
+		t = s.LastInputAt
+	}
+	if s.StartedAt.After(t) {
+		t = s.StartedAt
+	}
+	return t
+}
+
+func SortByActivity(sessions []Session) {
+	sort.Slice(sessions, func(i, j int) bool {
+		a, b := sessions[i].ActivityAt(), sessions[j].ActivityAt()
+		if a.Equal(b) {
+			return sessions[i].ID < sessions[j].ID
+		}
+		return a.After(b)
+	})
 }
 
 // TranscriptTurn is a single user/assistant turn extracted from a session

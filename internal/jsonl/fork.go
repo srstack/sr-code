@@ -84,6 +84,12 @@ func forkPrefix(srcPath, afterUUID, oldID, newID string) ([]byte, error) {
 					completed = true
 				}
 			}
+			// A manual branch of a scheduled run inherits the prompt but
+			// is an independent chat. Preserve the message bytes verbatim.
+			if ev.Type == "user" && !ev.SRCodeFork && !ev.IsMeta && !hasToolResult(ev.Message) &&
+				strings.HasPrefix(strings.TrimSpace(extractUserContent(ev.Message)), "[automation") {
+				line = bytes.Replace(line, []byte("{"), []byte(`{"srcodeFork":true,`), 1)
+			}
 			if ev.SessionID == oldID {
 				parsed++
 			}

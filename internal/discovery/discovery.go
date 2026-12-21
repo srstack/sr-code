@@ -12,7 +12,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -27,9 +26,10 @@ type Discovery struct {
 	logger  *slog.Logger
 	watcher *fsnotify.Watcher
 
-	mu       sync.RWMutex
-	sessions map[string]core.Session // by id
-	paths    map[string]string       // id -> path
+	mu               sync.RWMutex
+	sessions         map[string]core.Session        // by id
+	paths            map[string]string              // id -> path
+	automationOwners map[string]map[string]struct{} // monitor key -> declaring sessions
 
 	pendingMu      sync.Mutex
 	pendingUpserts map[string]*time.Timer // debounced write-burst coalescing
@@ -239,6 +239,12 @@ func (d *Discovery) upsert(path string) {
 			return
 		}
 		if err == nil {
+			// The first user event can arrive after the rollout header.
+			if existing.IsAutomation || meta.IsAutomation {
+				existing.ParentID = meta.ParentID
+			}
+			existing.IsAutomation = meta.IsAutomation
+			existing.AutomationKey = meta.AutomationKey
 			// Claude's status-line callback is the authoritative source for the
 			// context window because it includes the effective max — a later
 			// fsnotify scan must not erase a captured window. That guard
@@ -283,6 +289,9 @@ func (d *Discovery) upsert(path string) {
 		}
 		d.mu.Lock()
 		d.sessions[id] = existing
+		if err == nil {
+			d.setAutomationJobs(id, meta.AutomationJobs)
+		}
 		d.mu.Unlock()
 		return
 	}
@@ -296,19 +305,21 @@ func (d *Discovery) upsert(path string) {
 		return
 	}
 	sess := core.Session{
-		ID:          id,
-		ParentID:    meta.ParentID,
-		IsSubagent:  meta.IsSubagent,
-		AgentName:   meta.AgentName,
-		Cwd:         meta.Cwd,
-		Title:       meta.Title,
-		Prompt:      meta.Prompt,
-		Status:      core.StatusIdle,
-		StartedAt:   meta.StartedAt,
-		LastEventAt: info.ModTime(),
-		LastInputAt: meta.LastInputAt,
-		Backend:     src.Backend(),
-		Runtime:     meta.Runtime,
+		ID:            id,
+		ParentID:      meta.ParentID,
+		IsSubagent:    meta.IsSubagent,
+		IsAutomation:  meta.IsAutomation,
+		AutomationKey: meta.AutomationKey,
+		AgentName:     meta.AgentName,
+		Cwd:           meta.Cwd,
+		Title:         meta.Title,
+		Prompt:        meta.Prompt,
+		Status:        core.StatusIdle,
+		StartedAt:     meta.StartedAt,
+		LastEventAt:   info.ModTime(),
+		LastInputAt:   meta.LastInputAt,
+		Backend:       src.Backend(),
+		Runtime:       meta.Runtime,
 	}
 	if sess.StartedAt.IsZero() {
 		sess.StartedAt = info.ModTime()
@@ -317,6 +328,7 @@ func (d *Discovery) upsert(path string) {
 
 	d.mu.Lock()
 	d.sessions[id] = sess
+	d.setAutomationJobs(id, meta.AutomationJobs)
 	d.paths[id] = path
 	d.mu.Unlock()
 }
@@ -328,6 +340,7 @@ func applySubagentMeta(sess *core.Session, meta core.SessionMeta) {
 		return
 	}
 	sess.IsSubagent = true
+	sess.IsAutomation = false
 	if meta.ParentID != "" {
 		sess.ParentID = meta.ParentID
 	}
@@ -370,6 +383,7 @@ func (d *Discovery) Remove(id string) {
 	}
 	d.mu.Lock()
 	delete(d.sessions, id)
+	d.setAutomationJobs(id, nil)
 	delete(d.paths, id)
 	d.mu.Unlock()
 }
@@ -483,7 +497,7 @@ func (d *Discovery) scheduleUpsert(path string) {
 	})
 }
 
-// List returns root sessions sorted by most recent user input. Subagents are
+// List returns root sessions sorted by most recent activity. Subagents are
 // discoverable by id but hidden from default listings.
 func (d *Discovery) List() []core.Session {
 	all := d.ListAll()
@@ -496,28 +510,53 @@ func (d *Discovery) List() []core.Session {
 	return out
 }
 
+// A watcher may predate its parent's discovery or outlive it. Index only
+// recorded setup calls, so listing many runs never rescans all transcripts.
+// Caller holds d.mu. A conflicting declaration leaves the run independent.
+func (d *Discovery) setAutomationJobs(id string, jobs []string) {
+	for key, owners := range d.automationOwners {
+		delete(owners, id)
+		if len(owners) == 0 {
+			delete(d.automationOwners, key)
+		}
+	}
+	for _, key := range jobs {
+		if d.automationOwners == nil {
+			d.automationOwners = make(map[string]map[string]struct{})
+		}
+		if d.automationOwners[key] == nil {
+			d.automationOwners[key] = make(map[string]struct{})
+		}
+		d.automationOwners[key][id] = struct{}{}
+	}
+}
+
+// Resolve on the returned copy. Do not turn an inferred link into a
+// persistent parent ID when a subsequent scan removes the declaration.
+func (d *Discovery) resolveSession(s *core.Session) {
+	resolveTitle(s)
+	if !s.IsAutomation || s.ParentID != "" || s.AutomationKey == "" {
+		return
+	}
+	owners := d.automationOwners[s.AutomationKey]
+	if len(owners) == 1 {
+		for id := range owners {
+			s.ParentID = id
+		}
+	}
+}
+
 // ListAll includes read-only subagent transcripts.
 func (d *Discovery) ListAll() []core.Session {
 	d.mu.RLock()
 	out := make([]core.Session, 0, len(d.sessions))
 	for _, s := range d.sessions {
-		resolveTitle(&s)
+		d.resolveSession(&s)
 		out = append(out, s)
 	}
 	d.mu.RUnlock()
-	sort.Slice(out, func(i, j int) bool {
-		return sortKey(out[i]).After(sortKey(out[j]))
-	})
+	core.SortByActivity(out)
 	return out
-}
-
-// sortKey orders by last user input, falling back to last event for sessions
-// with no recorded input yet (only system lines).
-func sortKey(s core.Session) time.Time {
-	if !s.LastInputAt.IsZero() {
-		return s.LastInputAt
-	}
-	return s.LastEventAt
 }
 
 // Get returns a session by ID. The bool is false if not found.
@@ -526,7 +565,7 @@ func (d *Discovery) Get(id string) (core.Session, bool) {
 	defer d.mu.RUnlock()
 	s, ok := d.sessions[id]
 	if ok {
-		resolveTitle(&s)
+		d.resolveSession(&s)
 	}
 	return s, ok
 }

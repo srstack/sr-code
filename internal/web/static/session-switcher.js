@@ -1,5 +1,6 @@
 // Quick navigation uses the same discovered sessions as the sidebar.
 import { imeKey, esc, fetchSessions, getLastSessions } from './state.js';
+import { byRecent } from './workspaces.js';
 import { backendMark, backendName } from './render.js';
 
 export function initSessionSwitcher() {
@@ -15,10 +16,10 @@ export function initSessionSwitcher() {
   const render = () => {
     const terms = input.value.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
     const matches = sessions.filter(s => {
-      if (s.is_subagent || (s.archived && !terms.length)) return false;
+      if (s.is_subagent || ((s.archived || s.is_automation) && !terms.length)) return false;
       const text = [s.title, s.cwd, s.backend, backendName(s.backend)].join(' ').toLocaleLowerCase();
       return terms.every(term => text.includes(term));
-    });
+    }).sort(byRecent);
     results.innerHTML = matches.slice(0, 12).map(s => `
       <li>
         <a href="#/s/${encodeURIComponent(s.id)}">

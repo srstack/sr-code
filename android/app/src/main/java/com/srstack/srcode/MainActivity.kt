@@ -8,7 +8,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.text.InputType
-import android.text.format.DateUtils
+import android.view.inputmethod.InputMethodManager
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -19,7 +19,8 @@ class MainActivity : ComposerActivity() {
     private var chat: ChatPane? = null
     private var login: Dialog? = null
     private val drafts = mutableMapOf<String, Bundle>()
-    private val sending = mutableSetOf<String>()
+    private val failedSends = mutableSetOf<String>()
+    private val sending = mutableMapOf<String, String>()
     private val back by lazy {
         if (android.os.Build.VERSION.SDK_INT >= 33) android.window.OnBackInvokedCallback { closeChat() } else null
     }
@@ -31,16 +32,23 @@ class MainActivity : ComposerActivity() {
     private var labels = emptyMap<String, String>()
     private var workspacePins = emptyList<String>()
     private lateinit var sessionList: ListView
+    private val expandedAgents = mutableSetOf<String>()
+    private val expandedRuns = mutableSetOf<String>()
     private val collapsed = mutableSetOf<String>()
     private val filteredCollapsed = mutableSetOf<String>()
-    private val hiddenGroups get() =
-        if (filter == SessionFilter.All && query.text.isBlank()) collapsed else filteredCollapsed
+    private var automationsExpanded = false
+    private var filteredAutomationsCollapsed = false
+    private val unfiltered get() = filter == SessionFilter.All && query.text.isBlank()
+    private val hiddenGroups get() = if (unfiltered) collapsed else filteredCollapsed
     private var filter = SessionFilter.All
     private val adapter = SessionAdapter()
     private lateinit var query: EditText
     private lateinit var status: TextView
     private lateinit var tabs: LinearLayout
-    private lateinit var create: TextView
+    private lateinit var create: ImageView
+    private lateinit var search: LinearLayout
+    private var revealed: InboxRow? = null
+    private val snippets = mutableMapOf<String, Pair<Long, String>>()
     private val handler = Handler(Looper.getMainLooper())
     private var generation = 0
     private var active = false
@@ -58,7 +66,12 @@ class MainActivity : ComposerActivity() {
                 ?: SessionFilter.All
             collapsed.addAll(savedInstanceState.getStringArrayList("collapsed").orEmpty())
             query.setText(savedInstanceState.getString("query"))
+            if (query.text.isNotEmpty()) search.visibility = View.VISIBLE
             filteredCollapsed.addAll(savedInstanceState.getStringArrayList("filteredCollapsed").orEmpty())
+            expandedAgents.addAll(savedInstanceState.getStringArrayList("expandedAgents").orEmpty())
+            expandedRuns.addAll(savedInstanceState.getStringArrayList("expandedRuns").orEmpty())
+            automationsExpanded = savedInstanceState.getBoolean("automationsExpanded")
+            filteredAutomationsCollapsed = savedInstanceState.getBoolean("filteredAutomationsCollapsed")
             savedInstanceState.getBundle("target")?.let { openChat(it, savedInstanceState.getBundle("composer")) }
         }
     }
@@ -81,12 +94,21 @@ class MainActivity : ComposerActivity() {
         out.putString("url", current.url)
         out.putString("query", query.text.toString())
         out.putString("filter", filter.name)
+        out.putStringArrayList("expandedAgents", ArrayList(expandedAgents))
+        out.putStringArrayList("expandedRuns", ArrayList(expandedRuns))
+        out.putBoolean("automationsExpanded", automationsExpanded)
+        out.putBoolean("filteredAutomationsCollapsed", filteredAutomationsCollapsed)
         out.putStringArrayList("collapsed", ArrayList(collapsed))
         out.putStringArrayList("filteredCollapsed", ArrayList(filteredCollapsed))
         chat?.let {
             out.putBundle("target", it.target)
             out.putBundle("composer", it.saveDraft())
         }
+    }
+
+    override fun onDestroy() {
+        chat?.close()
+        super.onDestroy()
     }
 
     override fun onPause() {
@@ -107,60 +129,75 @@ class MainActivity : ComposerActivity() {
         closeChat()
         login?.dismiss()
         drafts.clear()
+        snippets.clear()
+        revealed = null
         sending.clear()
+        failedSends.clear()
         workspace = null
         server = current
         sessions = emptyList()
         filter = SessionFilter.All
         labels = emptyMap()
+        expandedAgents.clear()
+        expandedRuns.clear()
         collapsed.clear()
         filteredCollapsed.clear()
+        automationsExpanded = false
+        filteredAutomationsCollapsed = false
         adapter.replace(emptyList())
         if (current == null) {
             welcome()
             return
         }
         workspacePins = store.workspacePins(current.id)
-        val root = vertical(14, 0)
-        root.isFocusableInTouchMode = true
-        root.space(14)
-        root.addView(horizontal().apply {
-            addView(icon(R.drawable.sr_mark, null), dp(40), dp(40))
-            space(10)
-            stretch(vertical().apply {
-                addView(horizontal().apply {
-                    addView(label("SR Code", 19f, ink, true))
-                    space(4)
-                    addView(icon(R.drawable.ic_down), dp(16), dp(16))
+        val root = vertical().apply {
+            isFocusableInTouchMode = true
+            setBackgroundColor(paper)
+        }
+        create = iconAction(R.drawable.ic_compose, "New session", true) { newSession() }
+        create.available(false)
+        val toolbar = horizontal().apply {
+            setPadding(dp(14), dp(8), dp(12), dp(4))
+            stretch(horizontal().apply {
+                addView(icon(R.drawable.sr_mark, null), dp(32), dp(32))
+                space(8)
+                stretch(vertical().apply {
+                    addView(label("Chats", 20f, ink, true).single())
+                    addView(label(current.name + " ▾", 12f, muted).single())
                 })
-                addView(label(current.name, 13f, muted).single())
+                minimumHeight = dp(48)
                 contentDescription = "Servers, ${current.name}"
                 setOnClickListener { servers() }
             })
-            addView(iconAction(R.drawable.ic_refresh, "Refresh") { load(true) })
-        })
-        root.space(22)
-        create = action("+  New session") { newSession() }
-        create.available(false)
-        root.addView(horizontal().apply {
-            val title = heading("Sessions").single()
-            stretch(title)
-            addView(create)
-            addOnLayoutChangeListener { _, left, _, right, _, _, _, _, _ ->
-                val compact = right - left < dp(310)
-                val text = if (compact) "+  New" else "+  New session"
-                if (text != create.text.toString()) create.text = text
-                create.contentDescription = "New session"
-            }
-        })
-        root.space(14)
-        query = searchBox("Search sessions or folders") {
+            addView(iconAction(R.drawable.ic_search, "Search sessions") {
+                search.visibility = View.VISIBLE
+                query.requestFocus()
+                query.post { getSystemService(InputMethodManager::class.java).showSoftInput(query, 0) }
+            }.apply { background = ripple(Color.TRANSPARENT) }, dp(44), dp(44))
+            addView(iconAction(R.drawable.ic_refresh, "Refresh") { load(true) }.apply {
+                background = ripple(Color.TRANSPARENT)
+            }, dp(44), dp(44))
+            space(4)
+            addView(create, dp(44), dp(44))
+        }
+        root.addView(toolbar)
+        query = searchBox("Search chats or folders") {
             filteredCollapsed.clear()
+            filteredAutomationsCollapsed = false
             applyFilter()
         }
-        root.addView(query)
-        root.space(12)
-        tabs = horizontal().apply { background = round(paper, 14, edge) }
+        search = horizontal().apply {
+            visibility = View.GONE
+            setPadding(dp(12), dp(4), dp(4), dp(8))
+            stretch(query)
+            addView(iconAction(R.drawable.ic_close, "Close search") {
+                query.text.clear()
+                dismissKeyboard()
+                visibility = View.GONE
+            }.apply { background = ripple(Color.TRANSPARENT) })
+        }
+        root.addView(search)
+        tabs = horizontal().apply { setPadding(dp(5), dp(2), dp(5), dp(6)) }
         root.addView(tabs)
         status = label("", 14f, muted).apply {
             gravity = Gravity.CENTER
@@ -169,22 +206,17 @@ class MainActivity : ComposerActivity() {
         root.addView(status)
         sessionList = ListView(this).apply {
             divider = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
-            dividerHeight = dp(6)
+            dividerHeight = 0
             selector = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
             setPadding(0, dp(4), 0, dp(18))
             clipToPadding = false
             adapter = this@MainActivity.adapter
-            setOnItemClickListener { _, _, i, _ ->
-                when (val row = this@MainActivity.adapter.getItem(i)) {
-                    is SessionRow.Header -> toggleGroup(row)
-                    is SessionRow.Chat -> openChat(Bundle().apply {
-                        putString("session_id", row.session.id)
-                        putString("title", sessionTitle(row.session))
-                        putString("backend", row.session.backend)
-                        putBoolean("read_only", row.session.readOnly)
-                    })
+            setOnScrollListener(object : AbsListView.OnScrollListener {
+                override fun onScrollStateChanged(view: AbsListView, state: Int) {
+                    if (state != AbsListView.OnScrollListener.SCROLL_STATE_IDLE) revealed?.close()
                 }
-            }
+                override fun onScroll(view: AbsListView, first: Int, count: Int, total: Int) = Unit
+            })
         }
         root.stretch(sessionList)
         workspace = Workspace(this, root).also { showScreen(it) }
@@ -192,8 +224,66 @@ class MainActivity : ComposerActivity() {
         if (active) load()
     }
 
+    private fun dismissKeyboard() {
+        currentFocus?.let {
+            getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(it.windowToken, 0)
+            it.clearFocus()
+        }
+    }
+
+    private fun openSession(item: SessionItem) {
+        dismissKeyboard()
+        revealed?.close()
+        openChat(Bundle().apply {
+            putString("session_id", item.id)
+            putString("title", sessionTitle(item))
+            putString("backend", item.backend)
+            putBoolean("read_only", item.readOnly)
+        })
+    }
+
+    internal fun readReceipt(id: String, stamp: String) {
+        if (sessions.none { it.id == id && it.unreadAt == stamp }) return
+        sessions = sessions.map { if (it.id == id) it.copy(unreadAt = "") else it }
+        applyFilter()
+        invalidateRequests()
+        load()
+    }
+
+    internal fun rememberSnippet(item: SessionItem, last: TurnItem?) {
+        val value = item.activityAt to last?.snippet().orEmpty()
+        if (snippets.put(item.id, value) != value) adapter.notifyDataSetChanged()
+    }
+
+    internal fun toggleArchive(item: SessionItem) {
+        val current = server ?: return
+        val api = ApiClient(current)
+        background({
+            api.archive(item.id, !item.archived)
+            if (item.archived && api.sessionInfo(item.id).archived) {
+                throw java.io.IOException("This session is still archived in ${agentDisplayName(item.backend)}.")
+            }
+        }, {
+            if (server !== current) return@background
+            sessions = sessions.map { if (it.id == item.id) it.copy(archived = !item.archived) else it }
+            applyFilter()
+            toast(if (item.archived) "Session restored" else "Session archived")
+            if (active) chat?.takeIf { it.sessionId == item.id }?.resume()
+            invalidateRequests()
+            load()
+        }, { if (server === current) chatError(it) })
+    }
+
+    private fun toggleBranch(expanded: MutableSet<String>, id: String) {
+        if (!expanded.add(id)) expanded.remove(id)
+        updateRows()
+    }
+
     private fun toggleGroup(row: SessionRow.Header) {
-        if (row.collapsed) hiddenGroups.remove(row.cwd) else hiddenGroups.add(row.cwd)
+        if (row.automation) {
+            if (unfiltered) automationsExpanded = row.collapsed
+            else filteredAutomationsCollapsed = !row.collapsed
+        } else if (row.collapsed) hiddenGroups.remove(row.cwd) else hiddenGroups.add(row.cwd)
         updateRows()
     }
 
@@ -219,6 +309,7 @@ class MainActivity : ComposerActivity() {
             filter = SessionFilter.All
             data.getStringExtra("workspace")?.let { collapsed.remove(it) }
             query.text.clear()
+            search.visibility = View.GONE
             data.extras?.let { openChat(it) }
         }
     }
@@ -229,7 +320,7 @@ class MainActivity : ComposerActivity() {
         if (id == chat?.sessionId) return
         closeChat()
         val draft = restored ?: drafts.remove(id)
-        selectImage(draft?.getString("image")?.let(android.net.Uri::parse))
+        restoreImages(draft)
         val pane = ChatPane(this, current, target, draft)
         chat = pane
         pane.onAttachmentChanged()
@@ -246,13 +337,15 @@ class MainActivity : ComposerActivity() {
         if (android.os.Build.VERSION.SDK_INT >= 33) {
             onBackInvokedDispatcher.unregisterOnBackInvokedCallback(requireNotNull(back))
         }
+        dismissKeyboard()
         val draft = pane.saveDraft()
-        if (!draft.getString("draft").isNullOrEmpty() || draft.getString("image") != null) {
+        if (!draft.getString("draft").isNullOrEmpty() || !draft.getStringArrayList("images").isNullOrEmpty()) {
             drafts[pane.sessionId] = draft
         }
+        if (pane.sessionId !in drafts) failedSends.remove(pane.sessionId)
         pane.close()
         chat = null
-        selectImage(null)
+        setImages(emptyList())
         workspace?.show(null)
         adapter.notifyDataSetChanged()
     }
@@ -266,28 +359,43 @@ class MainActivity : ComposerActivity() {
         chat?.onAttachmentChanged()
     }
 
-    internal fun isSending(id: String) = id in sending
+    internal fun sendFailed(id: String) = id in failedSends
+    internal fun sendStatus(id: String) = sending[id]
 
     // A send can finish while a different session is on screen. Only clear the
     // submitted draft, never an edit made since or a different server's data.
-    internal fun sendMessage(current: ServerConfig, id: String, text: String, image: PickedImage?, after: String) {
-        if (current !== server || !sending.add(id)) return
+    internal fun sendMessage(current: ServerConfig, id: String, text: String, images: List<PickedImage>, after: String) {
+        if (current !== server || id in sending) return
+        failedSends.remove(id)
+        sending[id] = "Sending…"
         onAttachmentChanged()
-        background({ ApiClient(current).send(id, text.trim(), after, image) }, { queued ->
+        background({
+            ApiClient(current).send(id, text.trim(), after, images) { index ->
+                runOnUiThread {
+                    if (current === server && id in sending) {
+                        sending[id] = "Uploading image $index of ${images.size}…"
+                        if (chat?.sessionId == id) onAttachmentChanged()
+                    }
+                }
+            }
+        }, { queued ->
             if (server !== current) return@background
             sending.remove(id)
             val visible = chat?.takeIf { it.sessionId == id }
             if (visible != null) {
-                visible.sent(text, image)
+                visible.sent(text, images)
             } else drafts[id]?.let { draft ->
                 if (draft.getString("draft") == text) draft.remove("draft")
-                if (draft.getString("image") == image?.uri?.toString()) draft.remove("image")
+                draft.getStringArrayList("images")?.removeAll(images.map { it.uri.toString() }.toSet())
             }
+            adapter.notifyDataSetChanged()
             if (queued) toast("Message queued")
             load()
         }, { error ->
             if (server !== current) return@background
             sending.remove(id)
+            failedSends.add(id)
+            adapter.notifyDataSetChanged()
             onAttachmentChanged()
             chatError(error)
         })
@@ -311,14 +419,14 @@ class MainActivity : ComposerActivity() {
         if (manual || sessions.isEmpty()) notice("Updating sessions…")
         val api = ApiClient(current)
         background({
-            val all = api.sessions()
+            val all = api.sessions(includeChildrenAndArchived = true)
             val pending = api.interactions().map { it.sessionId }.toSet()
             all.map { if (it.id in pending) it.copy(pending = true) else it }
         }, { items ->
             if (ticket != generation) return@background
             loading = false
             create.available(true)
-            val paths = items.mapTo(linkedSetOf()) { it.cwd }
+            val paths = items.filterNot { it.subagent || it.automation }.mapTo(linkedSetOf()) { it.cwd }
             if (paths != labels.keys) labels = workspaceLabels(paths)
             sessions = items
             applyFilter()
@@ -339,6 +447,26 @@ class MainActivity : ComposerActivity() {
         })
     }
 
+    internal fun sessionOptions(item: SessionItem, inChat: Boolean = false) {
+        val current = server ?: return
+        sessionActions(current, item, inChat) { deleted ->
+            if (server !== current) return@sessionActions
+            if (deleted) {
+                if (chat?.sessionId == item.id) closeChat()
+                drafts.remove(item.id)
+                failedSends.remove(item.id)
+                snippets.remove(item.id)
+                sessions = sessions.filterNot { it.id == item.id }
+                applyFilter()
+                toast("Session deleted")
+            } else if (active) {
+                chat?.takeIf { it.sessionId == item.id }?.resume()
+            }
+            invalidateRequests()
+            load()
+        }
+    }
+
     private fun notice(message: String) {
         status.text = message
         status.visibility = if (message.isEmpty()) View.GONE else View.VISIBLE
@@ -349,21 +477,32 @@ class MainActivity : ComposerActivity() {
         SessionFilter.entries.forEach { item ->
             val count = sessions.count { it.matches(item, "") }
             val selected = item == filter
-            val tint = if (selected) accent else muted
-            tabs.stretch(vertical(0, 6).apply {
+            val tint = when {
+                selected -> accent
+                count == 0 -> muted
+                item == SessionFilter.Review -> color(R.color.amber)
+                item == SessionFilter.Unread -> accent
+                item == SessionFilter.Running -> color(R.color.green)
+                else -> muted
+            }
+            tabs.stretch(vertical(0, 3).apply {
                 isSelected = selected
                 gravity = Gravity.CENTER
-                minimumHeight = dp(50)
+                minimumHeight = dp(46)
                 background = ripple(if (selected) soft else Color.TRANSPARENT, 14)
                 addView(label(count.toString(), 16f, tint, true).apply { gravity = Gravity.CENTER })
                 space(2)
                 addView(label(item.name, 12f, tint, selected).apply {
+                    setPadding(dp(2), 0, dp(2), 0)
                     gravity = Gravity.CENTER
                     maxLines = 1
                     setAutoSizeTextTypeUniformWithConfiguration(10, 12, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
                 }, MATCH, dp(18))
                 setOnClickListener {
-                    if (filter != item) filteredCollapsed.clear()
+                    if (filter != item) {
+                        filteredCollapsed.clear()
+                        filteredAutomationsCollapsed = false
+                    }
                     filter = item
                     applyFilter()
                 }
@@ -373,7 +512,8 @@ class MainActivity : ComposerActivity() {
     }
 
     private fun updateRows() {
-        val visible = sessionRows(sessions, labels, filter, query.text.toString(), hiddenGroups, workspacePins)
+        val visible = sessionRows(sessions, labels, filter, query.text.toString(), hiddenGroups, workspacePins,
+            expandedAgents, expandedRuns, if (unfiltered) automationsExpanded else !filteredAutomationsCollapsed)
         adapter.replace(visible)
         notice(when {
             visible.isNotEmpty() -> ""
@@ -505,7 +645,9 @@ class MainActivity : ComposerActivity() {
         init {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = ripple(Color.TRANSPARENT, 12)
+            background = ripple(color(R.color.canvas), 0)
+            minimumHeight = dp(44)
+            setPadding(dp(12), 0, dp(3), 0)
             addView(arrow, dp(18), dp(18))
             space(6)
             addView(icon(R.drawable.ic_folder, accent), dp(18), dp(18))
@@ -526,6 +668,8 @@ class MainActivity : ComposerActivity() {
             val unit = if (item.count == 1) "session" else "sessions"
             contentDescription = "$verb ${item.label}, ${count.text} $unit"
             setOnClickListener { toggleGroup(item) }
+            pin.visibility = if (item.automation) View.GONE else View.VISIBLE
+            count.setPadding(0, 0, if (item.automation) dp(12) else 0, 0)
             val pinLabel = if (item.pinned) "Unpin workspace" else "Pin workspace"
             pin.contentDescription = "$pinLabel ${item.label}"
             pin.tooltipText = pinLabel
@@ -539,61 +683,17 @@ class MainActivity : ComposerActivity() {
         }
     }
 
-    private inner class Row : LinearLayout(this@MainActivity) {
-        private val top = horizontal()
-        private val title = label("", 16f, ink, true).apply {
-            maxLines = 2
-            ellipsize = android.text.TextUtils.TruncateAt.END
-        }
-        private val mode = label("", 12f, muted).single()
-        private val age = label("", 12f, muted)
-        init {
-            orientation = VERTICAL
-            setPadding(dp(12), dp(9), dp(12), dp(10))
-            addView(top)
-            space(5)
-            addView(title)
-            space(6)
-            addView(horizontal().apply {
-                stretch(mode)
-                addView(age)
-            })
-        }
-
-        fun bind(item: SessionItem) {
-            isActivated = chat?.sessionId == item.id
-            background = if (isActivated) ripple(soft, 18, accent) else ripple(paper, 18, edge)
-            val tint = when {
-                item.review -> color(R.color.amber)
-                item.running -> color(R.color.green)
-                item.unread -> accent
-                else -> muted
-            }
-            top.removeAllViews()
-            top.addView(agentIcon(item.backend), dp(28), dp(28))
-            top.space(6)
-            val agent = if (item.backend == "dsh") "DeepSeek" else agentDisplayName(item.backend)
-            top.stretch(label(agent, 14f, ink, true).single())
-            top.space(4)
-            top.addView(label("●  ${item.stateLabel}", 12f, tint, true).apply {
-                background = round((tint and 0xffffff) or 0x16000000, 14)
-                setPadding(dp(10), dp(5), dp(10), dp(5))
-            })
-            title.text = sessionTitle(item)
-            mode.text = when {
-                item.readOnly -> "Read only"
-                item.autoApprove -> "Auto-approve"
-                else -> "Ask first"
-            }
-            age.text = if (item.updatedAt <= 0) "" else DateUtils.getRelativeTimeSpanString(
-                item.updatedAt, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS, DateUtils.FORMAT_ABBREV_RELATIVE)
-        }
-    }
-
     private inner class SessionAdapter : BaseAdapter() {
         private var items = emptyList<SessionRow>()
         fun replace(value: List<SessionRow>) {
             if (items == value) return
+            // A poll may move a row. Only close its action if its position or
+            // identity changed, never for an unchanged background refresh.
+            val openId = revealed?.tag
+            if (openId != null) {
+                val index = items.indexOfFirst { it is SessionRow.Chat && it.session.id == openId }
+                if (index < 0 || items[index] != value.getOrNull(index)) revealed?.close()
+            }
             items = value
             notifyDataSetChanged()
         }
@@ -605,7 +705,22 @@ class MainActivity : ComposerActivity() {
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View =
             when (val row = getItem(position)) {
                 is SessionRow.Header -> (convertView as? GroupRow ?: GroupRow()).apply { bind(row) }
-                is SessionRow.Chat -> (convertView as? Row ?: Row()).apply { bind(row.session) }
+                is SessionRow.Chat -> (convertView as? InboxRow ?: InboxRow(this@MainActivity)).apply {
+                    val item = row.session
+                    val draft = drafts[item.id]
+                    val hint = sending[item.id] ?: if (sendFailed(item.id)) "Not sent · Open to retry" else draftLabel(draft?.getString("draft").orEmpty(),
+                        draft?.getStringArrayList("images")?.size ?: 0)
+                    val snippet = snippets[item.id]?.takeIf { it.first == item.activityAt }?.second.orEmpty()
+                    bind(row, chat?.sessionId == item.id, hint, snippet,
+                        { sessionOptions(item) }, { toggleArchive(item) },
+                        { toggleBranch(expandedRuns, item.id) }, { toggleBranch(expandedAgents, item.id) })
+                    setOnClickListener { openSession(item) }
+                    setOnLongClickListener { if (item.subagent) false else { sessionOptions(item); true } }
+                    onReveal = {
+                        if (revealed !== this) revealed?.close()
+                        revealed = this
+                    }
+                }
             }
     }
 }

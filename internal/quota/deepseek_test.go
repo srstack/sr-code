@@ -14,7 +14,7 @@ func TestParseDeepSeekBalance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if snap.Title != "DeepSeek Harness" || snap.Plan != "API key" || snap.Extra == nil ||
+	if snap.Title != "DeepSeek" || snap.Plan != "API key" || snap.Extra == nil ||
 		snap.Extra.Remaining == nil || *snap.Extra.Remaining != 43.86 || snap.Extra.Currency != "CNY" {
 		t.Fatalf("snapshot = %+v", snap)
 	}

@@ -1,7 +1,7 @@
 package com.srstack.srcode
 
 import java.net.URI
-import java.time.Instant
+import java.time.OffsetDateTime
 
 fun normalizeBaseUrl(raw: String): String {
     val value = raw.trim().trimEnd('/')
@@ -38,7 +38,7 @@ fun truncated(value: String, limit: Int): String =
 
 fun timestamp(raw: String): Long {
     if (raw.isEmpty()) return 0
-    return runCatching { Instant.parse(raw).toEpochMilli() }.getOrDefault(0L)
+    return runCatching { OffsetDateTime.parse(raw).toInstant().toEpochMilli().coerceAtLeast(0) }.getOrDefault(0L)
 }
 
 data class Upload(val batch: String, val name: String) {

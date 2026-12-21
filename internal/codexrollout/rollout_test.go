@@ -519,7 +519,7 @@ func TestReadTurnsZstRollout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gotMeta != wantMeta {
+	if !reflect.DeepEqual(gotMeta, wantMeta) {
 		t.Errorf("zst meta = %+v, want %+v", gotMeta, wantMeta)
 	}
 }
@@ -705,6 +705,11 @@ func TestSubagentParentFormats(t *testing.T) {
 		{`"source":{"subagent":"review"},"thread_source":"subagent","forked_from_id":"root"`, "root", "review"},
 		{`"source":{"subagent":{"thread_spawn":{"parent_thread_id":"nested","agent_nickname":"Ada"}}},"forked_from_id":"other"`, "nested", "Ada"},
 		{`"source":"vscode","forked_from_id":"ordinary"`, "", ""},
+		{`"source":"vscode","forked_from_id":"ordinary","parent_thread_id":"ordinary"`, "", ""},
+		{`"source":"exec","thread_source":"user","cwd":"/tmp/worktree"`, "", ""},
+		{`"source":"vscode","parent_thread_id":"root","cwd":"/tmp/worktree"`, "root", ""},
+		{`"source":{"subAgent":{"other":"worker"}},"parent_thread_id":"root","forked_from_id":"root"`, "root", "worker"},
+		{`"source":{"subagent":{"thread_spawn":{"parent_thread_id":"root","agent_path":"/root/check"}}}`, "root", "/root/check"},
 	} {
 		path := filepath.Join(t.TempDir(), "rollout.jsonl")
 		if err := os.WriteFile(path, []byte(`{"type":"session_meta","payload":{"id":"child",`+tc.source+`}}`), 0600); err != nil {
@@ -714,5 +719,65 @@ func TestSubagentParentFormats(t *testing.T) {
 		if err != nil || meta.IsSubagent != (tc.parent != "") || meta.ParentID != tc.parent || meta.AgentName != tc.name {
 			t.Errorf("%s: %+v %v", tc.source, meta, err)
 		}
+	}
+}
+
+func TestAutomationMetadata(t *testing.T) {
+	const watch = "Carry out one authorized monitoring pass on https://github.com/acme/api-web/pull/42. Check the current head."
+	const exec = `"source":"exec","thread_source":"user","originator":"codex_exec"`
+	for _, tc := range []struct {
+		name, fields, prompt, title string
+		automatic                   bool
+	}{
+		{"monitor", exec, watch, "Monitor acme/api-web#42", true},
+		{"marked", exec, "[automation] Daily checks\\nInstructions", "Daily checks", true},
+		{"source", `"source":"automation"`, "Run tests", "", true},
+		{"thread", `"source":"exec","thread_source":"automation"`, "Run tests", "", true},
+		{"manual exec", exec, "Review https://github.com/acme/api-web/pull/42", "", false},
+		{"quoted", exec, "Explain: " + watch, "", false},
+		{"interactive", `"source":"vscode"`, watch, "", false},
+		{"fork", exec + `,"forked_from_id":"parent"`, watch, "", false},
+		{"child", `"source":"exec","thread_source":"subagent","parent_thread_id":"parent"`, watch, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "rollout.jsonl")
+			lines := []string{
+				`{"type":"session_meta","payload":{"id":"run","cwd":"/tmp/checkout",` + tc.fields + `}}`,
+				`{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"` + tc.prompt + `"}]}}}`,
+				`{"type":"event_msg","payload":{"type":"user_message","message":"[automation] Not the first message"}}`,
+			}
+			if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			meta, err := ReadSessionMeta(path)
+			if err != nil || meta.IsAutomation != tc.automatic || meta.Title != tc.title || meta.IsSubagent != (tc.name == "child") {
+				t.Fatalf("metadata = %+v, err = %v", meta, err)
+			}
+		})
+	}
+}
+
+func TestAutomationParent(t *testing.T) {
+	for _, tc := range []struct {
+		name, fields, prompt, parent, title string
+	}{
+		{"marker", `"source":"exec","thread_source":"user"`, "[automation parent=main-1] Daily checks", "main-1", "Daily checks"},
+		{"native", `"source":"automation","parent_thread_id":"native"`, "Check builds", "native", ""},
+		{"metadata wins", `"source":"exec","parent_thread_id":"native"`, "[automation parent=other] Builds", "native", "Builds"},
+		{"self", `"source":"exec"`, "[automation parent=run] Tests", "", "Tests"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "rollout.jsonl")
+			raw := `{"type":"session_meta","payload":{"id":"run",` + tc.fields + `}}
+{"type":"event_msg","payload":{"type":"user_message","message":"` + tc.prompt + `"}}
+`
+			if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := ReadSessionMeta(path)
+			if err != nil || !got.IsAutomation || got.IsSubagent || got.ParentID != tc.parent || got.Title != tc.title {
+				t.Fatalf("got %+v, err %v", got, err)
+			}
+		})
 	}
 }

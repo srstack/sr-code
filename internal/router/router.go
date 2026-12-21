@@ -392,7 +392,11 @@ func (r *Router) listSessions(includeSubagents bool) []core.Session {
 		}
 	}
 	r.sendMu.Unlock()
-	return append(pending, out...)
+	if len(pending) > 0 {
+		out = append(out, pending...)
+		core.SortByActivity(out)
+	}
+	return out
 }
 
 func (r *Router) GetSession(id string) (core.Session, bool) {
@@ -453,7 +457,7 @@ func (r *Router) ForkSession(srcID, afterUUID string) (string, error) {
 
 // staleClock is what auto-archive measures inactivity from: last user input,
 // falling back to last event. Keying on input (not mtime) means pause/kill and
-// streaming don't reset the countdown — mirrors discovery's sort.
+// streaming don't reset the countdown.
 func staleClock(s core.Session) time.Time {
 	if !s.LastInputAt.IsZero() {
 		return s.LastInputAt

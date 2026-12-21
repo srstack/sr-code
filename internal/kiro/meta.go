@@ -1,7 +1,9 @@
 package kiro
 
 import (
+	"bufio"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -52,8 +54,43 @@ func ReadSessionMeta(path string) (core.SessionMeta, error) {
 		meta.Title = "Subagent"
 		meta.StartedAt, meta.LastInputAt = meta.LastEventAt, meta.LastEventAt
 	}
+	readAutomationMarker(path, &meta, false)
 	fillTail(path, &meta)
 	return meta, nil
+}
+
+// The session descriptor may have a generated title. Check the first
+// user record directly, keeping the existing bounded metadata reads.
+func readAutomationMarker(path string, meta *core.SessionMeta, legacy bool) {
+	if meta.IsSubagent {
+		return
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	const headBytes = 256 << 10
+	sc := bufio.NewScanner(io.LimitReader(f, headBytes))
+	sc.Buffer(make([]byte, 4096), headBytes)
+	for sc.Scan() {
+		var text string
+		if legacy {
+			var e legacyEntry
+			if json.Unmarshal(sc.Bytes(), &e) != nil || e.Kind != "Prompt" {
+				continue
+			}
+			text = legacyText(e, "text")
+		} else {
+			var e entry
+			if json.Unmarshal(sc.Bytes(), &e) != nil || e.Payload.Type != "user" {
+				continue
+			}
+			text = e.Payload.Content
+		}
+		meta.ApplyAutomationMarker(text)
+		return
+	}
 }
 
 // fillTail scans the end of messages.jsonl for the last genuine user prompt

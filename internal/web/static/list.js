@@ -5,6 +5,7 @@ import {
   setCurrentDetailId, setCurrentDraftKey,
   fetchSessions, pendingPermissionCount, isUnread,
 } from './state.js';
+import { byRecent } from './workspaces.js';
 import { statusDot, backendMark, backendName } from './render.js';
 import { appModal, loadSidebar } from './sidebar.js';
 import { loadComponentUI } from './component-ui.js';
@@ -78,6 +79,7 @@ export async function showList(mountComposer) {
           <button type="button" data-filter="active" aria-pressed="false">Active <span id="list-active-count" hidden></span></button>
           <button type="button" data-filter="unread" aria-pressed="false">Unread <span id="list-unread-count" hidden></span></button>
           <button type="button" data-filter="review" aria-pressed="false">Review <span id="list-review-count" hidden></span></button>
+          <button type="button" data-filter="automations" aria-pressed="false" hidden>Automations <span id="list-automation-count"></span></button>
           <button type="button" data-filter="archived" aria-pressed="false">Archived</button>
         </div>
         <button type="button" id="list-select" class="list-select" aria-pressed="false">Select</button>
@@ -134,22 +136,29 @@ function applyListFilter() {
   let active = 0;
   let review = 0;
   let unread = 0;
+  let automations = 0;
   for (const row of rows.children) {
     const archived = row.dataset.archived === '1';
     const awaiting = !archived && needsReview(row.dataset);
-    const running = !archived && (row.dataset.status === 'running' || awaiting);
-    const unseen = !running && !archived && row.dataset.unread === '1';
+    const automatic = row.dataset.automation === '1';
+    if (automatic && !archived) automations++;
+    const running = !archived && !automatic && (row.dataset.status === 'running' || awaiting);
+    const unseen = !automatic && !running && !archived && row.dataset.unread === '1';
     if (unseen) unread++;
     if (running) active++;
     if (awaiting) review++;
     const inFilter = filter === 'archived' ? archived :
-      !archived && (filter !== 'unread' || unseen) && (filter !== 'active' || running) && (filter !== 'review' || awaiting);
+      filter === 'review' ? awaiting :
+      filter === 'automations' ? automatic && !archived :
+      !archived && (!automatic || (filter === 'recent' && (query || cwd))) &&
+        (filter !== 'unread' || unseen) && (filter !== 'active' || running);
     row.hidden = !(inFilter && (!cwd || row.dataset.cwd === cwd) &&
       terms.every(term => row.dataset.search.includes(term)));
     if (!row.hidden) visible++;
   }
   const empty = document.getElementById('list-empty');
-  for (const [id, value] of [['list-active-count', active], ['list-unread-count', unread], ['list-review-count', review]]) {
+  document.querySelector('[data-filter="automations"]').hidden = !automations && filter !== 'automations';
+  for (const [id, value] of [['list-automation-count', automations], ['list-active-count', active], ['list-unread-count', unread], ['list-review-count', review]]) {
     const count = document.getElementById(id);
     count.hidden = value === 0;
     if (count.textContent !== String(value)) count.textContent = value;
@@ -160,7 +169,9 @@ function applyListFilter() {
       filter === 'active' ? 'No sessions are active.' :
       filter === 'unread' ? 'No unread replies.' :
       filter === 'review' ? 'No sessions need attention.' :
-      filter === 'archived' ? 'No archived sessions.' : 'No sessions yet.';
+      filter === 'archived' ? 'No archived sessions.' :
+      filter === 'automations' ? 'No automation runs.' :
+      automations ? 'Open Automations to see scheduled runs.' : 'No sessions yet.';
     if (empty.textContent !== message) empty.textContent = message;
   }
   syncSelectAllState();
@@ -270,7 +281,7 @@ export async function loadList() {
     const data = ((await fetchSessions()) || []).filter(s => !s.is_subagent);
     if (view !== componentList || rowsEl !== document.getElementById('list-rows')) return;
     const sorted = data.slice().sort((a, b) =>
-      (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0));
+      (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || byRecent(a, b));
     if (view) {
       const sessions = sorted.map(s => {
         const { title, backend, search } = sessionLabels(s);
@@ -289,7 +300,7 @@ export async function loadList() {
       const href = '#/s/' + encodeURIComponent(s.id);
       return `
         <li class="session-result" data-id="${esc(s.id)}" data-cwd="${esc(s.cwd || '')}"
-            data-unread="${isUnread(s) ? '1' : '0'}" data-search="${esc(search)}" data-status="${esc(s.status || '')}" data-archived="${s.archived ? '1' : '0'}">
+            data-automation="${s.is_automation ? '1' : '0'}" data-unread="${isUnread(s) ? '1' : '0'}" data-search="${esc(search)}" data-status="${esc(s.status || '')}" data-archived="${s.archived ? '1' : '0'}">
           <label class="session-check"><input type="checkbox" class="row-check" data-id="${esc(s.id)}"
             aria-label="Select ${esc(title)}"${s.read_only ? ' disabled' : ''}></label>
           <a class="session-entry" href="${esc(href)}">

@@ -43,6 +43,9 @@ type Event struct {
 	// makes a far better row label than the opaque agent-<hash> filename.
 	AttributionAgent string `json:"attributionAgent,omitempty"`
 
+	// SRCodeFork marks a copied automation prompt in an independent branch.
+	SRCodeFork bool `json:"srcodeFork,omitempty"`
+
 	// IsMeta marks harness-injected context (e.g. skill content loaded after
 	// a Skill tool call). These are user-role messages but not real user input.
 	IsMeta          bool   `json:"isMeta,omitempty"`
@@ -116,6 +119,12 @@ func ReadSessionMetaTail(path string) (SessionMeta, error) {
 // fallback. It parses the whole file; callers on the streaming hot path
 // should prefer ReadSessionMetaTail for already-known sessions.
 func ReadSessionMeta(path string) (SessionMeta, error) {
+	return ReadSessionMetaWithParent(path, "")
+}
+
+// ReadSessionMetaWithParent keeps sidechain transcripts attached to their
+// native parent even when a delegated prompt contains an automation marker.
+func ReadSessionMetaWithParent(path, parent string) (SessionMeta, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return SessionMeta{}, err
@@ -123,7 +132,9 @@ func ReadSessionMeta(path string) (SessionMeta, error) {
 	defer f.Close()
 
 	meta := SessionMeta{
-		ID: strings.TrimSuffix(filepath.Base(path), ".jsonl"),
+		ID:         strings.TrimSuffix(filepath.Base(path), ".jsonl"),
+		ParentID:   parent,
+		IsSubagent: parent != "",
 	}
 
 	sc := bufio.NewScanner(f)
@@ -132,6 +143,7 @@ func ReadSessionMeta(path string) (SessionMeta, error) {
 	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
 
 	var firstUserPrompt string
+	var inherited bool
 	for sc.Scan() {
 		ev, err := ParseLine(sc.Bytes())
 		if err != nil {
@@ -157,20 +169,25 @@ func ReadSessionMeta(path string) (SessionMeta, error) {
 		}
 		if ev.Type == "user" && len(ev.Message) > 0 {
 			content := extractUserContent(ev.Message)
-			if firstUserPrompt == "" {
-				firstUserPrompt = content
-			}
 			// A genuine typed prompt — not a tool_result echo or the
 			// "[Request interrupted ...]" marker claude writes on Ctrl-C.
-			if !ev.Timestamp.IsZero() && !hasToolResult(ev.Message) &&
-				!ev.IsMeta &&
-				!strings.HasPrefix(content, "[Request interrupted") {
+			if ev.IsMeta || hasToolResult(ev.Message) || strings.HasPrefix(content, "[Request interrupted") {
+				continue
+			}
+			if firstUserPrompt == "" {
+				firstUserPrompt = content
+				inherited = ev.SRCodeFork
+			}
+			if !ev.Timestamp.IsZero() {
 				meta.LastInputAt = ev.Timestamp
 			}
 		}
 	}
 
 	if firstUserPrompt != "" {
+		if !inherited {
+			meta.ApplyAutomationMarker(firstUserPrompt)
+		}
 		meta.Prompt = truncate(firstUserPrompt, 60)
 	}
 	return meta, sc.Err()

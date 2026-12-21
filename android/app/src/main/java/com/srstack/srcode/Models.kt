@@ -22,7 +22,13 @@ data class SessionItem(
     val activeTurn: String = "",
     val queued: Int = 0,
     val lastEventAt: Long = 0L,
+    val startedAt: Long = 0L,
+    val archived: Boolean = false,
+    val subagent: Boolean = false,
+    val parentId: String = "",
+    val automation: Boolean = false,
 ) {
+    val activityAt get() = maxOf(updatedAt, lastEventAt, startedAt)
     val review get() = pending || status == "awaiting_permission"
     val running get() = !review && status == "running"
     val unread get() = !review && !running && unreadAt.isNotBlank()
@@ -36,10 +42,11 @@ data class SessionItem(
     }
 
     fun matches(filter: SessionFilter, query: String): Boolean {
+        if (subagent || archived != (filter == SessionFilter.Archived)) return false
         val included = when (filter) {
-            SessionFilter.All -> true
-            SessionFilter.Running -> running
-            SessionFilter.Unread -> unread
+            SessionFilter.All, SessionFilter.Archived -> true
+            SessionFilter.Running -> !automation && running
+            SessionFilter.Unread -> !automation && unread
             SessionFilter.Review -> review
         }
         return included && (query.isBlank() || listOf(title, cwd, id, agentDisplayName(backend), model)
@@ -47,7 +54,7 @@ data class SessionItem(
     }
 }
 
-enum class SessionFilter { All, Running, Unread, Review }
+enum class SessionFilter { All, Running, Unread, Review, Archived }
 
 data class Transcript(val turns: List<TurnItem>, val unreadAt: String, val total: Int)
 
@@ -64,6 +71,7 @@ data class TurnItem(
     val role: String,
     val content: String,
     val parts: List<TurnPart>,
+    val time: Long = 0,
 )
 
 data class ModelOption(

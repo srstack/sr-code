@@ -118,14 +118,22 @@ func TestReadTurnsReasoningSpan(t *testing.T) {
 
 func TestReadTurnsContextInjection(t *testing.T) {
 	turns, _ := readFixture(t, "context.jsonl")
-	if len(turns) != 4 {
-		t.Fatalf("got %d turns, want 4", len(turns))
+	if len(turns) != 2 || turns[0].Content != "hi" || turns[1].Parts[0].Content != "ok" {
+		t.Fatalf("unexpected visible turns: %+v", turns)
 	}
-	if turns[1].Role != "system" || turns[1].Content != "[plugin] runtime ctx" {
-		t.Errorf("turn1 = %+v, want system [plugin] injection", turns[1])
+}
+
+func TestBackgroundOutputAndNotices(t *testing.T) {
+	b := newBuilder()
+	for i, kind := range []string{"user", "agent-instructions", "runtime-context", "tool-jobs", "tool-jobs", "notice"} {
+		var data userData
+		data.Source.Kind = kind
+		data.Content = []contentBlock{{Type: "text", Text: "message"}}
+		b.user(wireEvent{Seq: int64(i + 1)}, data)
 	}
-	if turns[2].Role != "system" || turns[2].Content != "[skill-catalog] skill list" {
-		t.Errorf("turn2 = %+v, want system [skill-catalog] injection", turns[2])
+	turns, total, err := b.finish(0)
+	if err != nil || total != 3 || turns[0].Role != "user" || turns[1].Role != "assistant" || len(turns[1].Parts) != 2 || turns[1].Parts[0].ToolName != "TaskOutput" || turns[2].Content != "[notice] message" {
+		t.Fatalf("unexpected transcript: %+v (%v)", turns, err)
 	}
 }
 

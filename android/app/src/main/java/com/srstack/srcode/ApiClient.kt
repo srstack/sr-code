@@ -20,20 +20,25 @@ class ApiClient(private val server: ServerConfig) {
             backend = item.optString("backend"),
             status = item.optString("status"),
             autoApprove = item.optBoolean("auto_approve"),
+            archived = item.optBoolean("archived"),
+            subagent = item.optBoolean("is_subagent"),
+            parentId = item.optString("parent_id"),
+            automation = item.optBoolean("is_automation"),
             unreadAt = item.optString("unread_at"),
             readOnly = item.optBoolean("read_only"),
-            updatedAt = timestamp(item.optString("last_input_at")).takeIf { it > 0 }
-                ?: eventAt,
+            updatedAt = timestamp(item.optString("last_input_at")),
             lastEventAt = eventAt,
+            startedAt = timestamp(item.optString("started_at")),
             model = item.optJSONObject("runtime")?.optString("model").orEmpty(),
             activeTurn = item.optJSONObject("send_state")?.optString("active").orEmpty(),
             queued = item.optJSONObject("send_state")?.optJSONArray("queue")?.length() ?: 0,
         )
     }
 
-    fun sessions(): List<SessionItem> {
-        val array = request("GET", "/api/sessions").jsonArray()
-        return List(array.length()) { session(array.getJSONObject(it)) }.sortedByDescending { it.updatedAt }
+    fun sessions(includeChildrenAndArchived: Boolean = false): List<SessionItem> {
+        val path = if (includeChildrenAndArchived) "/api/sessions?include_archived=1&include_subagents=1" else "/api/sessions"
+        val array = request("GET", path).jsonArray()
+        return List(array.length()) { session(array.getJSONObject(it)) }.sortedWith(recentSessions)
     }
 
     fun sessionInfo(id: String) = session(request("GET", "/api/sessions/${encode(id)}").jsonObject())
@@ -45,6 +50,14 @@ class ApiClient(private val server: ServerConfig) {
 
     fun autoApprove(id: String, enabled: Boolean) {
         request("POST", "/api/sessions/${encode(id)}/auto-approve", body = JSONObject().put("enabled", enabled))
+    }
+
+    fun deleteSession(id: String) {
+        request("DELETE", "/api/sessions/${encode(id)}")
+    }
+
+    fun archive(id: String, enabled: Boolean) {
+        request(if (enabled) "POST" else "DELETE", "/api/sessions/${encode(id)}/archive")
     }
 
     fun login(password: String, code: String): Boolean {
@@ -94,14 +107,14 @@ class ApiClient(private val server: ServerConfig) {
         return ModelCatalog(backends, models, backends.associateWith { defaults?.optString(it).orEmpty() })
     }
 
-    fun createSession(cwd: String, prompt: String, backend: String, model: String, autoApprove: Boolean, image: PickedImage?): String {
+    fun createSession(cwd: String, prompt: String, backend: String, model: String, autoApprove: Boolean, images: List<PickedImage>): String {
         val body = JSONObject()
             .put("auto_approve", autoApprove)
             .put("cwd", cwd)
             .put("initial_message", prompt)
             .put("backend", backend)
             .put("model", model)
-        return request("POST", "/api/sessions", body = body, image = image, expectedStatus = 202).jsonObject().getString("id")
+        return request("POST", "/api/sessions", body = body, images = images, expectedStatus = 202).jsonObject().getString("id")
     }
 
     fun transcript(sessionId: String, limit: Int): Transcript {
@@ -126,7 +139,7 @@ class ApiClient(private val server: ServerConfig) {
                         )
                     }
                 }
-                add(TurnItem(turn.optString("role"), turn.optString("content"), parts))
+                add(TurnItem(turn.optString("role"), turn.optString("content"), parts, timestamp(turn.optString("ts"))))
             }
         }
         return Transcript(turns, response.header("X-Transcript-Unread"),
@@ -149,12 +162,13 @@ class ApiClient(private val server: ServerConfig) {
         request("DELETE", "/api/sessions/${encode(sessionId)}/send?turn=${encode(turn)}")
     }
 
-    fun send(sessionId: String, text: String, after: String, image: PickedImage?): Boolean {
-        val prompt = if (image == null) text else {
-            val result = request("POST", "/api/sessions/${encode(sessionId)}/upload", image = image)
-            val reference = "[file: " + result.jsonObject().getString("path") + "]"
-            listOf(text, reference).filter { it.isNotBlank() }.joinToString("\n")
+    fun send(sessionId: String, text: String, after: String, images: List<PickedImage>, uploading: (Int) -> Unit): Boolean {
+        val references = images.mapIndexed { index, image ->
+            uploading(index + 1)
+            val result = request("POST", "/api/sessions/${encode(sessionId)}/upload", images = listOf(image))
+            "[file: " + result.jsonObject().getString("path") + "]"
         }
+        val prompt = (listOf(text) + references).filter { it.isNotBlank() }.joinToString("\n")
         return request(
             "POST",
             "/api/sessions/${encode(sessionId)}/send",
@@ -217,7 +231,7 @@ class ApiClient(private val server: ServerConfig) {
         path: String,
         body: JSONObject? = null,
         form: String? = null,
-        image: PickedImage? = null,
+        images: List<PickedImage> = emptyList(),
         expectedStatus: Int = 200,
         allowedStatuses: IntArray = intArrayOf(expectedStatus),
     ): ApiResponse {
@@ -230,12 +244,12 @@ class ApiClient(private val server: ServerConfig) {
                 form != null -> form.toByteArray(Charsets.UTF_8)
                 else -> null
             }
-            if (image != null) {
+            if (images.isNotEmpty()) {
                 val boundary = java.util.UUID.randomUUID().toString()
                 connection.doOutput = true
                 connection.setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
                 connection.setChunkedStreamingMode(32 * 1024)
-                connection.outputStream.buffered().use { image.write(it, boundary, body?.toString()) }
+                connection.outputStream.buffered().use { it.writeImages(images, boundary, body?.toString()) }
             } else if (payload != null) {
                 connection.doOutput = true
                 connection.setRequestProperty(

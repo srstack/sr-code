@@ -3,6 +3,7 @@ package discovery
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"os"
@@ -207,8 +208,7 @@ func TestDiscovery_Remove(t *testing.T) {
 
 func TestDiscovery_MarkInputOrdersList(t *testing.T) {
 	tmp := t.TempDir()
-	// Both fixtures carry the same content timestamp, so initial order is
-	// unspecified; MarkInput must then deterministically float "b" to the top.
+	// The new input follows the last file event in both fixtures.
 	writeJSONL(t, filepath.Join(tmp, "-tmp-a", "aaa.jsonl"), "aaa", "/tmp/a", "hi a")
 	writeJSONL(t, filepath.Join(tmp, "-tmp-b", "bbb.jsonl"), "bbb", "/tmp/b", "hi b")
 
@@ -217,14 +217,15 @@ func TestDiscovery_MarkInputOrdersList(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	d.MarkInput("bbb", time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC))
+	now := time.Now().Add(time.Minute)
+	d.MarkInput("bbb", now)
 	if got := d.List(); got[0].ID != "bbb" {
 		t.Errorf("List()[0] = %q, want bbb (most recent input first)", got[0].ID)
 	}
 
 	// Monotonic: an earlier stamp must not move the clock backwards.
-	d.MarkInput("bbb", time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC))
-	if s, _ := d.Get("bbb"); !s.LastInputAt.Equal(time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)) {
+	d.MarkInput("bbb", now.Add(-time.Hour))
+	if s, _ := d.Get("bbb"); !s.LastInputAt.Equal(now) {
 		t.Errorf("LastInputAt regressed to %v", s.LastInputAt)
 	}
 
@@ -332,6 +333,39 @@ func TestDiscovery_RereadsMetaWhenInitiallyEmpty(t *testing.T) {
 	}
 	if s.Title == "" {
 		t.Error("Title still empty after re-read; want first-prompt fallback")
+	}
+}
+
+func TestCodexWorktreeOwnership(t *testing.T) {
+	root := t.TempDir()
+	d, err := NewMulti(slog.New(slog.NewTextHandler(io.Discard, nil)), NewCodexSource(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.watcher.Close() })
+	const parent = "019f5723-e850-7c71-b2e5-7735abe145fa"
+	const worker = "019f5723-e850-7c71-b2e5-7735abe145fb"
+	const exec = "019f5723-e850-7c71-b2e5-7735abe145fc"
+	add := func(id, cwd, fields string) {
+		t.Helper()
+		path := filepath.Join(root, "rollout-2026-07-13T00-00-00-"+id+".jsonl")
+		header := `{"type":"session_meta","payload":{"id":"` + id + `","cwd":"` + cwd + `",` + fields + `}}`
+		if err := os.WriteFile(path, []byte(header+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		d.upsert(path)
+	}
+	add(worker, "/tmp/checkout", `"source":{"subagent":{"thread_spawn":{"parent_thread_id":"`+parent+`","depth":1}}}`)
+	add(exec, "/tmp/checkout", `"source":"exec","thread_source":"user","originator":"codex_exec"`)
+	add(parent, "/repo", `"source":"vscode"`)
+	if got, ok := d.Get(worker); !ok || !got.IsSubagent || got.ParentID != parent || got.Cwd != "/tmp/checkout" {
+		t.Fatalf("cross-worktree child = %+v", got)
+	}
+	if got, ok := d.Get(exec); !ok || got.IsSubagent || got.ParentID != "" || got.Cwd != "/tmp/checkout" {
+		t.Fatalf("independent execution = %+v", got)
+	}
+	if len(d.List()) != 2 || len(d.ListAll()) != 3 {
+		t.Fatalf("roots = %+v, all = %+v", d.List(), d.ListAll())
 	}
 }
 
@@ -511,10 +545,13 @@ func TestDiscovery_ListSorted(t *testing.T) {
 	tmp := t.TempDir()
 	older := filepath.Join(tmp, "-p", "older.jsonl")
 	newer := filepath.Join(tmp, "-p", "newer.jsonl")
-	// Distinct user-input timestamps: List sorts by LastInputAt (sortKey), so
-	// the prompt times — not mtime — must differ for a deterministic order.
 	writeJSONLAt(t, older, "older", "/tmp/p", "old", "2026-04-26T09:00:00.000Z")
 	writeJSONLAt(t, newer, "newer", "/tmp/p", "new", "2026-04-26T11:00:00.000Z")
+	for _, path := range []string{older, newer} {
+		if err := os.Chtimes(path, time.Unix(1, 0), time.Unix(1, 0)); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	d := newTestDiscovery(t, tmp)
 	if err := d.scan(); err != nil {
@@ -524,4 +561,96 @@ func TestDiscovery_ListSorted(t *testing.T) {
 	if len(got) != 2 || got[0].ID != "newer" {
 		t.Fatalf("expected newer first; got %v", got)
 	}
+}
+
+func TestActivityAcrossAgents(t *testing.T) {
+	d := newTestDiscovery(t, t.TempDir())
+	d.sessions = map[string]core.Session{
+		"a": {ID: "a", Backend: "codex", LastInputAt: time.Unix(3, 0)},
+		"b": {ID: "b", Backend: "dsh", LastEventAt: time.Unix(5, 0)},
+		"c": {ID: "c", Backend: "kimi", LastInputAt: time.Unix(1, 0), LastEventAt: time.Unix(4, 0)},
+	}
+	got := d.List()
+	if got[0].ID != "b" || got[1].ID != "c" || got[2].ID != "a" {
+		t.Fatalf("unexpected order: %+v", got)
+	}
+}
+
+func TestCodexAutomationLatePrompt(t *testing.T) {
+	root := t.TempDir()
+	d, err := NewMulti(slog.New(slog.NewTextHandler(io.Discard, nil)), NewCodexSource(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.watcher.Close() })
+	const id = "019f5723-e850-7c71-b2e5-7735abe145fc"
+	path := filepath.Join(root, "rollout-2026-07-13T00-00-00-"+id+".jsonl")
+	header := `{"type":"session_meta","payload":{"id":"` + id + `","cwd":"/tmp/watch","source":"exec","thread_source":"user"}}` + "\n"
+	prompt := `{"type":"event_msg","payload":{"type":"user_message","message":"[automation] Check builds"}}` + "\n"
+	for _, body := range []string{header, header + prompt} {
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		d.upsert(path)
+		got, ok := d.Get(id)
+		if !ok || got.IsAutomation != (body != header) || got.IsSubagent || got.ParentID != "" || (got.IsAutomation && got.Title != "Check builds") {
+			t.Fatalf("session = %+v, ok = %v", got, ok)
+		}
+	}
+}
+
+func TestCodexLegacyAutomationOwner(t *testing.T) {
+	root := t.TempDir()
+	d, err := NewMulti(slog.New(slog.NewTextHandler(io.Discard, nil)), NewCodexSource(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.watcher.Close() })
+	const job = "019f5723-e850-7c71-b2e5-7735abe145fb"
+	const main = "019f5723-e850-7c71-b2e5-7735abe145fc"
+	const other = "019f5723-e850-7c71-b2e5-7735abe145fd"
+	const prompt = "Carry out one authorized monitoring pass on https://github.com/acme/repo/pull/42. Read the head."
+	write := func(id, source, body string) string {
+		t.Helper()
+		path := filepath.Join(root, "rollout-2026-07-13T00-00-00-"+id+".jsonl")
+		raw := `{"type":"session_meta","payload":{"id":"` + id + `","source":"` + source + `","cwd":"/tmp/` + id + `"}}` + "\n" + body + "\n"
+		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		d.upsert(path)
+		return path
+	}
+	setup := func(target string) string {
+		cmd := "cat > prompt <<'EOF'\n" + prompt + "\nEOF\ncat >run.sh <<'EOF'\ncodex exec -C /tmp/work -\ncodex queue --thread " + target + " --message done\nEOF"
+		args, _ := json.Marshal(map[string]string{"cmd": cmd})
+		payload, _ := json.Marshal(map[string]string{"type": "function_call", "name": "exec_command", "arguments": string(args)})
+		return `{"type":"response_item","payload":` + string(payload) + `}`
+	}
+	check := func(parent string) {
+		t.Helper()
+		got, ok := d.Get(job)
+		if !ok || got.IsSubagent || !got.IsAutomation || got.ParentID != parent {
+			t.Fatalf("want parent %q, got %+v", parent, got)
+		}
+		for _, s := range d.ListAll() {
+			if s.ID == job && s.ParentID == parent {
+				return
+			}
+		}
+		t.Fatal("missing automation in list")
+	}
+	write(job, "exec", `{"type":"event_msg","payload":{"type":"user_message","message":"`+prompt+`"}}`)
+	check("")
+	write(other, "vscode", setup(main))
+	check("")
+	write(main, "vscode", setup(main))
+	check(main)
+	write(other, "vscode", setup(other))
+	check("")
+	write(other, "vscode", setup(main))
+	check(main)
+	duplicate := write(other, "vscode", setup(other))
+	check("")
+	d.remove(duplicate)
+	check(main)
 }
