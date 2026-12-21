@@ -19,7 +19,9 @@ const selected = ref(new Set());
 const deleting = ref(false);
 
 const active = session => session.status === 'running' || session.review;
-const recent = computed(() => props.sessions.filter(session => !session.archived));
+const current = computed(() => props.sessions.filter(session => !session.archived));
+const recent = computed(() => current.value.filter(session => !session.is_automation));
+const automations = computed(() => current.value.length - recent.value.length);
 const workInProgress = computed(() => recent.value.filter(active)
   .sort((a, b) => Number(b.review) - Number(a.review)));
 const spotlight = computed(() => filter.value === 'recent' && !search.value.trim() && !folder.value &&
@@ -33,13 +35,18 @@ const tabs = computed(() => [
   { label: 'Recent', value: 'recent' },
   { label: 'Active', value: 'active', count: recent.value.filter(active).length },
   { label: 'Unread', value: 'unread', count: recent.value.filter(session => session.unread).length },
-  { label: 'Review', value: 'review', count: recent.value.filter(session => session.review).length },
+  { label: 'Review', value: 'review', count: current.value.filter(session => session.review).length },
+  ...(automations.value || filter.value === 'automations'
+    ? [{ label: 'Automations', value: 'automations', count: automations.value }] : []),
   { label: 'Archived', value: 'archived' },
 ]);
 const visible = computed(() => {
   const terms = search.value.toLocaleLowerCase().trim().split(/\s+/).filter(Boolean);
   return props.sessions.filter(session => {
     if (filter.value === 'archived' ? !session.archived : session.archived) return false;
+    if (filter.value === 'automations' && !session.is_automation) return false;
+    if (session.is_automation && (filter.value === 'active' || filter.value === 'unread' ||
+      (filter.value === 'recent' && !terms.length && !folder.value))) return false;
     if (filter.value === 'active' && !active(session)) return false;
     if (filter.value === 'unread' && !session.unread) return false;
     if (filter.value === 'review' && !session.review) return false;
@@ -176,7 +183,9 @@ async function removeSelected() {
       <p v-else class="td-workspace-empty" role="status">
         {{ loading ? 'Loading sessions…' : error || (search || folder ? 'No sessions match these filters.' :
           filter === 'unread' ? 'No unread replies.' : filter === 'review' ? 'No sessions need attention.' : filter === 'active' ? 'No sessions are active.' :
-            filter === 'archived' ? 'No archived sessions.' : spotlight.length ? 'All recent sessions are in progress.' : 'No sessions yet.') }}
+          filter === 'archived' ? 'No archived sessions.' : filter === 'automations' ? 'No automation runs.' :
+          spotlight.length ? 'All recent sessions are in progress.' :
+          automations ? 'Open Automations to see scheduled runs.' : 'No sessions yet.') }}
       </p>
     </section>
   </div>

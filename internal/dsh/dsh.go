@@ -287,18 +287,37 @@ func (b *builder) event(ev wireEvent) {
 	}
 }
 
-// user projects a user/message. A real prompt (source.kind=="user") is a user
-// turn; any other source is context injection, rendered as a collapsed system
-// turn prefixed with its kind. A message with no source is treated as a user
-// prompt (older/seeded logs carry none).
+// DSH injects its own setup into user/message. Keep real prompts (including
+// older logs without a source) and unknown notices, but skip model-only setup.
 func (b *builder) user(ev wireEvent, d userData) {
-	text := joinText(d.Content)
 	switch d.Source.Kind {
-	case "", "user":
-		if text == "" {
+	case "agent-instructions", "runtime-context", "skill-catalog":
+		return
+	case "plugin":
+		if d.Source.Plugin == "@deepseek-ai/dsh-system-prompt" {
 			return
 		}
+	}
+	text := joinText(d.Content)
+	if text == "" {
+		return
+	}
+	switch d.Source.Kind {
+	case "", "user":
 		b.add(ev.Seq, &core.Turn{Role: "user", Content: text, Time: msTime(ev.Time)})
+	case "tool-jobs":
+		// Background completions are tool output. Never attach a late result
+		// across a user prompt or a compaction boundary.
+		ts := msTime(ev.Time)
+		var t *core.Turn
+		if n := len(b.entries); n > 0 && b.entries[n-1].turn.Role == "assistant" {
+			t = b.entries[n-1].turn
+		} else {
+			t = &core.Turn{Role: "assistant", Time: ts}
+			b.add(ev.Seq, t)
+		}
+		b.addPart(t, ev.Seq, core.TurnPart{Type: "tool", ToolName: "TaskOutput", Content: core.ToolOutput(text), Time: ts})
+		t.Touch(ts)
 	default:
 		b.add(ev.Seq, &core.Turn{Role: "system", Content: "[" + d.Source.Kind + "] " + text, Time: msTime(ev.Time)})
 	}

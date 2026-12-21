@@ -306,6 +306,7 @@ func ReadLegacySessionMeta(path string) (core.SessionMeta, error) {
 		meta.IsSubagent = true
 		meta.ParentID = sc.ParentSessionID
 	}
+	readAutomationMarker(path, &meta, true)
 	if mi := sc.SessionState.RtsModelState.ModelInfo; mi.ModelID != "" {
 		meta.Runtime.Model = mi.ModelID
 		if mi.ContextWindowTokens > 0 && sc.SessionState.RtsModelState.ContextUsagePct > 0 {

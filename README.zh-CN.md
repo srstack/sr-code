@@ -37,10 +37,19 @@ make build
 | --- | --- |
 | 找回一段对话 | 按 **Ctrl+K** 或 **Cmd+K**，按标题、目录或 Agent 搜索。在侧栏可以分别置顶会话或工作区。最后置顶的工作区排最前，其他工作区按最近活跃时间排列。 |
 | 查看任务进度 | **Running** 列出运行中的任务，**Needs attention** 集中显示需要你处理的会话。在 **Settings** 里开启通知，离开页面后也能收到提醒。 |
+| 查看自动任务 | 在侧栏主会话下分别展开 **Automations** 和 **Subagents**。会话列表的 **Automations** 标签可以查看所有未归档的执行记录。自动任务不影响工作区排序，也不计入 **Running** 和 **Unread**。需要审批时仍会出现在 **Needs attention**。 |
 | 查看未读回复 | **Unread** 按完成时间从新到旧列出有未读回复的会话。看到会话底部，或在会话菜单中选择 **Mark as read**（手机端长按打开），即可标为已读。已读状态在设备间同步。 |
 | 补充上下文 | 直接粘贴截图或添加附件。Agent 工作时可以排队发送后续消息，也能把排队中的消息移回输入框编辑，或将其移除。 |
 | 检查代码改动 | 在 **Chat** 中展开操作摘要，查看工具输出和当时记录的补丁。切到 **Timeline** 查看事件顺序。打开相关文件可以只读预览，也能用 **Diff vs HEAD** 对比当前文件与 Git HEAD。 |
-| 查看额度 | 点开 **Quota** 查看服务方提供的用量、余额和重置时间。可选模型以当前 Agent 的模型选择器为准。 |
+| 查看额度 | 点开 **Quota** 查看服务方提供的用量、余额和重置时间。DeepSeek API 余额显示在 **DeepSeek** 一栏。可选模型以当前 Agent 的模型选择器为准。 |
+
+### 自动任务分组
+
+定时脚本新建会话时，在首条用户消息开头写 `[automation parent=SESSION_ID] 检查构建`，把 `SESSION_ID` 换成同一 Agent 的主会话 ID。Claude Code、Codex exec、Kimi Code、DeepSeek Harness、OpenCode 2、Antigravity、Kiro（含只读的旧版日志）和 Pi 都支持这个约定。脚本负责调度，SR Code 根据会话记录归组。
+
+独立任务可以只写 `[automation]`。找不到主会话或主会话单独归档时，可在默认折叠的 **Automations** 分组中查看任务。原生子代理关系优先。Pi 的普通分支保持独立，Antigravity 的镜像会话需要显式标记才能关联自动任务。
+
+旧版 GitHub PR 监控脚本以 `Carry out one authorized monitoring pass on https://github.com/OWNER/REPO/pull/NUMBER` 开头。只有唯一一个主会话的脚本创建记录同时包含这段提示词、`codex exec` 和指回该会话的 `codex queue --thread`，SR Code 才会自动关联。普通手动执行的会话仍归入原工作区。
 
 ### 会话终端
 
@@ -81,7 +90,11 @@ dsh 和 Kimi 的可选原生网页界面分别使用端口 `7781` 和 `7783`，�
 
 ## Android
 
-原生 Kotlin Android App 支持多服务器切换、独立登录、聊天和权限处理。会话按工作区分组。点图钉可置顶或取消置顶，点目录名可折叠或展开，点旁边的 **+** 可在该目录新建会话。网页和安卓分别保存置顶记录，安卓按服务器区分。折叠屏展开后可[并排查看会话列表和聊天](docs/images/android-unfolded.png)，折叠后保留当前对话和草稿。
+原生 Kotlin Android App 支持多服务器切换、独立登录、聊天和权限处理。会话按工作区分组，同一工作区的所有 Agent 按会话最近活跃时间统一排序。点图钉可置顶或取消置顶，点目录名可折叠或展开，点旁边的 **+** 可在该目录新建会话。网页和安卓分别保存置顶记录，安卓按服务器区分。折叠屏展开后可[并排查看会话列表和聊天](docs/images/android-unfolded.png)，折叠后保留当前对话和草稿。
+
+首页 **Chats** 显示会话状态和草稿。左滑会话可显示归档或恢复按钮，点按后生效。点会话右侧的 **…** 或长按会话，可以归档、删除或修改审批模式。在 **Archived** 里可以恢复归档的会话。确认删除会停止当前任务，并永久移除该会话和子 Agent 的记录。
+
+新建会话和继续聊天都支持一次选多张图片，也可以分批追加。点缩略图预览或替换，点 **×** 移除单张。发送失败时保留草稿和已选图片。发出的图片可以在聊天记录中直接预览，点击可放大。
 
 ![原生 Android 会话列表](docs/images/android-sessions.png)
 

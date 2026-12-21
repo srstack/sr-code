@@ -106,13 +106,12 @@ func (s ClaudeSource) SessionID(path string) string {
 }
 
 func (s ClaudeSource) ReadMeta(path string) (core.SessionMeta, error) {
-	meta, err := jsonl.ReadSessionMeta(path)
+	parent, child := s.subagentParent(path)
+	meta, err := jsonl.ReadSessionMetaWithParent(path, parent)
 	if err != nil {
 		return meta, err
 	}
-	if parent, ok := s.subagentParent(path); ok {
-		meta.ParentID = parent
-		meta.IsSubagent = true
+	if child {
 		// The id must stay unique, so it's always the agent-<hash> filename;
 		// AgentName is the human label (attributionAgent, captured by
 		// ReadSessionMeta) and falls back to that same hash only when absent.
@@ -298,12 +297,10 @@ func (s OpenCodeSource) SessionID(path string) string {
 }
 
 func (s OpenCodeSource) ReadMeta(path string) (core.SessionMeta, error) {
-	meta, err := jsonl.ReadSessionMeta(path)
-	if parent, agent := opencode.ShadowParent(path); parent != "" {
-		meta.ParentID, meta.IsSubagent = parent, true
-		if meta.Title == "" {
-			meta.AgentName = agent
-		}
+	parent, agent := opencode.ShadowParent(path)
+	meta, err := jsonl.ReadSessionMetaWithParent(path, parent)
+	if meta.IsSubagent && meta.Title == "" {
+		meta.AgentName = agent
 	}
 	return meta, err
 }

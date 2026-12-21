@@ -7,17 +7,24 @@ does not use a WebView or a cross-platform UI runtime.
 
 - Add, edit, remove, and switch between multiple SR Code servers.
 - Keep a separate login cookie for each server, with password and 2FA sign-in.
-- Search sessions by title, project, agent or model. Filter running, unread and pending review sessions.
+- Search sessions by title, project, agent or model. Filter running, unread, pending review and archived sessions.
 - Read and copy replies, expand tool output, load older turns and stop the active turn.
-- Attach a photo using the system picker and open uploaded images in the chat.
+- Attach multiple photos to a message or new session. Preview, replace or remove any photo before sending.
 - Answer agent questions and choose the permission options offered by each agent.
 - Choose a workspace, agent, model, planner, reasoning level and approval mode when starting a session.
 - Follow the system light or dark theme. Open the same session in a browser for the full web tools.
 
 ## Using the app
 
-Sessions are grouped by workspace on both narrow and wide screens. By default,
-the most recently active workspace appears first. If two folders share a name, the
+**Chats** groups conversations by workspace. Tap the magnifying glass to
+search, the compose icon to start a chat or the server name to switch servers.
+A colored dot beside an agent shows running work, an unread reply or a request
+for review. When you leave a draft, the list shows its first line or photo
+count. Returning to that chat restores your draft while the app is open.
+For a chat you have opened, the app can also show a recent message preview
+until the next activity. It does not fetch every transcript to build the list.
+
+By default, the most recently active workspace appears first. If two folders share a name, the
 list includes enough of their parent paths to tell them apart. Tap a folder
 to collapse or expand it, or tap **+** beside it to start a session there.
 Searching or changing filters reveals matching sessions. Clear the search
@@ -31,20 +38,46 @@ for each server separately. Browser pins are saved in that browser.
 On foldables such as the Mate X6, SR Code uses two panes when the window
 has at least 600 dp of usable width. Select a session on the left to open
 its conversation on the right. Folding the phone or narrowing the window
-keeps the current chat, draft and attached image visible. Use Back to
+keeps the current chat, draft and attached images visible. Use Back to
 return to the session list. Changing the window size alone does not open
 a conversation or mark it as read.
 
-On wide screens the new-session form places the task and attachment beside
-the workspace, agent and model settings. The form stacks on narrow screens.
+On wide screens the new-session form places the task and attachments beside
+the workspace, agent and model settings. On narrow screens, choose the settings above the message box and tap **Send message** to start the conversation.
 
 **Running** shows active work. **Review** collects requests for a decision,
 including questions. **Unread** shows completed replies. Reaching the latest
 reply sends the server a receipt for that version of the conversation.
 
-Tap a tool row to expand its command output or recorded changes. Tap the
-photo button to attach one PNG, JPEG, WebP or GIF. An image is uploaded
-only when you submit the task or message.
+Within a workspace, sessions from all agents share a single list. The most recent
+message or agent activity moves a session to the top. Tap **…** on a session
+or long-press its row to open **Session options**. Swipe left on a row to
+reveal **Archive** or **Restore**, then tap the action to confirm. **Archive session** hides
+it from the main list. Open **Archived** and choose **Restore session** to
+bring it back. Confirming **Delete session** stops any active turn and
+permanently removes the conversation and its subagent transcripts.
+
+Tap the automation and subagent counts under a parent conversation to expand
+each group independently. Both start collapsed. Children follow their parent
+even across worktrees. Manual `codex exec` sessions stay in their workspace.
+
+Scheduled runs appear newest first. Runs without a visible parent remain
+available under **Automations**. Search and **Review** show matching runs
+directly. Scheduled runs do not change workspace order or add to **Running**
+and **Unread**. All supported agents share the same
+[automation marker](../README.md#group-scheduled-runs). The parent and run
+must belong to the same agent. Kiro legacy transcripts remain read-only.
+
+Tap the activity summary above a reply to see the tool list. Tap a tool to
+inspect its output or recorded changes. Scroll back to read earlier messages
+without following every new reply. Tap **Latest messages** or **New messages**
+to return to the bottom.
+
+The photo button accepts PNG, JPEG, WebP and GIF images. Select several at
+once or open the picker again to append more. Tap a thumbnail to preview or
+replace it, or use its × to remove it. Files upload when you send. If sending
+fails, the draft and selected images stay in the composer for retry.
+Sent photos appear in the chat. Tap a thumbnail for a larger preview.
 
 Use **Session options → Open session in browser** for the terminal and
 other web features. The browser uses its own login. The app polls while
@@ -142,6 +175,8 @@ for trusted local networks; HTTPS is recommended for remote access.
 ## Project layout
 
 - `MainActivity.kt` — server management and session list
+- `Inbox.kt` and `SessionActions.kt` — conversation previews, gestures and actions
+- `Images.kt` and `ChatPhotos.kt` — image selection, uploads and transcript thumbnails
 - `SessionGroups.kt` — workspace labels, filtering and grouping
 - `Workspace.kt` — adaptive session list and conversation layout
 - `ChatPane.kt` — transcript, messages and read receipts

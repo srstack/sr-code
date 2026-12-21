@@ -82,6 +82,7 @@ func ReadSessionMeta(path string) (core.SessionMeta, error) {
 	}
 	defer f.Close()
 	var meta core.SessionMeta
+	var fork bool
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64<<10), 16<<20)
 	for sc.Scan() {
@@ -93,6 +94,7 @@ func ReadSessionMeta(path string) (core.SessionMeta, error) {
 			var h header
 			if json.Unmarshal(sc.Bytes(), &h) == nil {
 				meta.ID, meta.Cwd, meta.StartedAt = h.ID, h.Cwd, h.Timestamp
+				fork = h.ParentSession != ""
 				meta.ParentID = sessionIDFromParent(h.ParentSession)
 			}
 			continue
@@ -116,6 +118,9 @@ func ReadSessionMeta(path string) (core.SessionMeta, error) {
 		if m.Role == "user" {
 			text := contentText(m.Content)
 			if meta.Prompt == "" {
+				if !fork {
+					meta.ApplyAutomationMarker(text)
+				}
 				meta.Prompt = truncate(text, 60)
 			}
 			meta.LastInputAt = entryTime(e, m)

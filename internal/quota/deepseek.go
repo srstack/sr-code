@@ -252,7 +252,7 @@ func parseDeepSeekBalance(body []byte) (Snapshot, error) {
 		notes = append(notes, "Also "+b.TotalBalance+" "+b.Currency)
 	}
 	return Snapshot{
-		Title:     "DeepSeek Harness",
+		Title:     "DeepSeek",
 		Plan:      "API key",
 		Extra:     extra,
 		Note:      strings.Join(notes, " · "),

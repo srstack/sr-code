@@ -214,6 +214,7 @@ func (s DshSource) ReadMeta(path string) (core.SessionMeta, error) {
 		}
 		return meta, fmt.Errorf("dsh session %s: unexpected header type %q", path, hdr.Type)
 	}
+	meta.ID = s.SessionID(path)
 	meta.Cwd = hdr.Cwd
 	if hdr.CreatedAt > 0 {
 		meta.StartedAt = time.UnixMilli(hdr.CreatedAt)
@@ -222,19 +223,19 @@ func (s DshSource) ReadMeta(path string) (core.SessionMeta, error) {
 		meta.IsSubagent = true
 		meta.ParentID = hdr.ParentSession
 	}
-	// Title: dsh's projection cache (last-wins session/title events) is the
-	// cheap path; scanning whole logs for titles is too expensive for listing.
-	// Fall back to the first real user message near the head of the log.
-	meta.Title, meta.Runtime = s.cachedProjection(s.SessionID(path))
-	started := meta.Title != ""
+	// Even a cached title can hide the marker. Inspect only the bounded
+	// head and stop at the first genuine user message.
+	meta.Title, meta.Runtime = s.cachedProjection(meta.ID)
+	prompt, started := dshHeadInfo(sc)
+	meta.ApplyAutomationMarker(prompt)
 	if meta.Title == "" {
-		meta.Title, started = dshHeadInfo(sc)
+		meta.Title = truncateRunes(prompt, 80)
 	}
 	// dsh leaves an unstarted blank session behind when the user opens New
 	// Session and leaves without prompting (only policy/mode events, no turn
 	// or message). It is hidden in dsh's own session tree; don't list it as
 	// an untitled residual here either. Subagent header-only fixtures stay.
-	if !started && !meta.IsSubagent {
+	if !started && meta.Title == "" && !meta.IsSubagent {
 		return meta, ErrSkipSession
 	}
 	return meta, nil
@@ -337,7 +338,7 @@ const dshTitleScanLimit = 64 * 1024
 // the first user-typed message title and whether the session has any
 // conversation activity yet. Blank dsh sessions contain only policy/mode
 // metadata events and yield started=false.
-func dshHeadInfo(sc *bufio.Scanner) (title string, started bool) {
+func dshHeadInfo(sc *bufio.Scanner) (prompt string, started bool) {
 	scanned := 0
 	for sc.Scan() {
 		line := sc.Bytes()
@@ -372,18 +373,17 @@ func dshHeadInfo(sc *bufio.Scanner) (title string, started bool) {
 			started = true
 		case "user/message":
 			started = true
-			if title != "" || ev.Data.Source.Kind != "user" {
+			if ev.Data.Source.Kind != "user" {
 				continue
 			}
 			for _, c := range ev.Data.Content {
 				if c.Type == "text" && c.Text != "" {
-					title = truncateRunes(c.Text, 80)
-					break
+					return c.Text, true
 				}
 			}
 		}
 	}
-	return title, started
+	return "", started
 }
 
 // truncateRunes shortens s to n runes, mirroring jsonl's title convention.

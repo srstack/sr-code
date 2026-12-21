@@ -23,6 +23,7 @@ internal class ChatPane(
 ) {
     val sessionId = requireNotNull(target.getString("session_id"))
     private val api = ApiClient(server)
+    private val photos = ChatPhotos(host, api, sessionId)
     private var backend = target.getString("backend").orEmpty()
     private var closed = false
     private lateinit var heading: TextView
@@ -30,6 +31,7 @@ internal class ChatPane(
     private lateinit var review: TextView
     private lateinit var input: EditText
     private lateinit var send: ImageView
+    private lateinit var progress: TextView
     private lateinit var composer: LinearLayout
     private lateinit var list: ListView
     private val messages = Messages()
@@ -41,6 +43,8 @@ internal class ChatPane(
     private var dialog: Dialog? = null
     private var responding = false
     private var limit = 60
+    private var following = true
+    private var scrolling = false
     private var active = false
     private var generation = 0
     private var readStamp = ""
@@ -48,22 +52,30 @@ internal class ChatPane(
     private val refresh = Runnable { load() }
 
     val view: View = with(host) {
-        val root = vertical(14, 10)
+        val root = vertical(12, 8)
         root.isFocusableInTouchMode = true
         heading = label(target.getString("title").orEmpty().ifBlank { sessionId.take(12) }, 17f, ink, true).single()
         subtitle = label("Connecting…", 13f, muted).single()
         root.addView(horizontal().apply {
-            addView(iconAction(R.drawable.ic_back, "Back") { closeChat() })
-            space(12)
+            addView(iconAction(R.drawable.ic_back, "Back") { closeChat() }.apply {
+                background = ripple(Color.TRANSPARENT)
+            }, dp(40), dp(44))
+            space(4)
             stretch(vertical().apply { addView(heading); space(3); addView(subtitle) })
             space(8)
-            addView(iconAction(R.drawable.ic_more, "Session options") { options() })
+            addView(iconAction(R.drawable.ic_more, "Session options") { options() }.apply {
+                background = ripple(Color.TRANSPARENT)
+            }, dp(42), dp(44))
         })
+        root.space(6)
+        root.addView(View(this).apply { setBackgroundColor(edge) }, MATCH, dp(1))
         earlier = action("Load earlier messages", false) { limit += 60; load() }
         earlier.visibility = View.GONE
-        jump = label("↓   Latest messages", 14f, accent, true).apply {
+        jump = label(getString(R.string.latest_messages), 14f, accent, true).apply {
             gravity = Gravity.CENTER
-            minHeight = dp(40)
+            minHeight = dp(42)
+            background = ripple(soft, 22)
+            setPadding(dp(16), 0, dp(16), 0)
             visibility = View.GONE
             setOnClickListener { bottom() }
         }
@@ -74,21 +86,37 @@ internal class ChatPane(
             clipToPadding = false
             addHeaderView(vertical().apply { addView(earlier) }, null, false)
             adapter = messages
+            addOnLayoutChangeListener { _, _, t, _, b, _, oldTop, _, oldBottom ->
+                if (oldBottom > oldTop && b - t != oldBottom - oldTop && following) bottom()
+            }
             setOnScrollListener(object : AbsListView.OnScrollListener {
-                override fun onScrollStateChanged(view: AbsListView, state: Int) = Unit
+                override fun onScrollStateChanged(view: AbsListView, state: Int) {
+                    scrolling = state != AbsListView.OnScrollListener.SCROLL_STATE_IDLE
+                    if (!scrolling) acknowledge()
+                }
                 override fun onScroll(view: AbsListView, first: Int, count: Int, total: Int) {
-                    if (first + count >= total && nearBottom(view)) {
-                        jump.visibility = View.GONE
-                        acknowledge()
+                    if (scrolling) following = first + count >= total && nearBottom(view)
+                    if (following) jump.visibility = View.GONE
+                    else if (jump.visibility != View.VISIBLE) {
+                        jump.setText(R.string.latest_messages)
+                        jump.visibility = View.VISIBLE
                     }
                 }
             })
         }
         root.stretch(list)
-        root.addView(jump)
-        review = action("", false) { pending?.let { showReview(it) } }.apply { visibility = View.GONE }
+        root.addView(jump, LinearLayout.LayoutParams(WRAP, WRAP).apply { gravity = Gravity.CENTER })
+        review = action("", false) { pending?.let { showReview(it) } }.apply {
+            visibility = View.GONE
+            setTextColor(color(R.color.amber))
+            background = ripple((color(R.color.amber) and 0xffffff) or 0x16000000)
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        }
         root.addView(review)
         root.space(8)
+        progress = label("", 13f, muted).apply { visibility = View.GONE }
+        root.addView(progress)
         root.addView(attachmentRow)
         send = iconAction(R.drawable.ic_up, "Send message", true) { sendMessage() }
         input = input("Message ${agentDisplayName(backend)}", true).apply {
@@ -97,6 +125,7 @@ internal class ChatPane(
             background = null
             setPadding(dp(10), dp(12), dp(4), dp(12))
             setText(draft?.getString("draft").orEmpty())
+            setSelection(length())
             onChange { onAttachmentChanged() }
         }
         composer = horizontal().apply {
@@ -113,7 +142,7 @@ internal class ChatPane(
 
     fun saveDraft() = Bundle().apply {
         putString("draft", input.text.toString())
-        putString("image", host.attachment?.uri?.toString())
+        host.saveImages(this)
     }
 
     fun resume() {
@@ -130,6 +159,7 @@ internal class ChatPane(
     fun close() {
         pause()
         closed = true
+        photos.close()
         dialog?.dismiss()
         // The picker belongs to the activity and moves with the active composer.
         composer.removeView(host.pick)
@@ -144,8 +174,22 @@ internal class ChatPane(
         (view.lastVisiblePosition == view.count - 1 && view.getChildAt(view.childCount - 1).bottom <= view.height + host.dp(48))
 
     private fun bottom() {
+        following = true
         jump.visibility = View.GONE
-        list.post { list.setSelection(list.count - 1) }
+        list.post {
+            if (closed || !following || list.count <= 1) return@post
+            // A single code reply may be taller than the entire display.
+            list.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
+                override fun onLayoutChange(v: View, l: Int, t: Int, r: Int, b: Int, ol: Int, ot: Int, or: Int, ob: Int) {
+                    list.removeOnLayoutChangeListener(this)
+                    if (closed || !following || list.childCount == 0 || list.lastVisiblePosition != list.count - 1) return
+                    val overflow = list.getChildAt(list.childCount - 1).bottom + list.paddingBottom - list.height
+                    if (overflow > 0) list.scrollListBy(overflow)
+                    acknowledge()
+                }
+            })
+            list.setSelection(list.count - 1)
+        }
     }
 
     private fun load() {
@@ -180,16 +224,20 @@ internal class ChatPane(
             updateReview(requests)
             if (conversation != next) {
                 val old = conversation
-                val follow = old.turns.isEmpty() || nearBottom(list)
+                val follow = old.turns.isEmpty() || following
                 val first = list.firstVisiblePosition
                 val offset = list.getChildAt(0)?.top ?: 0
                 conversation = next
+                if (session != null) host.rememberSnippet(session, next.turns.lastOrNull { it.role == "assistant" || it.role == "user" })
                 earlier.visibility = if (next.total > next.turns.size) View.VISIBLE else View.GONE
                 messages.notifyDataSetChanged()
                 val inserted = old.total - old.turns.size - (next.total - next.turns.size)
                 if (follow) bottom() else {
                     list.setSelectionFromTop((first + inserted).coerceAtLeast(0), offset - list.paddingTop)
-                    if (next.turns.lastOrNull() != old.turns.lastOrNull()) jump.visibility = View.VISIBLE
+                    if (next.turns.lastOrNull() != old.turns.lastOrNull()) {
+                        jump.setText(R.string.new_messages)
+                        jump.visibility = View.VISIBLE
+                    }
                 }
             }
             list.post { acknowledge() }
@@ -207,9 +255,9 @@ internal class ChatPane(
 
     private fun acknowledge() {
         val stamp = conversation.unreadAt
-        if (!active || stamp.isEmpty() || stamp == readStamp || !nearBottom(list) || list.childCount == 0) return
+        if (!active || !following || stamp.isEmpty() || stamp == readStamp || !nearBottom(list) || list.childCount == 0) return
         readStamp = stamp
-        background({ api.markRead(sessionId, stamp) }, {}, { if (readStamp == stamp) readStamp = "" })
+        background({ api.markRead(sessionId, stamp) }, { host.readReceipt(sessionId, stamp) }, { if (readStamp == stamp) readStamp = "" })
     }
 
     private fun updateReview(requests: List<PendingInteraction>) {
@@ -218,7 +266,10 @@ internal class ChatPane(
         pending = next
         review.visibility = if (next == null) View.GONE else View.VISIBLE
         if (next != null) {
-            val prompt = if (next.toolName == "AskUserQuestion") "Reply needed" else "Review  ·  ${next.toolName}"
+            val prompt = if (next.toolName == "AskUserQuestion") {
+                runCatching { JSONObject(next.toolInput).getJSONArray("questions").getJSONObject(0).getString("question") }
+                    .getOrNull()?.takeIf { it.isNotBlank() } ?: "Reply needed"
+            } else "Review  ·  ${next.toolName}"
             review.text = if (requests.size == 1) "$prompt   ›" else "$prompt  (1 of ${requests.size})   ›"
             review.available(!responding)
         }
@@ -244,56 +295,35 @@ internal class ChatPane(
     }
 
     fun onAttachmentChanged() {
-        send.available(!host.isSending(sessionId) && (input.text.isNotBlank() || host.attachment != null))
+        val status = host.sendStatus(sessionId)
+        val ready = input.text.isNotBlank() || host.attachments.isNotEmpty()
+        val failed = ready && host.sendFailed(sessionId)
+        progress.text = if (failed) "Not sent. Check the chat before resending." else status
+        progress.setTextColor(if (failed) host.color(R.color.danger) else host.muted)
+        progress.visibility = if (status != null || failed) View.VISIBLE else View.GONE
+        send.available(status == null && ready)
     }
 
     private fun sendMessage() {
         val draft = input.text.toString()
-        val image = host.attachment
-        if (draft.isBlank() && image == null) return
-        host.sendMessage(server, sessionId, draft, image, info?.activeTurn.orEmpty())
+        val images = host.attachments
+        if (draft.isBlank() && images.isEmpty()) return
+        host.sendMessage(server, sessionId, draft, images, info?.activeTurn.orEmpty())
     }
 
-    fun sent(draft: String, image: PickedImage?) {
+    fun sent(draft: String, images: List<PickedImage>) {
         if (input.text.toString() == draft) input.text.clear()
-        if (host.attachment?.uri == image?.uri) host.selectImage(null)
+        val sent = images.map { it.uri }.toSet()
+        host.setImages(host.attachments.filterNot { it.uri in sent })
         onAttachmentChanged()
         bottom()
         load()
     }
 
-    private fun options() = with(host) {
-        sheet("Session options") { sheet ->
-            info?.let { session ->
-                addView(label(session.cwd, 14f, muted))
-                space(12)
-                if (session.activeTurn.isNotBlank() && !session.readOnly) {
-                    addView(action("Stop current turn", false) {
-                        sheet.dismiss()
-                        background({ api.stop(sessionId, session.activeTurn) }, { load() },
-                            { host.chatError(it) })
-                    }.apply { setTextColor(color(R.color.danger)) })
-                    space(10)
-                }
-                if (!session.readOnly) {
-                    addView(action(if (session.autoApprove) "Ask before tool calls" else "Auto-approve tool calls", false) {
-                        sheet.dismiss()
-                        background({ api.autoApprove(sessionId, !session.autoApprove) }, { load() },
-                            { host.chatError(it) })
-                    })
-                    space(10)
-                }
-            }
-            addView(action("Open session in browser", false) {
-                val url = android.net.Uri.parse(server.url + "/#/s/" + android.net.Uri.encode(sessionId))
-                try {
-                    startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, url))
-                    sheet.dismiss()
-                } catch (_: android.content.ActivityNotFoundException) { toast("No browser installed") }
-            })
-            space(10)
-            addView(action("Refresh") { sheet.dismiss(); load() })
-        }
+    private fun options() {
+        val session = info
+        if (session != null) host.sessionOptions(session, inChat = true)
+        else background({ api.sessionInfo(sessionId) }, { host.sessionOptions(it, inChat = true) }, host::chatError)
     }
 
     private inner class Messages : BaseAdapter() {
@@ -315,6 +345,14 @@ internal class ChatPane(
             if (row.tag == key) return row
             row.tag = key
             row.removeAllViews()
+            if (turn.role == "system") {
+                val compact = turn.content.startsWith("Context compacted")
+                val part = TurnPart("system", turn.content, if (compact) "Context compacted" else "System event", "", "")
+                row.addView(tool(part, open != null) { show ->
+                    if (show) expanded[index] = mutableSetOf() else expanded.remove(index)
+                })
+                return row
+            }
             val user = turn.role == "user"
             if (user) {
                 val (text, files) = splitUploads(turn.content.ifEmpty { turn.parts.joinToString("\n") { it.content } })
@@ -326,12 +364,13 @@ internal class ChatPane(
                     gravity = Gravity.END
                     marginStart = dp(44)
                 })
-                files.forEach { file ->
-                    row.space(6)
-                    val chip = if (file.image) action("View  ·  " + file.name, false) {
-                        showImage(file.name) { api.download(sessionId, file, it) }
-                    } else label(file.name, 14f, muted)
-                    row.addView(chip, LinearLayout.LayoutParams(WRAP, WRAP).apply { gravity = Gravity.END })
+                photos.append(row, files.filter { it.image })
+                for (file in files.filterNot { it.image }) {
+                    row.addView(label(file.name, 14f, muted).apply { gravity = Gravity.END })
+                }
+                if (turn.time > 0) {
+                    row.space(5)
+                    row.addView(label(chatTime(turn.time), 12f, muted).apply { gravity = Gravity.END })
                 }
                 return row
             }
@@ -339,17 +378,23 @@ internal class ChatPane(
                 addView(agentIcon(backend), dp(32), dp(32))
                 space(8)
                 stretch(label(agentDisplayName(backend), 15f, ink, true))
+                if (turn.time > 0) {
+                    space(5)
+                    addView(label(chatTime(turn.time), 12f, muted))
+                    space(6)
+                }
                 val text = (listOf(turn.content) + turn.parts.filter { it.type == "text" }.map { it.content })
                     .filter { it.isNotBlank() }.joinToString("\n")
                 if (text.isNotEmpty()) addView(iconAction(R.drawable.ic_copy, "Copy reply") {
                     getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Reply", text))
                     toast("Reply copied")
-                }, dp(40), dp(40))
+                }.apply { background = ripple(Color.TRANSPARENT) }, dp(40), dp(40))
             })
             val activity = turn.activitySummary()
             if (activity != null) row.addView(horizontal().apply {
                 minimumHeight = dp(44)
-                background = ripple(Color.TRANSPARENT)
+                background = ripple(paper, 14, edge)
+                setPadding(dp(10), 0, dp(10), 0)
                 addView(icon(R.drawable.ic_down).apply {
                     rotation = if (open == null) -90f else 0f
                 }, dp(18), dp(18))

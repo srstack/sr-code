@@ -20,6 +20,7 @@ package codexrollout
 
 import (
 	"bufio"
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"io"
@@ -157,6 +158,8 @@ func ReadSessionMeta(path string) (core.SessionMeta, error) {
 	meta := core.SessionMeta{ID: SessionIDFromPath(path)}
 	sc := newScanner(f)
 	var firstPrompt string
+	var execRun, automation bool
+	var parentID string
 	for sc.Scan() {
 		var l line
 		if err := json.Unmarshal(sc.Bytes(), &l); err != nil {
@@ -185,6 +188,12 @@ func ReadSessionMeta(path string) (core.SessionMeta, error) {
 					meta.ID = p.ID
 				}
 				meta.Cwd = p.Cwd
+				var origin string
+				_ = json.Unmarshal(p.Source, &origin)
+				// An ordinary fork can inherit the entire original prompt.
+				parentID = p.ParentThreadID
+				execRun = origin == "exec" && p.ForkedFromID == ""
+				automation = (origin == "automation" || p.ThreadSource == "automation") && p.ForkedFromID == ""
 				// Older rollouts put spawn metadata under source.subagent.
 				// Review threads only record forked_from_id, which on its
 				// own is also used for ordinary, independently resumable forks.
@@ -193,19 +202,31 @@ func ReadSessionMeta(path string) (core.SessionMeta, error) {
 				}
 				_ = json.Unmarshal(p.Source, &source)
 				var sub struct {
+					Other string `json:"other"`
 					Spawn struct {
 						Parent string `json:"parent_thread_id"`
 						Name   string `json:"agent_nickname"`
 						Role   string `json:"agent_role"`
+						Path   string `json:"agent_path"`
 					} `json:"thread_spawn"`
 				}
 				var kind string
 				_ = json.Unmarshal(source.Subagent, &sub)
 				_ = json.Unmarshal(source.Subagent, &kind)
-				meta.IsSubagent = p.ThreadSource == "subagent" || kind != "" || sub.Spawn.Parent != ""
+				// A worktree changes cwd, never ownership. A parent-only header
+				// can identify a spawned thread, but our ordinary forks also
+				// carry parent_thread_id alongside forked_from_id.
+				parentOnly := !automation && !execRun && p.ParentThreadID != "" && p.ForkedFromID == "" && p.ThreadSource == ""
+				meta.IsSubagent = p.ThreadSource == "subagent" || kind != "" || sub.Other != "" || sub.Spawn.Parent != "" || parentOnly
 				if meta.IsSubagent {
 					meta.ParentID = cmp.Or(p.ParentThreadID, sub.Spawn.Parent, p.ForkedFromID)
-					meta.AgentName = cmp.Or(p.AgentNickname, sub.Spawn.Name, p.AgentPath, sub.Spawn.Role, kind)
+					meta.AgentName = cmp.Or(p.AgentNickname, sub.Spawn.Name, p.AgentPath, sub.Spawn.Path, sub.Spawn.Role, kind, sub.Other)
+				}
+			}
+		case "response_item":
+			if !meta.IsSubagent && !automation && !execRun && bytes.Contains(l.Payload, []byte("codex queue --thread")) {
+				if key := monitorSetup(l.Payload, meta.ID); key != "" {
+					meta.AutomationJobs = append(meta.AutomationJobs, key)
 				}
 			}
 		case "event_msg":
@@ -256,7 +277,66 @@ func ReadSessionMeta(path string) (core.SessionMeta, error) {
 	if firstPrompt != "" {
 		meta.Prompt = truncate(firstPrompt, 60)
 	}
+	if !meta.IsSubagent {
+		meta.IsAutomation = automation
+		if (execRun || automation) && !meta.ApplyAutomationMarker(firstPrompt) {
+			if key := monitorKey(strings.TrimSpace(firstPrompt)); key != "" {
+				meta.IsAutomation = true
+				meta.AutomationKey = key
+				meta.Title = truncate("Monitor "+key, 60)
+			}
+		}
+		if meta.IsAutomation && parentID != "" && parentID != meta.ID {
+			meta.ParentID = parentID
+		}
+	}
 	return meta, sc.Err()
+}
+
+// Non-interactive runs also include ad hoc commands. Only recognize opt-in
+// markers and the existing PR watcher's template, never a directory or cadence.
+var monitorPrompt = regexp.MustCompile(`^Carry out one authorized monitoring pass on https://github\.com/([a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+)/pull/([0-9]+)(?:[.\s]|$)`)
+
+func monitorKey(prompt string) string {
+	if match := monitorPrompt.FindStringSubmatch(prompt); match != nil {
+		return match[1] + "#" + match[2]
+	}
+	return ""
+}
+
+// A legacy watch runs in a new thread. Use the script creation call in the
+// original rollout, never a mention in chat, a tool result or the checkout.
+func monitorSetup(payload json.RawMessage, id string) string {
+	var call struct{ Type, Name, Arguments, Input string }
+	if id == "" || json.Unmarshal(payload, &call) != nil {
+		return ""
+	}
+	var cmd string
+	switch {
+	case call.Type == "function_call" && call.Name == "exec_command":
+		var args struct{ Cmd string }
+		if json.Unmarshal([]byte(call.Arguments), &args) != nil {
+			return ""
+		}
+		cmd = args.Cmd
+	case call.Type == "custom_tool_call" && call.Name == "apply_patch":
+		cmd = call.Input
+	default:
+		return ""
+	}
+	if !strings.Contains(cmd, "codex exec ") || !strings.Contains(cmd, "codex queue --thread "+id+" ") {
+		return ""
+	}
+	var key string
+	for _, line := range strings.Split(cmd, "\n") {
+		if k := monitorKey(strings.TrimSpace(strings.TrimPrefix(line, "+"))); k != "" {
+			if key != "" && key != k {
+				return ""
+			}
+			key = k
+		}
+	}
+	return key
 }
 
 // ReadTurns returns the grouped user/assistant turns of the rollout at path,

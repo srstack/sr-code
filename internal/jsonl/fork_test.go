@@ -131,3 +131,22 @@ func TestForkCopy_Errors(t *testing.T) {
 		t.Fatalf("existing target must error, got %v", err)
 	}
 }
+
+func TestForkOfAutomationIsIndependent(t *testing.T) {
+	src, lines := forkFixture(t, false)
+	const prompt = "[automation parent=owner] Build watch"
+	raw := strings.Replace(strings.Join(lines, "\n"), "first question", prompt, 1)
+	if err := os.WriteFile(src, []byte(raw+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dst := filepath.Join(filepath.Dir(src), newID+".jsonl")
+	if err := ForkCopy(src, dst, "a1", newID); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ReadSessionMeta(src); err != nil || !got.IsAutomation || got.ParentID != "owner" {
+		t.Fatalf("original = %+v, %v", got, err)
+	}
+	if got, err := ReadSessionMeta(dst); err != nil || got.IsAutomation || got.ParentID != "" || got.Prompt != prompt {
+		t.Fatalf("branch = %+v, %v", got, err)
+	}
+}

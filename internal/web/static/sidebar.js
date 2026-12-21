@@ -1,7 +1,7 @@
 // usher SPA: sidebar rendering, kebab popover, toggle, settings menu.
 
 import {
-  imeKey, esc, fetchSessions,
+  imeKey, esc, fmt, fetchSessions,
   isUnread, markRead,
   getLastSessions, setLastSessions,
   updateTabBadge,
@@ -11,7 +11,7 @@ import {
 } from './state.js';
 import { statusDot, backendMark } from './render.js';
 import { subagentTree, shortAgentID } from './subagents.js';
-import { byRecent, groupWorkspaces, toggleWorkspacePin } from './workspaces.js';
+import { byRecent, groupWorkspaces, splitSessionRoots, toggleWorkspacePin } from './workspaces.js';
 import { loadList } from './list.js';
 
 // --- sidebar-private state ---
@@ -20,6 +20,7 @@ import { loadList } from './list.js';
 // from restarting (jumping back to its bright peak) on every poll.
 const lastSessionSections = new Map();
 const subagentExpanded = new Set();
+const automationExpanded = new Set();
 let activeChildID;
 let tree = subagentTree([]);
 export function parentOf(id) { return tree.parent.get(id); }
@@ -79,8 +80,8 @@ export async function loadSidebar() {
     renderSidebarSessions(sessions);
     const current = tree.byId.get(currentDetailId);
     // Some child logs never emit a top-level turn completion marker.
-    if (current?.is_subagent) {
-      if (current.last_event_at !== previous?.last_event_at) {
+    if (current?.is_subagent || current?.is_automation) {
+      if (current.is_subagent && current.last_event_at !== previous?.last_event_at) {
         window.dispatchEvent(new CustomEvent('subagent-updated', { detail: current.id }));
       }
       if (parentOf(current.id)?.id !== previousOwner?.id || current.title !== previous?.title) {
@@ -96,20 +97,23 @@ export function renderSidebarSessions(allSessions) {
   tree = subagentTree(allSessions);
   const { roots, children } = tree;
   const active = tree.byId.get(currentDetailId);
-  const reveal = active?.is_subagent && active.id !== activeChildID;
-  activeChildID = active?.is_subagent ? active.id : null;
+  const childID = active && parentOf(active.id) ? active.id : null;
+  const reveal = childID && childID !== activeChildID;
+  activeChildID = childID;
   if (reveal) {
-    for (let owner = parentOf(active.id); owner; owner = parentOf(owner.id)) {
-      subagentExpanded.add(owner.id);
+    for (let child = active, owner = parentOf(child.id); owner; child = owner, owner = parentOf(child.id)) {
+      (child.is_automation ? automationExpanded : subagentExpanded).add(owner.id);
     }
   }
-  const visible = roots.filter(s => !s.archived);
+  for (const runs of tree.automations.values()) runs.sort(byRecent);
+  const { sessions, automations } = splitSessionRoots(roots);
+  const visible = sessions.filter(s => !s.archived);
   const needsReview = s => s.status === 'awaiting_permission' || pendingPermissionCount(s.id) > 0;
-  const review = visible.filter(needsReview);
+  const review = allSessions.filter(s => !s.is_subagent && !s.archived && needsReview(s));
   const running = visible.filter(s => s.status === 'running' && !needsReview(s));
   const unread = visible.filter(isUnread);
-  const pinned = visible.filter(s => s.pinned && !isUnread(s) && !needsReview(s) && s.status !== 'running');
-  const labels = workspaceLabels(new Set(roots.map(s => s.cwd).filter(Boolean)));
+  const pinned = allSessions.filter(s => !s.is_subagent && !s.archived && s.pinned && (s.is_automation || !isUnread(s)) && !needsReview(s) && s.status !== 'running');
+  const labels = workspaceLabels(new Set(sessions.map(s => s.cwd).filter(Boolean)));
 
   const renderRow = (s, depth, showWorkspace) => {
     const href = '#/s/' + encodeURIComponent(s.id);
@@ -124,19 +128,14 @@ export function renderSidebarSessions(allSessions) {
       : '';
     const title = s.title || (s.agent_name?.startsWith('agent-') ? '' : s.agent_name) || (s.is_subagent ? 'Subagent' : '(untitled)');
     const mark = backendMark(s.backend);
-    const subs = children.get(s.id) || [];
-    const expanded = subagentExpanded.has(s.id);
-    const toggle = subs.length ? `<button type="button" class="subagent-toggle" data-id="${esc(s.id)}"
-      aria-expanded="${expanded}" aria-label="${expanded ? 'Hide' : 'Show'} ${subs.length} subagents" title="Subagents">
-      <span aria-hidden="true">›</span>${subs.length}</button>` : '';
     if (s.is_subagent) {
       return `<li class="sidebar-item subagent-row" style="--depth:${Math.min(depth, 5)}">
-        ${toggle}<a href="${esc(href)}" data-route="s:${esc(s.id)}" title="${esc(title)}">
+        <a href="${esc(href)}" data-route="s:${esc(s.id)}" title="${esc(title)}">
         ${mark}${dot}<span>${esc(title)}</span><small>${esc(shortAgentID(s.id))}</small></a>
       </li>`;
     }
-    const liClass = s.archived ? 'sidebar-item archived-row' : 'sidebar-item';
-    const workspace = labels.get(s.cwd) || 'Unknown workspace';
+    const liClass = 'sidebar-item' + (s.archived ? ' archived-row' : '') + (depth ? ' automation-row' : '');
+    const workspace = s.is_automation ? fmt(s.started_at || s.last_event_at) : labels.get(s.cwd) || 'Unknown workspace';
     const archAction = s.archived ? 'unarchive' : 'archive';
     const archTitle = s.archived ? 'unarchive' : 'archive';
     // Transcript-only backends (e.g. dsh) can't be deleted, so hide the
@@ -156,7 +155,7 @@ export function renderSidebarSessions(allSessions) {
         </a>`
       : `<a href="${esc(href)}" data-route="s:${esc(s.id)}" title="${esc(title)}">${mark}${dot}${auto}${esc(title)}</a>`;
     return `<li class="${liClass}">
-      ${toggle}${link}
+      ${link}
       <span class="row-actions">
         <button class="row-action-btn" type="button" data-quick="${archAction}" data-id="${esc(s.id)}" title="${archTitle}" aria-label="${archTitle}">
           ${s.archived
@@ -177,8 +176,18 @@ export function renderSidebarSessions(allSessions) {
 
   const renderItem = (s, showWorkspace = false, depth = 0) => {
     let html = renderRow(s, depth, showWorkspace);
-    if (subagentExpanded.has(s.id)) {
-      for (const sub of children.get(s.id) || []) html += renderItem(sub, false, depth + 1);
+    for (const [kind, label, rows, open] of [
+      ['automations', 'Automations', tree.automations.get(s.id), automationExpanded.has(s.id)],
+      ['subagents', 'Subagents', children.get(s.id), subagentExpanded.has(s.id)],
+    ]) {
+      if (!rows?.length) continue;
+      html += `<li class="session-branch" style="--depth:${Math.min(depth + 1, 5)}">
+        <button type="button" class="subagent-toggle" data-kind="${kind}" data-id="${esc(s.id)}"
+          aria-expanded="${open}"><span aria-hidden="true">›</span>${label} <small>${rows.length}</small></button>
+      </li>`;
+      if (open) {
+        for (const child of rows) html += renderItem(child, child.is_automation, depth + 1);
+      }
     }
     return html;
   };
@@ -195,10 +204,18 @@ export function renderSidebarSessions(allSessions) {
     Date.parse(b.unread_at) - Date.parse(a.unread_at) || byRecent(a, b));
   paintSection('sidebar-pinned', 'Pinned', pinned);
 
-  renderWorkspaces(roots, labels, rows => rows.map(s => renderItem(s)).join(''));
+  // Leave the details node mounted so polling preserves the user's choice.
+  const disclosure = document.getElementById('sidebar-automations');
+  if (disclosure) {
+    const runs = automations.filter(s => !s.archived);
+    disclosure.hidden = !runs.length;
+    paintHTML('automation-count', String(runs.length));
+    paintHTML('automation-runs', runs.map(s => renderItem(s, true)).join(''));
+  }
+  renderWorkspaces(sessions, labels, rows => rows.map(s => renderItem(s)).join(''));
   updateSidebarActive();
   if (reveal) {
-    for (const link of document.querySelectorAll('#sidebar .subagent-row a[aria-current="page"]')) {
+    for (const link of document.querySelectorAll('#sidebar :is(.subagent-row, .automation-row) a[aria-current="page"]')) {
       for (let box = link.closest('details'); box; box = box.parentElement.closest('details')) box.open = true;
     }
   }
@@ -448,6 +465,9 @@ function openKebabPopover(btn) {
     ? `<a class="kebab-item" data-action="editor" target="usher-editor"
          href="${esc(editorUrl.split('{cwd}').join(cwd))}">Open in editor</a>`
     : '';
+  const runItem = tree.automations.has(id)
+    ? `<button type="button" class="kebab-item" data-action="automations" data-id="${esc(id)}">${automationExpanded.has(id) ? 'Hide' : 'Show'} automations</button>`
+    : '';
   const subCount = tree.children.get(id)?.length || 0;
   const subItem = subCount > 0
     ? `<button type="button" class="kebab-item" data-action="subagents" data-id="${esc(id)}">${
@@ -465,7 +485,7 @@ function openKebabPopover(btn) {
     reloadItem + readItem +
     newItem +
     editorItem +
-    subItem +
+    runItem + subItem +
     `<button type="button" class="kebab-item" data-action="rename" data-id="${esc(id)}">Rename</button>` +
     `<button type="button" class="kebab-item" data-action="${pinAction}" data-id="${esc(id)}">${pinLabel}</button>` +
     `<button type="button" class="kebab-item" data-action="${action}" data-id="${esc(id)}">${label}</button>` +
@@ -499,7 +519,7 @@ function openKebabPopover(btn) {
 document.addEventListener('click', (e) => {
   const toggle = e.target.closest('.subagent-toggle');
   if (toggle) {
-    handleKebabAction('subagents', toggle.dataset.id);
+    handleKebabAction(toggle.dataset.kind, toggle.dataset.id);
     return;
   }
   const quick = e.target.closest('.row-action-btn');
@@ -656,10 +676,11 @@ async function handleKebabAction(action, id, stamp) {
     loadList();
     return;
   }
-  if (action === 'subagents') {
+  if (action === 'subagents' || action === 'automations') {
+    const expanded = action === 'automations' ? automationExpanded : subagentExpanded;
     activeChildID = currentDetailId; // A manual collapse wins over auto-reveal on the next poll.
-    if (subagentExpanded.has(id)) subagentExpanded.delete(id);
-    else subagentExpanded.add(id);
+    if (expanded.has(id)) expanded.delete(id);
+    else expanded.add(id);
     renderSidebarSessions(getLastSessions());
     return;
   }

@@ -199,6 +199,9 @@ func readMetadata(path string, tailBytes int64, meta *core.SessionMeta) error {
 		e.updateRuntime(&meta.Runtime)
 		if text := e.userText(); text != "" {
 			if meta.Prompt == "" {
+				if tailBytes == 0 {
+					meta.ApplyAutomationMarker(text)
+				}
 				meta.Prompt = text
 				if meta.IsSubagent {
 					meta.StartedAt = timestamp(e.Time)

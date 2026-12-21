@@ -60,4 +60,14 @@ class MobileTest {
         assertTrue(files.single().image)
         assertFalse(Upload("batch", "example.svg").image)
     }
+
+    @Test fun imagePickerAppendsWithoutDuplicatesAndReplacesInPlace() {
+        val pair = mergeSelection(emptyList(), listOf("a", "b", "a"), null)
+        assertEquals(listOf("a", "b"), pair)
+        assertEquals(listOf("a", "b", "c"), mergeSelection(pair, listOf("b", "c"), null))
+        assertEquals(listOf("c", "b"), mergeSelection(pair, listOf("c"), "a"))
+        assertEquals(pair, mergeSelection(pair, emptyList(), "a"))
+        assertEquals(pair, mergeSelection(pair, listOf("b"), "a"))
+        assertEquals(pair, mergeSelection(pair, listOf("c"), "missing"))
+    }
 }

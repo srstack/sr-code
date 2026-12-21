@@ -8,17 +8,20 @@ import (
 // SessionMeta is the backend-neutral descriptor discovery needs to list a
 // persisted agent session without loading its full transcript.
 type SessionMeta struct {
-	ID          string
-	ParentID    string
-	IsSubagent  bool
-	AgentName   string
-	Cwd         string
-	Title       string
-	Prompt      string
-	StartedAt   time.Time
-	LastEventAt time.Time
-	LastInputAt time.Time
-	Runtime     SessionRuntime
+	ID             string
+	ParentID       string
+	IsSubagent     bool
+	IsAutomation   bool
+	AutomationKey  string
+	AutomationJobs []string
+	AgentName      string
+	Cwd            string
+	Title          string
+	Prompt         string
+	StartedAt      time.Time
+	LastEventAt    time.Time
+	LastInputAt    time.Time
+	Runtime        SessionRuntime
 }
 
 // ToolEdit identifies a target reported by a tool. Patch is the recorded

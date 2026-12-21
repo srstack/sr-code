@@ -16,6 +16,7 @@ import {
   backendMark, backendName, formatTokens, renderTextPart, uploadPreview, copyText,
 } from './render.js';
 import { readingPosition, restoreReadingPosition, updateTurnActivity, setupOutline } from './conversation.js';
+import { byRecent } from './workspaces.js';
 import { setupTerminal } from './terminal.js';
 import { setupSendQueue } from './sendqueue.js';
 import { setupFilesPanel, fileQuote } from './filesview.js';
@@ -406,9 +407,8 @@ function setupStartFolders(host, cwd, prompt) {
 
   fetchSessions().then(sessions => {
     if (!host.isConnected) return;
-    const eligible = (sessions || []).filter(s => s.cwd && !s.archived && !s.is_subagent);
-    const time = s => Date.parse(s.last_input_at || s.last_event_at) || 0;
-    eligible.sort((a, b) => time(b) - time(a));
+    const eligible = (sessions || []).filter(s => s.cwd && !s.archived && !s.is_subagent && !s.is_automation);
+    eligible.sort(byRecent);
     folders = [...new Set(eligible.map(s => s.cwd))];
     toggle.hidden = !folders.length;
     if (document.activeElement === cwd) open(!folders.includes(cwd.value));
@@ -1686,9 +1686,9 @@ function renderSessionSubtitle(sess) {
   // here, so the datasets track every action applied to the on-screen
   // session. The chevron sits OUTSIDE the truncating title span so a long
   // title can't ellipsize it away.
+  const parent = parentOf(sess.id);
+  const back = parent ? `<a class="subagent-parent" href="#/s/${encodeURIComponent(parent.id)}" title="${esc(parent.title || parent.id)}">‹ Parent</a>` : '';
   if (sess.is_subagent) {
-    const parent = parentOf(sess.id);
-    const back = parent ? `<a class="subagent-parent" href="#/s/${encodeURIComponent(parent.id)}" title="${esc(parent.title || parent.id)}">‹ Parent</a>` : '';
     subtitle.innerHTML =
       backendMark(sess.backend) +
       `<span class="subtitle-left">` +
@@ -1701,7 +1701,7 @@ function renderSessionSubtitle(sess) {
   subtitle.innerHTML =
     backendMark(sess.backend) +
     `<span class="subtitle-left">` +
-      `<button type="button" class="subtitle-menu"` +
+      back + `<button type="button" class="subtitle-menu"` +
         ` data-id="${esc(sess.id)}" data-archived="${sess.archived ? '1' : '0'}"` +
         ` data-pinned="${sess.pinned ? '1' : '0'}" data-status="${esc(sess.status || '')}"` +
         ` data-cwd="${esc(sess.cwd || '')}" aria-label="session actions" aria-haspopup="menu">` +

@@ -49,10 +49,19 @@ starting a new one on the same port.
 | --- | --- |
 | Find a conversation | Press **Ctrl+K** or **Cmd+K** to search by title, folder or agent. Pin a session or workspace in the sidebar. The last workspace you pin appears first. |
 | Check progress | **Running** shows active work. **Needs attention** groups sessions waiting for a decision. Enable notifications in **Settings** to follow work away from the tab. |
+| Inspect scheduled runs | Expand **Automations** under the parent session in the sidebar. **Subagents** expands independently. The **Automations** tab in Sessions lists all current runs. Recognized runs stay out of workspace activity, **Running** and **Unread**. Requests for approval still appear in **Needs attention**. |
 | Catch up on replies | **Unread** groups sessions that finished while you were away, newest first. Reach the bottom of the conversation or choose **Mark as read** from the session menu (long-press on mobile). Read status syncs across devices. |
 | Send more context | Paste a screenshot or attach a file. Queue follow-ups during a turn, move a queued message back to the input to edit it, or remove it. |
 | Review a change | Expand the activity summary in **Chat** for tool output and recorded patches. Switch to **Timeline** to follow the sequence of events. Open a related file for a read-only preview or compare it with Git HEAD. |
-| Check usage | Open **Quota** for usage, remaining balances and reset times where the provider reports them. The model picker lists the models offered by the selected agent. |
+| Check usage | Open **Quota** for usage, remaining balances and reset times where the provider reports them. Look under **DeepSeek** for your API balance. The model picker lists the models offered by the selected agent. |
+
+### Group scheduled runs
+
+When a script creates a new session, start its first user message with `[automation parent=SESSION_ID] Check builds`. Replace `SESSION_ID` with the parent session ID from the same agent. This convention works with Claude Code, Codex exec, Kimi Code, DeepSeek Harness, OpenCode 2, Antigravity, Kiro (including read-only legacy logs), and Pi. SR Code reads the marker from the transcript. Scheduling stays with the script.
+
+Use `[automation]` for a standalone run. If the parent is missing or archived separately, the run remains accessible in the collapsed **Automations** group. Native child links take precedence. Pi branches stay independent, and Antigravity's mirrored conversations need an explicit marker to link a scheduled run.
+
+For the older GitHub PR watcher template (`Carry out one authorized monitoring pass on https://github.com/OWNER/REPO/pull/NUMBER`), SR Code looks for a single session whose recorded setup command contains the template, `codex exec`, and a `codex queue --thread` callback to that session. Manual runs stay in their own workspace.
 
 ### Terminal
 
@@ -113,9 +122,12 @@ The native Android app groups sessions by workspace. Tap the pin next to a
 workspace to move it to the top or **+** to start a session there. The most
 recently pinned workspace comes first. Other workspaces follow in order of
 latest activity. Pins are local to each browser or Android server profile.
-You can switch servers, search by project, agent or model, and filter for running work, unread replies or requests that need
-your attention. You can also attach images, inspect tool output, answer agent
-questions and approve or deny commands from your phone. On unfolded phones
+Inside each workspace, sessions from all agents appear in order of latest
+activity. Swipe left to reveal **Archive** or **Restore**, or tap **…** for
+session actions including deletion. **Chats** shows drafts and status beside
+each agent. Tap a photo in the conversation to enlarge it. You can
+also switch servers, search by project, attach multiple images, inspect tool
+output and respond to questions or approval requests. On unfolded phones
 and other wide windows, [view sessions and chat side by side](docs/images/android-unfolded.png).
 
 ![Native Android session list](docs/images/android-sessions.png)

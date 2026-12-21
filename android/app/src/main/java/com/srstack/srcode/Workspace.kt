@@ -21,7 +21,7 @@ internal class Workspace(private val host: Activity, private val sidebar: Linear
             gravity = android.view.Gravity.CENTER
             addView(icon(R.drawable.sr_mark, null), dp(54), dp(54))
             space(18)
-            addView(label("Select a session", 20f, ink, true))
+            addView(label("Select a session", 20f, ink, true).apply { gravity = android.view.Gravity.CENTER })
             space(6)
             addView(label("Choose a conversation or start a new one.", 14f, muted).apply {
                 gravity = android.view.Gravity.CENTER
