@@ -43,6 +43,48 @@ type line struct {
 	Payload   json.RawMessage `json:"payload"`
 }
 
+// Codex can copy ancestor rollouts, including their session_meta records,
+// immediately after a spawned thread's own header. Only the first header
+// describes this thread. Keep all events unless Codex marks a history boundary.
+type rolloutDecoder struct {
+	seenHeader bool
+	inherited  int
+}
+
+func (d *rolloutDecoder) decode(raw []byte) (line, bool) {
+	if d.inherited > 0 {
+		d.inherited--
+		return line{}, false
+	}
+	// A malformed timestamp must not discard an event or its payload.
+	var wire struct {
+		Timestamp json.RawMessage `json:"timestamp"`
+		Type      string          `json:"type"`
+		Payload   json.RawMessage `json:"payload"`
+	}
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return line{}, false
+	}
+	if wire.Type == "session_meta" {
+		if d.seenHeader {
+			return line{}, false
+		}
+		d.seenHeader = true
+		var header struct {
+			Start int `json:"subagent_history_start_ordinal"`
+		}
+		if json.Unmarshal(wire.Payload, &header) == nil && header.Start > 1 {
+			// Ordinal zero is the thread's own header, already consumed.
+			d.inherited = header.Start - 1
+		}
+	}
+	l := line{Type: wire.Type, Payload: wire.Payload}
+	if len(wire.Timestamp) != 0 {
+		_ = json.Unmarshal(wire.Timestamp, &l.Timestamp)
+	}
+	return l, true
+}
+
 // uuidRe matches a v4/v7-shaped UUID; the session id is the UUID embedded at the
 // end of the rollout filename (the leading timestamp also contains hyphens, so a
 // plain split is ambiguous — anchor on the UUID pattern instead).
@@ -157,12 +199,13 @@ func ReadSessionMeta(path string) (core.SessionMeta, error) {
 
 	meta := core.SessionMeta{ID: SessionIDFromPath(path)}
 	sc := newScanner(f)
+	var decoder rolloutDecoder
 	var firstPrompt string
 	var execRun, automation bool
 	var parentID string
 	for sc.Scan() {
-		var l line
-		if err := json.Unmarshal(sc.Bytes(), &l); err != nil {
+		l, ok := decoder.decode(sc.Bytes())
+		if !ok {
 			continue
 		}
 		if meta.StartedAt.IsZero() && !l.Timestamp.IsZero() {
@@ -370,6 +413,7 @@ func ReadTurns(path string, limit int) (turns []core.Turn, total int, err error)
 // streamed live and the same turn re-read from /transcript never disagree. Feed
 // it raw lines in file order.
 type Assembler struct {
+	decoder rolloutDecoder
 	cur     *core.Turn
 	pending map[string]toolStash // call_id -> tool call awaiting its output
 	seenMCP map[string]struct{}  // canonical/legacy/response-item deduplication
@@ -392,19 +436,9 @@ func NewAssembler() *Assembler {
 // part is set when the line appended a part to the in-progress assistant turn
 // (the per-event increment a live stream publishes — a copy, not mutated later).
 func (a *Assembler) Feed(raw []byte) (completed []core.Turn, part *core.TurnPart) {
-	// Parse the timestamp independently. A new or malformed timestamp format
-	// must not make us discard the event type/payload (especially turn_complete).
-	var wire struct {
-		Timestamp json.RawMessage `json:"timestamp"`
-		Type      string          `json:"type"`
-		Payload   json.RawMessage `json:"payload"`
-	}
-	if err := json.Unmarshal(raw, &wire); err != nil {
+	l, ok := a.decoder.decode(raw)
+	if !ok {
 		return nil, nil
-	}
-	l := line{Type: wire.Type, Payload: wire.Payload}
-	if len(wire.Timestamp) != 0 {
-		_ = json.Unmarshal(wire.Timestamp, &l.Timestamp)
 	}
 	switch l.Type {
 	case "event_msg":
