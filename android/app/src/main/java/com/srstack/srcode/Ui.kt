@@ -62,7 +62,9 @@ fun Activity.label(value: String, size: Float = 16f, tint: Int = ink, bold: Bool
     text = value
     textSize = size
     setTextColor(tint)
-    includeFontPadding = false
+    // Keep room for fallback glyphs (CJK, emoji) and scaled type.
+    includeFontPadding = true
+    setLineSpacing(0f, 1.16f)
     if (bold) typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
 }
 
@@ -129,7 +131,10 @@ fun Activity.input(prompt: String, multiline: Boolean = false) = EditText(this).
     setPadding(dp(14), dp(12), dp(14), dp(12))
     minHeight = dp(48)
     inputType = InputType.TYPE_CLASS_TEXT or if (multiline) InputType.TYPE_TEXT_FLAG_MULTI_LINE else 0
-    if (multiline) gravity = Gravity.TOP or Gravity.START else setSingleLine()
+    if (multiline) {
+        gravity = Gravity.TOP or Gravity.START
+        setLineSpacing(0f, 1.16f)
+    } else setSingleLine()
     setOnFocusChangeListener { _, focused -> background = round(paper, 14, if (focused) accent else edge) }
 }
 

@@ -26,8 +26,8 @@ android {
         applicationId = "com.srstack.srcode"
         minSdk = 26
         targetSdk = 35
-        versionCode = 12
-        versionName = "0.1.11"
+        versionCode = 15
+        versionName = "0.1.14"
         testInstrumentationRunner = "android.test.InstrumentationTestRunner"
     }
 
@@ -59,6 +59,9 @@ android {
         }
     }
 
+    // All four CommonMark modules ship the same BSD license.
+    packaging.resources.pickFirsts += "META-INF/LICENSE.txt"
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -70,5 +73,10 @@ android {
 }
 
 dependencies {
+    val commonmarkVersion = "0.33.0"
+    implementation("org.commonmark:commonmark:$commonmarkVersion")
+    implementation("org.commonmark:commonmark-ext-gfm-tables:$commonmarkVersion")
+    implementation("org.commonmark:commonmark-ext-gfm-strikethrough:$commonmarkVersion")
+    implementation("org.commonmark:commonmark-ext-task-list-items:$commonmarkVersion")
     testImplementation("junit:junit:4.13.2")
 }

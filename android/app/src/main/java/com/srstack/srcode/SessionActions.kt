@@ -32,8 +32,9 @@ internal fun MainActivity.sessionActions(
     }
 
     sheet("Session options") { dialog ->
-        addView(label(name, 16f, ink, true).apply { maxLines = 3 })
-        addView(label(item.cwd, 13f, muted).single())
+        addView(label(name, 16f, ink, true))
+        space(6)
+        addView(label(item.cwd, 14f, muted).apply { setTextIsSelectable(true) })
         space(12)
         fun LinearLayout.option(title: String, danger: Boolean = false, click: () -> Unit) {
             addView(action(title, false) { dialog.dismiss(); click() }.apply {

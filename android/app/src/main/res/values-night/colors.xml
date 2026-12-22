@@ -7,6 +7,7 @@
     <color name="muted">#A5B2CB</color>
     <color name="edge">#2C364B</color>
     <color name="accent">#96B6FF</color>
+    <color name="inline_code">#C4BCFF</color>
     <color name="soft">#24375D</color>
     <color name="green">#64DDB1</color>
     <color name="amber">#FFC371</color>

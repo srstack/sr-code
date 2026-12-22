@@ -40,4 +40,10 @@ class InboxTest {
         assertTrue(shouldSwipe(-50f, 14f, 10))
         assertTrue(shouldSwipe(50f, 14f, 10))
     }
+
+    @Test fun previewDropsMarkdownAndKeepsTheActualAnswer() {
+        val reply = TurnItem("assistant", "## **复核** [`file.go`](https://example.org)\n细节", emptyList())
+        assertEquals("复核 file.go", reply.snippet())
+        assertEquals("Code", reply.copy(content = "```sh\necho ok\n```").snippet())
+    }
 }

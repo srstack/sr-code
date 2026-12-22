@@ -24,4 +24,11 @@ class WorkspaceTest {
         assertEquals(296, listWidthDp(800))
         assertEquals(352, listWidthDp(1400))
     }
+
+    @Test fun composerLeavesSpaceForTheConversation() {
+        assertEquals(5, draftLines(800, 26))
+        assertEquals(2, draftLines(360, 30))
+        assertEquals(1, draftLines(240, 36))
+        assertEquals(1, draftLines(-20, 0))
+    }
 }

@@ -2,7 +2,6 @@ package com.srstack.srcode
 
 import android.app.Activity
 import android.app.Dialog
-import android.graphics.Typeface
 import android.text.InputType
 import android.view.View
 import android.widget.LinearLayout
@@ -23,7 +22,7 @@ fun Activity.review(item: PendingInteraction, backend: String, respond: (JSONObj
             it.kind == "allow_once" || it.kind == "reject_once"
         }
         if (ask && item.options.isEmpty() && questions != null && questions.length() > 0) {
-            input.optString("message").takeIf { it.isNotBlank() }?.let { addView(label(it)); space(12) }
+            input.optString("message").takeIf { it.isNotBlank() }?.let { addView(replyView(it)); space(14) }
             val fields = List(questions.length()) { questionField(this, questions.getJSONObject(it)) }
             addView(action("Submit answers") {
                 val answers = JSONObject()
@@ -51,15 +50,12 @@ fun Activity.review(item: PendingInteraction, backend: String, respond: (JSONObj
             val raw = input?.optJSONObject("input") ?: input
             val title = input?.optString("message").orEmpty().ifBlank { raw?.optString("question").orEmpty() }
                 .ifBlank { raw?.optJSONArray("questions")?.optJSONObject(0)?.optString("question").orEmpty() }
-            addView(label(title.ifBlank { "Choose an option" }, 17f, ink, true))
+            addView(richText(inlineText(title.ifBlank { "Choose an option" }), 17f, true))
         } else {
             addView(label(item.toolName, 16f, accent, true))
             space(10)
-            val detail = input?.toString(2) ?: item.toolInput
-            if (detail.isNotBlank()) addView(label(detail, 14f).apply {
-                typeface = Typeface.MONOSPACE
-                setTextIsSelectable(true)
-            })
+            val detail = input?.toString(2)?.replace("\\/", "/") ?: item.toolInput
+            if (detail.isNotBlank()) addView(codePanel(detail, if (input == null) "Input" else "json", wrapped = true))
         }
         space(12)
         val options = item.options.toMutableList()
@@ -94,8 +90,8 @@ private fun Activity.questionField(parent: LinearLayout, q: JSONObject): Questio
     val multi = q.optBoolean("multiSelect")
     val multipleLines = q.optBoolean("multiline")
     val selected = sortedSetOf<Int>()
-    val buttons = mutableListOf<TextView>()
-    val title = label(q.optString("question"), 17f, ink, true)
+    val buttons = mutableListOf<LinearLayout>()
+    val title = richText(inlineText(q.optString("question")), 17f, true)
     parent.addView(title)
     if (multi || q.optBoolean("optional")) {
         parent.addView(label(listOfNotNull(if (multi) "Select all that apply" else null,
@@ -111,14 +107,22 @@ private fun Activity.questionField(parent: LinearLayout, q: JSONObject): Questio
         buttons.forEachIndexed { i, view ->
             view.isSelected = i in selected
             view.background = ripple(if (view.isSelected) soft else paper, 12, if (view.isSelected) accent else edge)
-            view.setTextColor(if (view.isSelected) accent else ink)
+            (view.getChildAt(0) as TextView).setTextColor(if (view.isSelected) accent else ink)
         }
     }
     for (i in 0 until options.length()) {
         val opt = options.getJSONObject(i)
-        val text = listOf("label", "description", "preview").map { opt.optString(it) }.filter { it.isNotBlank() }
-        val button = label(text.joinToString("\n"), 15f).apply {
-            setPadding(dp(14), dp(14), dp(14), dp(14))
+        val button = vertical(14, 12).apply {
+            addView(richText(inlineText(opt.optString("label")), 16f, true, interactive = false))
+            for (key in listOf("description", "preview")) {
+                val text = opt.optString(key)
+                if (text.isBlank()) continue
+                space(5)
+                addView(richText(inlineText(text), 14f, interactive = false).apply {
+                    setTextColor(muted)
+                    setLineSpacing(0f, 1.24f)
+                })
+            }
             setOnClickListener {
                 val remove = i in selected
                 if (!multi) selected.clear()

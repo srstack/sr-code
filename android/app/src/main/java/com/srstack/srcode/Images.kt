@@ -181,6 +181,7 @@ abstract class ComposerActivity : Activity() {
     }
 
     internal fun setImages(images: List<PickedImage>) {
+        if (isDestroyed) return
         val revision = ++selection
         attachments = images
         attachmentRow.removeAllViews()

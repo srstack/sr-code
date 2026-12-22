@@ -45,6 +45,7 @@ internal class ChatPane(
     private var limit = 60
     private var following = true
     private var scrolling = false
+    private var jumpPending = false
     private var active = false
     private var generation = 0
     private var readStamp = ""
@@ -52,10 +53,42 @@ internal class ChatPane(
     private val refresh = Runnable { load() }
 
     val view: View = with(host) {
-        val root = vertical(12, 8)
+        val root = object : LinearLayout(host) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                // A keyboard resize must constrain the editor before LinearLayout
+                // assigns the rest of the height to the conversation.
+                val height = MeasureSpec.getSize(heightMeasureSpec) - paddingTop - paddingBottom
+                val reviewLines = if (height < dp(460)) 1 else 2
+                if (review.maxLines != reviewLines) review.maxLines = reviewLines
+                var available = height
+                if (attachmentRow.visibility == VISIBLE) available -= dp(84)
+                if (review.visibility == VISIBLE) available -= dp(48)
+                if (progress.visibility == VISIBLE) available -= progress.lineHeight
+                val lines = draftLines(available, input.lineHeight)
+                val cap = input.lineHeight * lines + input.compoundPaddingTop + input.compoundPaddingBottom + dp(4)
+                if (input.maxHeight != cap) input.maxHeight = cap
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+        }.apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            setBackgroundColor(paper)
+        }
         root.isFocusableInTouchMode = true
         heading = label(target.getString("title").orEmpty().ifBlank { sessionId.take(12) }, 17f, ink, true).single()
         subtitle = label("Connecting…", 13f, muted).single()
+        jump = label("", 14f, accent, true).apply {
+            gravity = Gravity.CENTER
+            minHeight = dp(44)
+            background = ripple(soft, 22)
+            setPadding(dp(12), 0, dp(12), 0)
+            visibility = View.GONE
+            setOnClickListener {
+                // Stop any fling before positioning the footer.
+                list.smoothScrollBy(0, 0)
+                bottom()
+            }
+        }
         root.addView(horizontal().apply {
             addView(iconAction(R.drawable.ic_back, "Back") { closeChat() }.apply {
                 background = ripple(Color.TRANSPARENT)
@@ -63,6 +96,7 @@ internal class ChatPane(
             space(4)
             stretch(vertical().apply { addView(heading); space(3); addView(subtitle) })
             space(8)
+            addView(jump)
             addView(iconAction(R.drawable.ic_more, "Session options") { options() }.apply {
                 background = ripple(Color.TRANSPARENT)
             }, dp(42), dp(44))
@@ -71,41 +105,34 @@ internal class ChatPane(
         root.addView(View(this).apply { setBackgroundColor(edge) }, MATCH, dp(1))
         earlier = action("Load earlier messages", false) { limit += 60; load() }
         earlier.visibility = View.GONE
-        jump = label(getString(R.string.latest_messages), 14f, accent, true).apply {
-            gravity = Gravity.CENTER
-            minHeight = dp(42)
-            background = ripple(soft, 22)
-            setPadding(dp(16), 0, dp(16), 0)
-            visibility = View.GONE
-            setOnClickListener { bottom() }
-        }
         list = ListView(this).apply {
             divider = null
             selector = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
             setPadding(0, dp(12), 0, dp(12))
             clipToPadding = false
+            isVerticalScrollBarEnabled = true
             addHeaderView(vertical().apply { addView(earlier) }, null, false)
+            // A tiny final row provides a stable target below even a multi-screen reply.
+            addFooterView(View(context).apply { minimumHeight = 1 }, null, true)
             adapter = messages
-            addOnLayoutChangeListener { _, _, t, _, b, _, oldTop, _, oldBottom ->
-                if (oldBottom > oldTop && b - t != oldBottom - oldTop && following) bottom()
+            addOnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
+                if (following && (r - l != oldR - oldL || b - t != oldB - oldT)) bottom()
+                else if (following && !jumpPending && !scrolling && nearBottom(this)) acknowledge()
             }
             setOnScrollListener(object : AbsListView.OnScrollListener {
                 override fun onScrollStateChanged(view: AbsListView, state: Int) {
                     scrolling = state != AbsListView.OnScrollListener.SCROLL_STATE_IDLE
+                    if (state == AbsListView.OnScrollListener.SCROLL_STATE_TOUCH_SCROLL) jumpPending = false
                     if (!scrolling) acknowledge()
                 }
                 override fun onScroll(view: AbsListView, first: Int, count: Int, total: Int) {
-                    if (scrolling) following = first + count >= total && nearBottom(view)
+                    if (scrolling && !jumpPending) following = nearBottom(view)
                     if (following) jump.visibility = View.GONE
-                    else if (jump.visibility != View.VISIBLE) {
-                        jump.setText(R.string.latest_messages)
-                        jump.visibility = View.VISIBLE
-                    }
+                    else if (jump.visibility != View.VISIBLE) showJump(false)
                 }
             })
         }
         root.stretch(list)
-        root.addView(jump, LinearLayout.LayoutParams(WRAP, WRAP).apply { gravity = Gravity.CENTER })
         review = action("", false) { pending?.let { showReview(it) } }.apply {
             visibility = View.GONE
             setTextColor(color(R.color.amber))
@@ -120,7 +147,7 @@ internal class ChatPane(
         root.addView(attachmentRow)
         send = iconAction(R.drawable.ic_up, "Send message", true) { sendMessage() }
         input = input("Message ${agentDisplayName(backend)}", true).apply {
-            maxLines = 5
+            isVerticalScrollBarEnabled = true
             setOnFocusChangeListener(null)
             background = null
             setPadding(dp(10), dp(12), dp(4), dp(12))
@@ -129,7 +156,7 @@ internal class ChatPane(
             onChange { onAttachmentChanged() }
         }
         composer = horizontal().apply {
-            background = round(paper, 24, edge)
+            background = round(color(R.color.canvas), 24, edge)
             setPadding(dp(6), dp(5), dp(6), dp(5))
             addView(pick)
             stretch(input)
@@ -170,25 +197,28 @@ internal class ChatPane(
         host.background(block, { if (!closed) success(it) }, { if (!closed) failure(it) })
     }
 
-    private fun nearBottom(view: AbsListView): Boolean = view.childCount == 0 ||
-        (view.lastVisiblePosition == view.count - 1 && view.getChildAt(view.childCount - 1).bottom <= view.height + host.dp(48))
+    private fun nearBottom(view: AbsListView): Boolean =
+        view.childCount > 0 && view.lastVisiblePosition == view.count - 1 &&
+            view.getChildAt(view.childCount - 1).bottom <= view.height - view.paddingBottom + 1
+
+    private fun showJump(hasNew: Boolean) {
+        jump.setText(if (hasNew) R.string.new_messages else R.string.latest_messages)
+        jump.contentDescription = if (hasNew) "New messages" else "Latest messages"
+        jump.visibility = View.VISIBLE
+    }
 
     private fun bottom() {
         following = true
         jump.visibility = View.GONE
+        if (jumpPending) return
+        jumpPending = true
         list.post {
-            if (closed || !following || list.count <= 1) return@post
-            // A single code reply may be taller than the entire display.
-            list.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
-                override fun onLayoutChange(v: View, l: Int, t: Int, r: Int, b: Int, ol: Int, ot: Int, or: Int, ob: Int) {
-                    list.removeOnLayoutChangeListener(this)
-                    if (closed || !following || list.childCount == 0 || list.lastVisiblePosition != list.count - 1) return
-                    val overflow = list.getChildAt(list.childCount - 1).bottom + list.paddingBottom - list.height
-                    if (overflow > 0) list.scrollListBy(overflow)
-                    acknowledge()
-                }
-            })
-            list.setSelection(list.count - 1)
+            if (closed || !jumpPending) return@post
+            jumpPending = false
+            if (!following || list.count <= 2 || list.height == 0) return@post
+            // Let ListView fill upwards from the footer. scrollListBy clamps the
+            // distance to a viewport, so it cannot finish a large reply in one call.
+            list.setSelectionFromTop(list.count - 1, list.height - list.paddingTop - list.paddingBottom - 1)
         }
     }
 
@@ -235,8 +265,7 @@ internal class ChatPane(
                 if (follow) bottom() else {
                     list.setSelectionFromTop((first + inserted).coerceAtLeast(0), offset - list.paddingTop)
                     if (next.turns.lastOrNull() != old.turns.lastOrNull()) {
-                        jump.setText(R.string.new_messages)
-                        jump.visibility = View.VISIBLE
+                        showJump(true)
                     }
                 }
             }
@@ -255,7 +284,7 @@ internal class ChatPane(
 
     private fun acknowledge() {
         val stamp = conversation.unreadAt
-        if (!active || !following || stamp.isEmpty() || stamp == readStamp || !nearBottom(list) || list.childCount == 0) return
+        if (!active || jumpPending || !following || stamp.isEmpty() || stamp == readStamp || !nearBottom(list) || list.childCount == 0) return
         readStamp = stamp
         background({ api.markRead(sessionId, stamp) }, { host.readReceipt(sessionId, stamp) }, { if (readStamp == stamp) readStamp = "" })
     }
@@ -330,6 +359,7 @@ internal class ChatPane(
         // Keep expansion through polling, row reuse and loading earlier turns.
         // A present key means the turn is expanded. Its set tracks open details.
         private val expanded = mutableMapOf<Int, MutableSet<Int>>()
+        private val unwrapped = mutableMapOf<Pair<Int, Int>, MutableSet<Int>>()
 
         override fun getCount() = conversation.turns.size
         override fun getItem(position: Int) = conversation.turns[position]
@@ -338,7 +368,7 @@ internal class ChatPane(
         override fun areAllItemsEnabled() = false
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View = with(host) {
             val turn = getItem(position)
-            val row = convertView as? LinearLayout ?: vertical(3, 9)
+            val row = convertView as? LinearLayout ?: vertical(6, 12)
             val index = conversation.total - count + position
             val open = expanded[index]
             val key = Triple(index, turn, open != null)
@@ -356,7 +386,10 @@ internal class ChatPane(
             val user = turn.role == "user"
             if (user) {
                 val (text, files) = splitUploads(turn.content.ifEmpty { turn.parts.joinToString("\n") { it.content } })
-                val bubble = message(text, Color.WHITE).apply {
+                val bubble = label(text, 16f, Color.WHITE).apply {
+                    setTextIsSelectable(true)
+                    includeFontPadding = true
+                    setLineSpacing(0f, 1.25f)
                     background = round(BLUE, 19)
                     setPadding(dp(16), dp(12), dp(16), dp(12))
                 }
@@ -399,7 +432,9 @@ internal class ChatPane(
                     rotation = if (open == null) -90f else 0f
                 }, dp(18), dp(18))
                 space(6)
-                stretch(label(activity.label, 13f, muted).single())
+                stretch(label(activity.label, 13f, muted).apply {
+                    setPadding(0, dp(8), 0, dp(8))
+                })
                 if (activity.failed > 0) {
                     space(8)
                     addView(label("${activity.failed} failed", 13f, color(R.color.danger), true))
@@ -411,7 +446,10 @@ internal class ChatPane(
                     notifyDataSetChanged()
                 }
             })
-            if (turn.content.isNotBlank()) { row.space(8); row.addView(message(turn.content)) }
+            if (turn.content.isNotBlank()) {
+                row.space(8)
+                row.addView(replyView(turn.content, unwrapped.getOrPut(index to -1) { mutableSetOf() }))
+            }
             for ((partIndex, part) in turn.parts.withIndex()) {
                 if (part.isActivity && open == null) continue
                 row.space(10)
@@ -419,28 +457,17 @@ internal class ChatPane(
                     row.addView(tool(part, partIndex in open) { show ->
                         if (show) open.add(partIndex) else open.remove(partIndex)
                     })
-                } else row.addView(message(part.content))
+                } else row.addView(replyView(part.content, unwrapped.getOrPut(index to partIndex) { mutableSetOf() }))
             }
             return row
         }
     }
 
-    private fun message(value: String, tint: Int? = null) = host.label("", 16f, tint ?: host.ink).apply {
-        text = if (tint == null) host.transcriptText(value) else value
-        setLineSpacing(host.dp(3).toFloat(), 1f)
-        setTextIsSelectable(true)
-    }
-
     private fun Activity.tool(part: TurnPart, initiallyOpen: Boolean, onToggle: (Boolean) -> Unit) = vertical(12, 12).apply {
-        background = round(paper, 14, edge)
+        background = round(color(R.color.canvas), 14, edge)
         val name = part.toolName.ifBlank { part.type.replaceFirstChar { it.uppercase() } }
         val content = listOf(part.content, part.toolDetail).filter { it.isNotBlank() }.distinct().joinToString("\n")
-        val detail = label("", 13f).apply {
-            setTextIsSelectable(true)
-            typeface = Typeface.MONOSPACE
-            visibility = View.GONE
-            setPadding(0, dp(10), 0, 0)
-        }
+        val detail = vertical().apply { visibility = View.GONE }
         val expandable = content.isNotEmpty() || part.toolCommand.isNotBlank()
         val arrow = icon(R.drawable.ic_down)
         addView(horizontal().apply {
@@ -450,16 +477,24 @@ internal class ChatPane(
             if (part.failed) addView(label("Failed", 13f, color(R.color.danger), true))
             if (expandable) addView(arrow, dp(18), dp(18))
         })
-        val command = part.toolCommand.takeIf { it.isNotBlank() }?.let {
-            space(7)
-            label(it, 13f, muted).apply { typeface = Typeface.MONOSPACE }.also { addView(it) }
-        }
         if (expandable) {
-            if (content.isNotEmpty()) addView(detail)
+            val command = part.toolCommand.takeIf { it.isNotBlank() }?.let {
+                space(7)
+                label(it, 13f, muted).single().apply { typeface = Typeface.MONOSPACE }.also { addView(it) }
+            }
+            addView(detail, MATCH, WRAP)
             fun show(expand: Boolean) {
-                command?.setSingleLine(!expand)
-                command?.ellipsize = if (expand) null else android.text.TextUtils.TruncateAt.END
-                if (expand && content.isNotEmpty() && detail.text.isEmpty()) detail.text = transcriptText(content, tool = true)
+                if (expand && detail.childCount == 0) {
+                    if (part.toolCommand.isNotBlank()) {
+                        detail.space(10)
+                        detail.addView(codePanel(part.toolCommand, "Shell"))
+                    }
+                    if (content.isNotEmpty()) {
+                        detail.space(10)
+                        detail.addView(if (part.type == "thinking") replyView(content) else codePanel(content, "Output"))
+                    }
+                }
+                command?.visibility = if (expand) View.GONE else View.VISIBLE
                 detail.visibility = if (expand) View.VISIBLE else View.GONE
                 arrow.rotation = if (expand) 180f else 0f
             }

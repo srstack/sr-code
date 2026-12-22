@@ -68,10 +68,20 @@ and **Unread**. All supported agents share the same
 [automation marker](../README.md#group-scheduled-runs). The parent and run
 must belong to the same agent. Kiro legacy transcripts remain read-only.
 
+Replies support headings, nested lists, task lists, quotes, reference links,
+emphasis, strikethrough and code blocks. Tables keep Markdown column
+alignment and wrap long labels so short numbers stay together. Swipe sideways
+inside a wide table or code block to see the remaining columns.
+Code wraps to fit by default. Tap **Unwrap** to view the original lines
+and scroll sideways. Tap **Wrap** to fit them to the screen again.
+The chat remembers wrapping for each reply block while the agent streams
+more text. The copy button on a code block copies just the source, including
+indentation. The one beside the agent name copies the full reply.
+
 Tap the activity summary above a reply to see the tool list. Tap a tool to
-inspect its output or recorded changes. Scroll back to read earlier messages
-without following every new reply. Tap **Latest messages** or **New messages**
-to return to the bottom.
+inspect its output or recorded changes. Scroll up to pause automatic scrolling.
+Tap **↓ Latest** in the chat header to jump to the end of the last reply.
+The button reads **↓ New** when more text arrives while you read.
 
 The photo button accepts PNG, JPEG, WebP and GIF images. Select several at
 once or open the picker again to append more. Tap a thumbnail to preview or
@@ -82,6 +92,21 @@ Sent photos appear in the chat. Tap a thumbnail for a larger preview.
 Use **Session options → Open session in browser** for the terminal and
 other web features. The browser uses its own login. The app polls while
 the conversation is open and does not provide background notifications.
+
+### Reading and text size
+
+The app follows the device font size. On a narrow display, swipe across the
+filter row to reach more filters. On an unfolded phone, the conversation and
+session list share the window. The space available above the keyboard limits
+the height of a multiline draft. Scroll inside the field to see a longer draft.
+
+The Android client parses Markdown locally with commonmark-java **0.33.0**
+and its GFM tables, GFM strikethrough and task list extensions. Android views
+draw the result. HTML is inert, remote images in Markdown are represented
+by their labels, and only HTTP or HTTPS links open in a browser. Uploaded
+photos use the authenticated attachment API. See the
+[commonmark-java license](licenses/commonmark-java.txt), also packaged in
+the APK as `META-INF/LICENSE.txt`.
 
 ## Screenshots
 
@@ -129,6 +154,17 @@ Install the debug APK on a connected device with USB debugging enabled.
 ```sh
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
+
+### Check scrolling on a device
+
+1. Open a chat with a reply that contains several screens of code followed by
+   a final paragraph. The last paragraph should be visible when the chat opens.
+2. Scroll up, tap **Unwrap** on a code block and wait for the agent to append
+   text. Check that the same lines remain visible and **↓ New** appears.
+3. Tap **↓ New** once. Check that the final paragraph is visible above the
+   composer and the jump button disappears.
+4. Resize the chat or unfold the device. Scroll up and tap **↓ Latest**.
+   The last line should still be visible, including with the keyboard open.
 
 ### Signed release APK
 
@@ -180,10 +216,11 @@ for trusted local networks; HTTPS is recommended for remote access.
 - `SessionGroups.kt` — workspace labels, filtering and grouping
 - `Workspace.kt` — adaptive session list and conversation layout
 - `ChatPane.kt` — transcript, messages and read receipts
+- `TranscriptBlocks.kt` and `TranscriptText.kt` — parsing and native reply rendering
 - `Interactions.kt` — question forms and permission responses
 - `NewSessionActivity.kt` — new-session picker and prompt
 - `ApiClient.kt` — SR Code HTTP API and JSON mapping
 - `ServerStore.kt` — per-server settings and cookies
-- `FormattingTest.kt`, `MobileTest.kt`, `SessionGroupsTest.kt` and `WorkspaceTest.kt` — local JVM unit tests
+- `FormattingTest.kt`, `MobileTest.kt`, `SessionGroupsTest.kt`, `TranscriptBlocksTest.kt` and `WorkspaceTest.kt` — local JVM unit tests
 
 The app uses package ID `com.srstack.srcode`, requires SDK 26 and targets SDK 35.

@@ -9,6 +9,11 @@ import android.widget.LinearLayout
 // Use the app's window after insets. The same unfolded display can host a
 // narrow single-pane window in split-screen mode.
 internal const val TWO_PANE_DP = 600
+
+// Reserve most of the window for the conversation, even at large font scales.
+internal fun draftLines(available: Int, lineHeight: Int): Int =
+    (available / lineHeight.coerceAtLeast(1) / 5).coerceIn(1, 5)
+
 internal fun listWidthDp(width: Int): Int =
     if (width < TWO_PANE_DP) 0 else (width * 37 / 100).coerceIn(248, 352)
 
