@@ -79,7 +79,7 @@ class NewSessionActivity : ComposerActivity() {
         }
         root.stretch(content)
         root.addOnLayoutChangeListener { _, left, _, right, _, _, _, _, _ ->
-            val wide = right - left >= dp(TWO_PANE_DP)
+            val wide = right - left - root.paddingLeft - root.paddingRight >= dp(TWO_PANE_DP)
             val direction = if (wide) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
             if (content.orientation != direction) {
                 content.orientation = direction
@@ -137,16 +137,19 @@ class NewSessionActivity : ComposerActivity() {
         settings.addView(horizontal().apply {
             background = ripple(paper, 14, edge)
             setPadding(dp(15), dp(13), dp(14), dp(13))
-            addView(label(title, 14f, muted), dp(92), WRAP)
             if (agent) {
-                addView(agentIcon(backend), dp(30), dp(30))
-                space(6)
+                addView(agentIcon(backend), dp(34), dp(34))
+                space(12)
             }
-            stretch(label(value, 15f, ink, true).apply {
-                if (title == "Workspace") {
-                    maxLines = 1
-                    ellipsize = android.text.TextUtils.TruncateAt.START
-                }
+            stretch(vertical().apply {
+                addView(label(title, 13f, muted))
+                space(3)
+                addView(label(value, 16f, ink, true).apply {
+                    if (title == "Workspace") {
+                        single()
+                        ellipsize = android.text.TextUtils.TruncateAt.START
+                    }
+                })
             })
             space(6)
             addView(icon(R.drawable.ic_next), dp(17), dp(17))

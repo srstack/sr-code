@@ -156,10 +156,11 @@ class MainActivity : ComposerActivity() {
         }
         create = iconAction(R.drawable.ic_compose, "New session", true) { newSession() }
         create.available(false)
+        val logo = icon(R.drawable.sr_mark, null)
         val toolbar = horizontal().apply {
             setPadding(dp(14), dp(8), dp(12), dp(4))
             stretch(horizontal().apply {
-                addView(icon(R.drawable.sr_mark, null), dp(32), dp(32))
+                addView(logo, dp(32), dp(32))
                 space(8)
                 stretch(vertical().apply {
                     addView(label("Chats", 20f, ink, true).single())
@@ -180,6 +181,9 @@ class MainActivity : ComposerActivity() {
             space(4)
             addView(create, dp(44), dp(44))
         }
+        toolbar.addOnLayoutChangeListener { _, l, _, r, _, _, _, _, _ ->
+            logo.visibility = if (r - l < dp(310)) View.GONE else View.VISIBLE
+        }
         root.addView(toolbar)
         query = searchBox("Search chats or folders") {
             filteredCollapsed.clear()
@@ -198,7 +202,11 @@ class MainActivity : ComposerActivity() {
         }
         root.addView(search)
         tabs = horizontal().apply { setPadding(dp(5), dp(2), dp(5), dp(6)) }
-        root.addView(tabs)
+        root.addView(HorizontalScrollView(this).apply {
+            isFillViewport = true
+            isHorizontalScrollBarEnabled = false
+            addView(tabs, WRAP, WRAP)
+        })
         status = label("", 14f, muted).apply {
             gravity = Gravity.CENTER
             setPadding(0, dp(14), 0, dp(10))
@@ -485,19 +493,17 @@ class MainActivity : ComposerActivity() {
                 item == SessionFilter.Running -> color(R.color.green)
                 else -> muted
             }
-            tabs.stretch(vertical(0, 3).apply {
+            tabs.addView(vertical(5, 3).apply {
                 isSelected = selected
                 gravity = Gravity.CENTER
                 minimumHeight = dp(46)
                 background = ripple(if (selected) soft else Color.TRANSPARENT, 14)
                 addView(label(count.toString(), 16f, tint, true).apply { gravity = Gravity.CENTER })
                 space(2)
-                addView(label(item.name, 12f, tint, selected).apply {
-                    setPadding(dp(2), 0, dp(2), 0)
-                    gravity = Gravity.CENTER
-                    maxLines = 1
-                    setAutoSizeTextTypeUniformWithConfiguration(10, 12, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
-                }, MATCH, dp(18))
+                addView(label(item.name, 13f, tint, selected).single(), WRAP, WRAP)
+                if (selected) addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
+                    view.requestRectangleOnScreen(android.graphics.Rect(0, 0, view.width, view.height), true)
+                }
                 setOnClickListener {
                     if (filter != item) {
                         filteredCollapsed.clear()
@@ -506,7 +512,7 @@ class MainActivity : ComposerActivity() {
                     filter = item
                     applyFilter()
                 }
-            })
+            }, LinearLayout.LayoutParams(WRAP, WRAP, 1f))
         }
         updateRows()
     }

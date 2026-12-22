@@ -43,7 +43,9 @@ internal fun TurnItem.snippet(): String {
     val (body, files) = splitUploads(content.ifBlank { parts.lastOrNull { it.type == "text" && !it.isActivity }?.content.orEmpty() })
     val text = body.lineSequence().map { it.trim() }.firstOrNull { it.isNotBlank() }?.take(140)
         ?: if (files.isNotEmpty()) "Attachment" else return ""
-    return if (role == "user") "You · $text" else text
+    if (role == "user") return "You · $text"
+    if (text.startsWith("```") || text.startsWith("~~~")) return "Code"
+    return inlineText(text.removePrefix("> ").replaceFirst(Regex("^#{1,6} +"), "")).plain()
 }
 
 internal fun shouldSwipe(dx: Float, dy: Float, slop: Int) = abs(dx) > slop && abs(dx) > 1.5f * abs(dy)

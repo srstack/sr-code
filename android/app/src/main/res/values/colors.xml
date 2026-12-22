@@ -9,6 +9,7 @@
     <color name="muted">#596881</color>
     <color name="edge">#E0E6F1</color>
     <color name="accent">#2856D7</color>
+    <color name="inline_code">#4940A7</color>
     <color name="soft">#E6EEFF</color>
     <color name="green">#077759</color>
     <color name="amber">#9D5400</color>
