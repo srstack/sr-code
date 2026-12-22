@@ -68,6 +68,57 @@ func TestReadSessionMetaSubagent(t *testing.T) {
 	}
 }
 
+func TestSubagentInheritedHistory(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rollout.jsonl")
+	raw := `{"type":"session_meta","payload":{"id":"child","session_id":"root","cwd":"/worktree","thread_source":"subagent","parent_thread_id":"parent","agent_nickname":"Ada","subagent_history_start_ordinal":5}}
+{"type":"session_meta","payload":{"id":"parent","thread_source":"subagent","parent_thread_id":"root","agent_nickname":"Bob","subagent_history_start_ordinal":3}}
+{"type":"session_meta","payload":{"id":"root","cwd":"/project","source":"vscode"}}
+{"type":"event_msg","payload":{"type":"user_message","message":"parent prompt"}}
+{"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"parent-tool","arguments":"{}"}}
+{"type":"event_msg","payload":{"type":"user_message","message":"child task"}}
+{"type":"event_msg","payload":{"type":"agent_message","message":"done"}}
+`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	meta, err := ReadSessionMeta(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !meta.IsSubagent || meta.ID != "child" || meta.ParentID != "parent" || meta.AgentName != "Ada" || meta.Cwd != "/worktree" || meta.Prompt != "child task" {
+		t.Errorf("child metadata = %+v", meta)
+	}
+	turns, total, err := ReadTurns(path, 0)
+	if err != nil || total != 2 || len(turns) != 2 || turns[0].Content != "child task" || len(turns[1].Parts) != 1 || turns[1].Parts[0].Content != "done" {
+		t.Fatalf("child transcript = %+v, total=%d, err=%v", turns, total, err)
+	}
+}
+
+func TestInheritedHeaderWithoutOrdinal(t *testing.T) {
+	for _, tc := range []struct {
+		name, owner, inherited string
+		subagent               bool
+	}{
+		{"child", `"thread_source":"subagent","parent_thread_id":"parent"`, `"source":"vscode"`, true},
+		{"fork", `"source":"vscode","forked_from_id":"parent"`, `"thread_source":"subagent","parent_thread_id":"root"`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "rollout.jsonl")
+			raw := `{"type":"session_meta","payload":{"id":"owner",` + tc.owner + `}}
+{"type":"session_meta","payload":{"id":"parent",` + tc.inherited + `}}
+{"type":"event_msg","payload":{"type":"user_message","message":"keep me"}}
+`
+			if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			meta, err := ReadSessionMeta(path)
+			if err != nil || meta.ID != "owner" || meta.IsSubagent != tc.subagent || meta.Prompt != "keep me" {
+				t.Fatalf("metadata = %+v, err=%v", meta, err)
+			}
+		})
+	}
+}
+
 func TestReadTurns_ToolSession(t *testing.T) {
 	turns, total, err := ReadTurns(toolFixture, 0)
 	if err != nil {
