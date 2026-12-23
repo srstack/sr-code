@@ -18,7 +18,7 @@ fun agentDisplayName(name: String): String = when (name) {
     "agy" -> "Antigravity"
     "claude" -> "Claude Code"
     "codex" -> "Codex"
-    "dsh" -> "DeepSeek Harness"
+    "dsh" -> "DeepSeek"
     "kimi" -> "Kimi Code"
     "kiro", "kiro-legacy" -> "Kiro"
     "opencode", "opencode2" -> "OpenCode"

@@ -1,14 +1,14 @@
 <resources>
     <style name="Surface" parent="android:Theme.Material.NoActionBar"/>
-    <color name="canvas">#10141E</color>
+    <color name="canvas">#101218</color>
     <color name="nav">#10141E</color>
-    <color name="paper">#1A2030</color>
-    <color name="ink">#F1F5FF</color>
-    <color name="muted">#A5B2CB</color>
-    <color name="edge">#2C364B</color>
-    <color name="accent">#96B6FF</color>
+    <color name="paper">#1A1E27</color>
+    <color name="ink">#EFF2FA</color>
+    <color name="muted">#ACB6C7</color>
+    <color name="edge">#2C3341</color>
+    <color name="accent">#99B9FF</color>
     <color name="inline_code">#C4BCFF</color>
-    <color name="soft">#24375D</color>
+    <color name="soft">#20365C</color>
     <color name="green">#64DDB1</color>
     <color name="amber">#FFC371</color>
     <color name="danger">#FF8898</color>

@@ -8,6 +8,8 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.LinearLayout
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -50,6 +52,51 @@ internal fun TurnItem.snippet(): String {
 
 internal fun shouldSwipe(dx: Float, dy: Float, slop: Int) = abs(dx) > slop && abs(dx) > 1.5f * abs(dy)
 
+// Keep the scroller and its buttons alive across polls, including at large font scales.
+@SuppressLint("ViewConstructor")
+internal class InboxFilters(private val host: Activity, select: (SessionFilter) -> Unit) : HorizontalScrollView(host) {
+    private val row = host.horizontal()
+    private val buttons = SessionFilter.entries.filterNot { it == SessionFilter.Archived }.associateWith { filter ->
+        host.label("", 13f, host.muted, true).apply {
+            gravity = Gravity.CENTER
+            minHeight = host.dp(40)
+            setPadding(host.dp(9), 0, host.dp(9), 0)
+            setOnClickListener { select(filter) }
+            row.addView(this, LinearLayout.LayoutParams(WRAP, WRAP, 1f).apply { marginEnd = host.dp(4) })
+        }
+    }
+    private var selected: SessionFilter? = null
+    init {
+        isFillViewport = true
+        isHorizontalScrollBarEnabled = false
+        row.setPadding(host.dp(10), host.dp(6), host.dp(6), host.dp(12))
+        addView(row, WRAP, WRAP)
+    }
+
+    fun bind(active: SessionFilter, sessions: List<SessionItem>) = with(host) {
+        for ((filter, button) in buttons) {
+            val count = sessions.count { it.matches(filter, "") }
+            val caption = if (count == 0) filter.name else "${filter.name} $count"
+            if (button.text != caption) button.text = caption
+            val chosen = active == filter
+            if (selected == null || button.isSelected != chosen) {
+                button.isSelected = chosen
+                button.setTextColor(if (chosen) paper else muted)
+                button.background = ripple(if (chosen) ink else paper, 20)
+            }
+        }
+        if (selected != active) {
+            selected = active
+            val button = buttons[active] ?: return@with
+            post {
+                val inset = dp(12)
+                if (button.left < scrollX + inset) scrollTo(button.left - inset, 0)
+                else if (button.right > scrollX + width - inset) scrollTo(button.right - width + inset, 0)
+            }
+        }
+    }
+}
+
 // Only reveal a button. A gesture never sends a mutation or deletes a session.
 @SuppressLint("ViewConstructor")
 internal class InboxRow(private val host: Activity) : FrameLayout(host) {
@@ -62,6 +109,7 @@ internal class InboxRow(private val host: Activity) : FrameLayout(host) {
         visibility = INVISIBLE
     }
     private val front = host.horizontal()
+    private val line = host.dividerLine()
     private val avatar = FrameLayout(host)
     private val mark = View(host)
     private val subject = host.label("", 16f, host.ink, true).apply {
@@ -93,11 +141,15 @@ internal class InboxRow(private val host: Activity) : FrameLayout(host) {
     init {
         addView(action, LayoutParams(widthPx, MATCH, Gravity.END))
         addView(front, MATCH, WRAP)
+        addView(line, LayoutParams(MATCH, 1, Gravity.BOTTOM).apply {
+            marginStart = host.dp(64)
+            marginEnd = host.dp(14)
+        })
         with(host) {
             front.apply {
                 minimumHeight = dp(74)
                 setPadding(dp(12), dp(6), dp(2), dp(6))
-                addView(avatar, dp(44), dp(44))
+                addView(avatar, dp(38), dp(38))
                 space(10)
                 stretch(vertical().apply {
                     addView(subject)
@@ -117,12 +169,14 @@ internal class InboxRow(private val host: Activity) : FrameLayout(host) {
         }
     }
 
-    fun bind(row: SessionRow.Chat, selected: Boolean, draft: String, snippet: String, options: () -> Unit,
+    fun bind(row: SessionRow.Chat, selected: Boolean, draft: String, snippet: String, last: Boolean, options: () -> Unit,
              archive: () -> Unit, toggleRuns: () -> Unit, toggleChildren: () -> Unit) = with(host) {
         val item = row.session
         subagent = item.subagent
         if (tag != item.id || subagent) close()
-        front.setPaddingRelative(dp(12 + 18 * row.depth.coerceAtMost(3)), dp(6), dp(2), dp(6))
+        setPadding(0, 0, 0, if (last) dp(12) else 0)
+        line.visibility = if (last || selected) GONE else VISIBLE
+        front.setPaddingRelative(dp(14 + 14 * row.depth.coerceAtMost(3)), dp(8), dp(2), dp(8))
         more.visibility = if (subagent) GONE else VISIBLE
         automationToggle.visibility = if (row.runCount > 0) VISIBLE else GONE
         if (row.runCount > 0) {
@@ -140,13 +194,13 @@ internal class InboxRow(private val host: Activity) : FrameLayout(host) {
         }
         tag = item.id
         isActivated = selected
-        front.background = ripple(if (selected) soft else paper, 0)
+        front.background = groupSurface(if (selected) soft else paper, top = false, bottom = last)
         if (agent != item.backend) {
             agent = item.backend
             avatar.removeAllViews()
             avatar.addView(agentIcon(item.backend).apply {
-                background = round(Color.WHITE, 22, edge)
-                setPadding(dp(8), dp(8), dp(8), dp(8))
+                background = round(Color.WHITE, 12, edge)
+                setPadding(dp(6), dp(6), dp(6), dp(6))
             }, MATCH, MATCH)
             avatar.addView(mark, LayoutParams(dp(14), dp(14), Gravity.END or Gravity.BOTTOM))
         }
@@ -160,8 +214,8 @@ internal class InboxRow(private val host: Activity) : FrameLayout(host) {
         mark.background = round(tint, 7, paper)
         subject.text = sessionTitle(item)
         time.text = chatTime(item.activityAt)
-        time.setTextColor(tint)
-        val name = if (item.backend == "dsh") "DeepSeek" else agentDisplayName(item.backend)
+        time.setTextColor(muted)
+        val name = agentDisplayName(item.backend)
         preview.text = when {
             draft.isNotEmpty() -> draft
             subagent -> "Subagent · $name"
@@ -170,7 +224,7 @@ internal class InboxRow(private val host: Activity) : FrameLayout(host) {
             item.running -> "Running · $name"
             item.unread -> "Unread · $name"
             snippet.isNotBlank() -> snippet
-            else -> listOf(name, item.model.ifBlank { item.stateLabel }).joinToString(" · ")
+            else -> if (item.model.isBlank()) name else "$name · ${item.model}"
         }
         preview.setTextColor(if (draft.isNotEmpty()) color(R.color.amber) else tint)
         more.contentDescription = "Session options for ${subject.text}, ${item.stateLabel}"

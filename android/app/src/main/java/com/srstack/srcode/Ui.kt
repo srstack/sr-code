@@ -19,7 +19,7 @@ import android.widget.*
 
 const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
 const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
-const val BLUE = 0xff2856d7.toInt()
+const val BLUE = 0xff2458d5.toInt()
 
 fun Activity.dp(value: Int) = (value * resources.displayMetrics.density + .5f).toInt()
 fun Activity.color(id: Int) = getColor(id)
@@ -36,6 +36,18 @@ fun Activity.round(fill: Int, radius: Int = 14, border: Int? = null) = GradientD
 }
 fun Activity.ripple(fill: Int, radius: Int = 14, border: Int? = null) =
     RippleDrawable(ColorStateList.valueOf(0x252f70ff), round(fill, radius, border), round(Color.WHITE, radius))
+
+fun Activity.groupSurface(fill: Int, top: Boolean, bottom: Boolean): RippleDrawable {
+    val start = if (top) dp(18).toFloat() else 0f
+    val end = if (bottom) dp(18).toFloat() else 0f
+    val shape = GradientDrawable().apply {
+        cornerRadii = floatArrayOf(start, start, start, start, end, end, end, end)
+        setColor(fill)
+    }
+    return RippleDrawable(ColorStateList.valueOf(0x252f70ff), shape, null)
+}
+
+fun Activity.dividerLine() = View(this).apply { setBackgroundColor(edge) }
 
 fun Activity.vertical(x: Int = 0, y: Int = 0) = LinearLayout(this).apply {
     orientation = LinearLayout.VERTICAL
@@ -108,6 +120,12 @@ fun Activity.iconAction(res: Int, title: String, primary: Boolean = false, click
         setOnClickListener { click() }
     }
 
+fun Activity.toolbarButton(res: Int, title: String, click: () -> Unit) =
+    iconAction(res, title, click = click).apply {
+        tooltipText = title
+        background = ripple(Color.TRANSPARENT, 22)
+    }
+
 fun Activity.action(text: String, primary: Boolean = true, click: () -> Unit) =
     label(text, 15f, if (primary) Color.WHITE else accent, true).apply {
         gravity = Gravity.CENTER
@@ -164,12 +182,12 @@ fun Activity.showScreen(content: View) {
 fun Activity.sheet(title: String, build: LinearLayout.(Dialog) -> Unit): Dialog {
     val dialog = Dialog(this)
     dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
-    val body = vertical(22, 20).apply {
+    val body = vertical(20, 16).apply {
         background = round(paper, 24)
         isFocusableInTouchMode = true
         addView(horizontal().apply {
             stretch(label(title, 21f, ink, true))
-            addView(iconAction(R.drawable.ic_close, "Close") { dialog.dismiss() })
+            addView(toolbarButton(R.drawable.ic_close, "Close") { dialog.dismiss() })
         })
         space(16)
         build(dialog)
