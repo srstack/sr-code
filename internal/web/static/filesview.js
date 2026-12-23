@@ -10,7 +10,7 @@
 import { esc } from './state.js';
 import { copyText } from './render.js';
 import { highlightFileLines } from './files-highlight.js';
-import { readingPosition, restoreReadingPosition } from './conversation.js';
+import { readingPosition, restoreReadingPosition, reviewRefs } from './conversation.js';
 
 // One live panel at a time. showDetail re-mounts on every navigation and
 // replaces `view` wholesale; async level fetches check the active view so a
@@ -78,7 +78,7 @@ function iconFor(entry) {
 
 // setupFilesPanel mounts the panel into the detail view's #files-panel aside
 // and reveals the persistent header toggle. Called once per showDetail mount.
-export function setupFilesPanel(id, cwd) {
+export function setupFilesPanel(id, cwd, appendQuote) {
   const panel = document.getElementById('files-panel');
   const toggle = document.getElementById('files-toggle');
   if (!panel) return;
@@ -129,6 +129,10 @@ export function setupFilesPanel(id, cwd) {
             <button type="button" class="files-textbtn files-copy" title="Copy displayed text" disabled>Copy text</button>
           </div>
         </div>
+        <div class="files-review" hidden>
+          <span>Select changed lines</span>
+          <button type="button" disabled>Add to draft</button>
+        </div>
         <div class="files-preview-body" tabindex="0" role="region" aria-label="File contents"></div>
         <div class="files-preview-footer">
           <span class="files-preview-lines"></span>
@@ -167,6 +171,7 @@ export function setupFilesPanel(id, cwd) {
     previewPath: panel.querySelector('.files-preview-path'),
     previewSize: panel.querySelector('.files-preview-size'),
     previewLines: panel.querySelector('.files-preview-lines'),
+    review: panel.querySelector('.files-review'),
     previewBody: panel.querySelector('.files-preview-body'),
     previewNote: panel.querySelector('.files-preview-note'),
     wrapBtn: panel.querySelector('.files-wrap'),
@@ -183,6 +188,28 @@ export function setupFilesPanel(id, cwd) {
   };
 
   const mounted = view;
+  const add = mounted.review.querySelector('button');
+  mounted.previewBody.addEventListener('click', event => {
+    const line = event.target.closest('.files-pick');
+    if (!line || mounted !== view) return;
+    line.setAttribute('aria-pressed', String(line.getAttribute('aria-pressed') !== 'true'));
+    const count = mounted.previewBody.querySelectorAll('.files-pick[aria-pressed="true"]').length;
+    add.disabled = !count;
+    add.textContent = count ? 'Add to draft (' + count + ')' : 'Add to draft';
+  });
+  add.onclick = () => {
+    if (mounted !== view) return;
+    const selected = mounted.previewBody.querySelectorAll('.files-pick[aria-pressed="true"]');
+    const lines = Array.from(selected, button => button.dataset.ref + '  ' + button.nextElementSibling.textContent);
+    if (!lines.length) return;
+    const label = mounted.mode === 'recorded' ? 'recorded patch' : 'diff vs HEAD';
+    appendQuote(mounted.returnPath + ' (' + label + ')\n' + lines.join('\n'), () => {
+      selected.forEach(button => button.setAttribute('aria-pressed', 'false'));
+      add.disabled = true;
+      add.textContent = 'Add to draft';
+      returnToDraft(mounted);
+    });
+  };
   mounted.chatCol.addEventListener('review-file', e => {
     if (view !== mounted) return;
     setOpen(true);
@@ -552,6 +579,11 @@ function wireResizer(v) {
 
 function paintFileContents(v, diff = false) {
   const chunks = v.previewText.split(/(\r\n|\n|\r)/);
+  const refs = diff && v.chatCol.querySelector('.session-dock #prompt:not(:disabled):not([readonly])')
+    ? (v.mode === 'recorded' ? v.patches.flatMap(patch => [...reviewRefs(patch), '']) : reviewRefs(v.previewText))
+    : [];
+  v.review.hidden = !refs.some(Boolean);
+  v.previewBody.classList.toggle('has-review', !v.review.hidden);
   const highlighted = diff ? null : highlightFileLines(v.previewText, v.returnPath);
   const lines = [];
   for (let i = 0; i < chunks.length; i += 2) {
@@ -567,7 +599,11 @@ function paintFileContents(v, diff = false) {
       else if (line.startsWith('-')) kind = ' files-diff-remove';
     }
     const html = highlighted?.[i / 2] ?? esc(line);
-    lines.push(`<span class="files-source-line${kind}" data-line="${lines.length + 1}"><span class="files-line-no" aria-hidden="true"></span><span class="files-line-text">${html}</span></span>${eol}`);
+    const ref = refs[lines.length];
+    const gutter = ref
+      ? `<button class="files-pick" type="button" aria-pressed="false" aria-label="Select ${ref}, row ${lines.length + 1}" title="${ref}" data-ref="${ref}"></button>`
+      : '<span class="files-line-no" aria-hidden="true"></span>';
+    lines.push(`<span class="files-source-line${kind}" data-line="${lines.length + 1}">${gutter}<span class="files-line-text">${html}</span></span>${eol}`);
   }
   if (!lines.length) showPreviewMessage(v, 'This file is empty.');
   else v.previewBody.innerHTML = `<pre class="files-source">${lines.join('')}</pre>`;
@@ -639,6 +675,10 @@ async function loadFileView(v, mode) {
   for (const button of v.modes.querySelectorAll('.files-mode')) {
     button.setAttribute('aria-pressed', String(button.dataset.mode === mode));
   }
+  v.review.hidden = true;
+  const add = v.review.querySelector('button');
+  add.disabled = true;
+  add.textContent = 'Add to draft';
   v.previewBody.classList.toggle('files-diff', diff);
   applyWrap(v);
   v.previewSize.textContent = '';
@@ -709,11 +749,13 @@ export function fileQuote(range) {
   const ref = v.mode === 'source' ? v.returnPath + ':' + lines : v.returnPath + ' (' + label + ', lines ' + lines + ')';
   return {
     text: ref + '\n' + range.toString(),
-    onQuote() {
-      if (compactPanel(v.panel)) setOpen(false);
-      else if (v.maximized) maximizePreview(v, false);
-    },
+    onQuote() { returnToDraft(v); },
   };
+}
+
+function returnToDraft(v) {
+  if (compactPanel(v.panel)) setOpen(false);
+  else if (v.maximized) maximizePreview(v, false);
 }
 
 function closePreview() {

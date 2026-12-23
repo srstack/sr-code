@@ -179,7 +179,7 @@ fun Activity.showScreen(content: View) {
     setContentView(content)
 }
 
-fun Activity.sheet(title: String, build: LinearLayout.(Dialog) -> Unit): Dialog {
+fun Activity.sheet(title: String, scroll: Boolean = true, build: LinearLayout.(Dialog) -> Unit): Dialog {
     val dialog = Dialog(this)
     dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
     val body = vertical(20, 16).apply {
@@ -192,7 +192,7 @@ fun Activity.sheet(title: String, build: LinearLayout.(Dialog) -> Unit): Dialog 
         space(16)
         build(dialog)
     }
-    dialog.setContentView(ScrollView(this).apply { addView(body) })
+    dialog.setContentView(if (scroll) ScrollView(this).apply { addView(body) } else body)
     dialog.window?.apply {
         setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
         setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)

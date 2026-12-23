@@ -50,6 +50,21 @@ internal fun TurnItem.snippet(): String {
     return inlineText(text.removePrefix("> ").replaceFirst(Regex("^#{1,6} +"), "")).plain()
 }
 
+// Keep a single secondary line. The icon already identifies the agent.
+internal fun SessionItem.previewLabel(draft: String, snippet: String, time: String): String {
+    if (draft.isNotEmpty() && !review) return draft
+    val detail = when {
+        review -> "Review needed"
+        running -> "Running"
+        unread -> "Unread"
+        subagent -> "Subagent"
+        automation -> "Automation"
+        snippet.isNotBlank() -> return snippet
+        else -> agentDisplayName(backend)
+    }
+    return if (time.isEmpty()) detail else "$detail  ·  $time"
+}
+
 internal fun shouldSwipe(dx: Float, dy: Float, slop: Int) = abs(dx) > slop && abs(dx) > 1.5f * abs(dy)
 
 // Keep the scroller and its buttons alive across polls, including at large font scales.
@@ -57,10 +72,10 @@ internal fun shouldSwipe(dx: Float, dy: Float, slop: Int) = abs(dx) > slop && ab
 internal class InboxFilters(private val host: Activity, select: (SessionFilter) -> Unit) : HorizontalScrollView(host) {
     private val row = host.horizontal()
     private val buttons = SessionFilter.entries.filterNot { it == SessionFilter.Archived }.associateWith { filter ->
-        host.label("", 13f, host.muted, true).apply {
+        host.label("", 14f, host.muted, true).apply {
             gravity = Gravity.CENTER
-            minHeight = host.dp(40)
-            setPadding(host.dp(9), 0, host.dp(9), 0)
+            minHeight = host.dp(44)
+            setPadding(host.dp(11), 0, host.dp(11), 0)
             setOnClickListener { select(filter) }
             row.addView(this, LinearLayout.LayoutParams(WRAP, WRAP, 1f).apply { marginEnd = host.dp(4) })
         }
@@ -69,20 +84,20 @@ internal class InboxFilters(private val host: Activity, select: (SessionFilter) 
     init {
         isFillViewport = true
         isHorizontalScrollBarEnabled = false
-        row.setPadding(host.dp(10), host.dp(6), host.dp(6), host.dp(12))
+        row.setPadding(host.dp(12), host.dp(8), host.dp(8), host.dp(16))
         addView(row, WRAP, WRAP)
     }
 
     fun bind(active: SessionFilter, sessions: List<SessionItem>) = with(host) {
         for ((filter, button) in buttons) {
             val count = sessions.count { it.matches(filter, "") }
-            val caption = if (count == 0) filter.name else "${filter.name} $count"
+            val caption = if (count == 0 || filter == SessionFilter.All) filter.name else "${filter.name} $count"
             if (button.text != caption) button.text = caption
             val chosen = active == filter
             if (selected == null || button.isSelected != chosen) {
                 button.isSelected = chosen
-                button.setTextColor(if (chosen) paper else muted)
-                button.background = ripple(if (chosen) ink else paper, 20)
+                button.setTextColor(if (chosen) accent else muted)
+                button.background = ripple(if (chosen) soft else Color.TRANSPARENT, 16)
             }
         }
         if (selected != active) {
@@ -111,16 +126,15 @@ internal class InboxRow(private val host: Activity) : FrameLayout(host) {
     private val front = host.horizontal()
     private val line = host.dividerLine()
     private val avatar = FrameLayout(host)
-    private val mark = View(host)
     private val subject = host.label("", 16f, host.ink, true).apply {
+        setLineSpacing(0f, 1.26f)
         maxLines = 2
         ellipsize = android.text.TextUtils.TruncateAt.END
     }
-    private val time = host.label("", 12f, host.muted).single()
-    private val preview = host.label("", 13f, host.muted).single()
+    private val preview = host.label("", 14f, host.muted).single()
     private val more = host.icon(R.drawable.ic_more).apply {
         background = host.ripple(Color.TRANSPARENT, 20)
-        setPadding(host.dp(10), host.dp(10), host.dp(10), host.dp(10))
+        setPadding(host.dp(12), host.dp(12), host.dp(12), host.dp(12))
         isFocusable = false
     }
     private val disclosure = branchToggle()
@@ -142,29 +156,22 @@ internal class InboxRow(private val host: Activity) : FrameLayout(host) {
         addView(action, LayoutParams(widthPx, MATCH, Gravity.END))
         addView(front, MATCH, WRAP)
         addView(line, LayoutParams(MATCH, 1, Gravity.BOTTOM).apply {
-            marginStart = host.dp(64)
+            marginStart = host.dp(60)
             marginEnd = host.dp(14)
         })
         with(host) {
             front.apply {
-                minimumHeight = dp(74)
-                setPadding(dp(12), dp(6), dp(2), dp(6))
-                addView(avatar, dp(38), dp(38))
-                space(10)
+                minimumHeight = dp(88)
+                addView(avatar, dp(32), dp(32))
+                space(12)
                 stretch(vertical().apply {
                     addView(subject)
-                    space(5)
+                    space(7)
                     addView(preview)
                     addView(automationToggle)
                     addView(disclosure)
                 })
-                space(5)
-                addView(vertical().apply {
-                    gravity = Gravity.END
-                    time.setPadding(0, dp(6), dp(10), 0)
-                    addView(time, WRAP, WRAP)
-                    addView(more, dp(44), dp(40))
-                })
+                addView(more, dp(44), dp(48))
             }
         }
     }
@@ -174,9 +181,9 @@ internal class InboxRow(private val host: Activity) : FrameLayout(host) {
         val item = row.session
         subagent = item.subagent
         if (tag != item.id || subagent) close()
-        setPadding(0, 0, 0, if (last) dp(12) else 0)
+        setPadding(0, 0, 0, if (last) dp(20) else 0)
         line.visibility = if (last || selected) GONE else VISIBLE
-        front.setPaddingRelative(dp(14 + 14 * row.depth.coerceAtMost(3)), dp(8), dp(2), dp(8))
+        front.setPaddingRelative(dp(16 + 10 * row.depth.coerceAtMost(3)), dp(16), dp(if (subagent) 16 else 4), dp(16))
         more.visibility = if (subagent) GONE else VISIBLE
         automationToggle.visibility = if (row.runCount > 0) VISIBLE else GONE
         if (row.runCount > 0) {
@@ -199,10 +206,9 @@ internal class InboxRow(private val host: Activity) : FrameLayout(host) {
             agent = item.backend
             avatar.removeAllViews()
             avatar.addView(agentIcon(item.backend).apply {
-                background = round(Color.WHITE, 12, edge)
-                setPadding(dp(6), dp(6), dp(6), dp(6))
+                background = round(Color.WHITE, 10)
+                setPadding(dp(3), dp(3), dp(3), dp(3))
             }, MATCH, MATCH)
-            avatar.addView(mark, LayoutParams(dp(14), dp(14), Gravity.END or Gravity.BOTTOM))
         }
         val tint = when {
             item.review -> color(R.color.amber)
@@ -210,22 +216,10 @@ internal class InboxRow(private val host: Activity) : FrameLayout(host) {
             item.unread -> accent
             else -> muted
         }
-        mark.visibility = if (item.review || item.running || item.unread) VISIBLE else GONE
-        mark.background = round(tint, 7, paper)
         subject.text = sessionTitle(item)
-        time.text = chatTime(item.activityAt)
-        time.setTextColor(muted)
         val name = agentDisplayName(item.backend)
-        preview.text = when {
-            draft.isNotEmpty() -> draft
-            subagent -> "Subagent · $name"
-            item.automation && !item.review -> "Automation · ${item.stateLabel} · $name"
-            item.review -> "Review needed · $name"
-            item.running -> "Running · $name"
-            item.unread -> "Unread · $name"
-            snippet.isNotBlank() -> snippet
-            else -> if (item.model.isBlank()) name else "$name · ${item.model}"
-        }
+        preview.text = item.previewLabel(draft, snippet, chatTime(item.activityAt))
+        avatar.contentDescription = "$name, ${item.stateLabel}"
         preview.setTextColor(if (draft.isNotEmpty()) color(R.color.amber) else tint)
         more.contentDescription = "Session options for ${subject.text}, ${item.stateLabel}"
         more.setOnClickListener { options() }

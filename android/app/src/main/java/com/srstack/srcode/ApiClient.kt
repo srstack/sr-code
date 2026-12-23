@@ -127,13 +127,15 @@ class ApiClient(private val server: ServerConfig) {
                 val parts = buildList {
                     for (partIndex in 0 until partsJson.length()) {
                         val part = partsJson.getJSONObject(partIndex)
+                        val patches = mutableListOf<RecordedPatch>()
                         add(
                             TurnPart(
                                 type = part.optString("type"),
                                 content = part.optString("content"),
                                 toolName = part.optString("toolName"),
                                 toolCommand = part.optString("toolCommand").ifBlank { part.optString("toolTarget") },
-                                toolDetail = toolDetail(part),
+                                toolDetail = toolDetail(part, patches),
+                                patches = patches,
                                 failed = part.optBoolean("failed"),
                             ),
                         )
@@ -146,14 +148,18 @@ class ApiClient(private val server: ServerConfig) {
             response.header("X-Transcript-Total").toIntOrNull() ?: turns.size)
     }
 
-    private fun toolDetail(part: JSONObject) = buildList {
+    private fun toolDetail(part: JSONObject, patches: MutableList<RecordedPatch>) = buildList {
         add(part.optString("toolDetail"))
         val edits = part.optJSONArray("toolEdits") ?: return@buildList
         for (i in 0 until edits.length()) {
             val edit = edits.getJSONObject(i)
-            add(edit.optString("path"))
-            add(edit.optString("patch").ifBlank { edit.optString("written") })
-            if (edit.optBoolean("truncated")) add("…")
+            val path = edit.optString("path")
+            val patch = edit.optString("patch")
+            val truncated = edit.optBoolean("truncated")
+            if (path.isNotBlank() && patch.isNotBlank()) patches.add(RecordedPatch(path, patch, truncated))
+            add(path)
+            add(patch.ifBlank { edit.optString("written") })
+            if (truncated) add("…")
         }
     }.filter { it.isNotBlank() }.joinToString("\n")
 

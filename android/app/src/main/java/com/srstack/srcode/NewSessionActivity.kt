@@ -80,7 +80,8 @@ class NewSessionActivity : ComposerActivity() {
         }
         root.stretch(content)
         root.addOnLayoutChangeListener { _, left, _, right, _, _, _, _, _ ->
-            val wide = right - left - root.paddingLeft - root.paddingRight >= dp(TWO_PANE_DP)
+            val usable = right - left - root.paddingLeft - root.paddingRight
+            val wide = defaultSplit((usable / resources.displayMetrics.density).toInt(), resources.configuration.fontScale)
             val direction = if (wide) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
             if (content.orientation != direction) {
                 content.orientation = direction
@@ -142,7 +143,7 @@ class NewSessionActivity : ComposerActivity() {
         })
         fields.addView(horizontal().apply {
             background = ripple(android.graphics.Color.TRANSPARENT)
-            setPadding(dp(16), dp(10), dp(14), dp(10))
+            setPadding(dp(16), dp(15), dp(14), dp(15))
             addView(icon(iconId, muted), dp(20), dp(20))
             space(12)
             stretch(vertical().apply {
@@ -211,7 +212,7 @@ class NewSessionActivity : ComposerActivity() {
             } else minimumHeight = dp(32)
         })
         settings.addView(agents())
-        settings.space(16)
+        settings.space(20)
         fields = vertical().apply { background = round(paper, 18) }
         settings.addView(fields)
         row("Workspace", workspace.ifBlank { "Custom path" }, R.drawable.ic_folder) {

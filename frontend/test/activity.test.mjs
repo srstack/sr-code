@@ -9,7 +9,7 @@ globalThis.customElements = { define() {} };
 globalThis.HTMLElement = class {};
 Object.defineProperty(globalThis, 'localStorage', { value: { getItem() { return null; } } });
 
-const { summarizeActivity } = await import('../../internal/web/static/conversation.js');
+const { summarizeActivity, reviewRefs, searchSnippet } = await import('../../internal/web/static/conversation.js');
 const { renderToolPart } = await import('../../internal/web/static/render.js');
 const { setCurrentDetailId } = await import('../../internal/web/static/state.js');
 
@@ -47,4 +47,16 @@ test('only inline images are omitted from the tool summary', () => {
   const error = { ...image, failed: true };
   assert.equal(summarizeActivity([error]).failed, 1);
   assert.match(renderToolPart(error), /^<details class="tool-details failed">/);
+});
+
+test('search snippets show the match in long code and normalize whitespace', () => {
+  assert.equal(searchSnippet('hello\n   WORLD', 'Hello World'), 'hello WORLD');
+  assert.equal(searchSnippet('a'.repeat(200) + '蓝鲸', '蓝鲸'), '…' + 'a'.repeat(30) + '蓝鲸');
+  assert.equal(searchSnippet('example', 'missing'), '');
+  assert.equal(searchSnippet('example', ' '), '');
+});
+
+test('review labels respect old and new coordinates and reset between excerpts', () => {
+  const patch = '--- a\r\n+++ b\r\n@@ -10,2 +30,2 @@\r\n context\r\n-old\r\n+new\r\n@@ -2 +5 @@\n+next\n@@ Replacement @@\n-before\n+after';
+  assert.deepEqual(reviewRefs(patch), ['', '', '', '', 'old line 11', 'new line 31', '', 'new line 5', '', 'removed', 'added']);
 });

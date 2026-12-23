@@ -58,6 +58,8 @@ enum class SessionFilter { All, Running, Unread, Review, Archived }
 
 data class Transcript(val turns: List<TurnItem>, val unreadAt: String, val total: Int)
 
+data class RecordedPatch(val path: String, val patch: String, val truncated: Boolean)
+
 data class TurnPart(
     val type: String,
     val content: String,
@@ -65,6 +67,7 @@ data class TurnPart(
     val toolCommand: String,
     val toolDetail: String,
     val failed: Boolean = false,
+    val patches: List<RecordedPatch> = emptyList(),
 )
 
 data class TurnItem(
