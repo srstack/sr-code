@@ -1,4 +1,4 @@
-import { currentDetailId, promptSummary } from './state.js';
+import { currentDetailId, promptSummary, imeKey } from './state.js';
 
 // Keep native, namespaced and flattened MCP calls in sync with core.IsImageTool.
 export function isImageTool(name) {
@@ -177,6 +177,51 @@ export function updateTurnActivity(turn, parts, chat, live = false) {
   if (!live) renderRelatedFiles(turn, files);
 }
 
+export function searchSnippet(text, query) {
+  const value = text.replace(/\s+/g, ' ').trim();
+  const term = query.replace(/\s+/g, ' ').trim();
+  if (!term) return '';
+  const index = value.toLowerCase().indexOf(term.toLowerCase());
+  if (index < 0) return '';
+  const from = Math.max(0, index - 30);
+  const to = index + term.length + 65;
+  return (from ? '…' : '') + value.slice(from, to) + (to < value.length ? '…' : '');
+}
+
+// A recorded replacement may lack coordinates. Never present its row
+// index as a line in the current file.
+export function reviewRefs(patch) {
+  let before, after;
+  return patch.split(/\r\n?|\n/).map(line => {
+    if (line.startsWith('@@')) {
+      const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+      before = hunk ? Number(hunk[1]) : undefined;
+      after = hunk ? Number(hunk[2]) : undefined;
+      return '';
+    }
+    if (before == null && /^(---|\+\+\+) /.test(line)) return '';
+    if (line.startsWith('-')) return before == null ? 'removed' : 'old line ' + before++;
+    if (line.startsWith('+')) return after == null ? 'added' : 'new line ' + after++;
+    if (before != null && line.startsWith(' ')) { before++; after++; }
+    return '';
+  });
+}
+
+// Locate literal matches inside long replies without replacing any Markdown
+// nodes. Queries spanning formatting boundaries still land on the message.
+function visibleMatch(block, term) {
+  const nodes = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+  const needle = term.toLowerCase();
+  for (let node; (node = nodes.nextNode());) {
+    const index = node.data.toLowerCase().indexOf(needle);
+    if (index < 0 || index + term.length > node.length) continue;
+    const range = new Range();
+    range.setStart(node, index);
+    range.setEnd(node, index + term.length);
+    if (range.getClientRects().length) return range;
+  }
+}
+
 // The outline is derived from loaded user messages. Keep long histories
 // usable with a bounded number of rail marks and a scrollable full list.
 export function setupOutline(chat) {
@@ -186,25 +231,29 @@ export function setupOutline(chat) {
   nav.innerHTML = `<div class="outline-rail" aria-hidden="true"></div>
     <div id="outline-list" class="outline-list" hidden>
       <header>In this conversation <span></span></header>
+      <input type="search" class="outline-search" placeholder="Search loaded messages" aria-label="Search loaded messages">
       <button type="button" class="outline-earlier">Load earlier messages</button>
       <div class="outline-links"></div>
+      <div class="outline-links outline-hits" hidden></div>
     </div>`;
   nav.hidden = true;
   chat.after(nav);
   const rail = nav.querySelector('.outline-rail');
   const menu = nav.querySelector('.outline-list');
   const links = nav.querySelector('.outline-links');
+  const search = nav.querySelector('.outline-search');
+  const hits = nav.querySelector('.outline-hits');
   const earlier = nav.querySelector('.outline-earlier');
   const trigger = document.createElement('button');
   trigger.type = 'button';
   trigger.className = 'outline-trigger';
-  trigger.title = 'Conversation outline';
+  trigger.title = 'Search and conversation outline';
   trigger.setAttribute('aria-label', trigger.title);
   trigger.setAttribute('aria-controls', menu.id);
   trigger.setAttribute('aria-expanded', 'false');
-  trigger.innerHTML = `<svg viewBox="0 0 18 18" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 4h2m2 0h10M2 9h2m2 0h10M2 14h2m2 0h10"/></svg><span></span>`;
+  trigger.innerHTML = `<svg viewBox="0 0 18 18" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="7.5" cy="7.5" r="5.5"/><path d="m11.5 11.5 4.5 4.5"/></svg><span></span>`;
   document.getElementById('view-pill').before(trigger);
-  let prompts = [];
+  let prompts;
   let current = -1;
   let jumped;
   let frame = 0;
@@ -214,7 +263,7 @@ export function setupOutline(chat) {
   };
   function highlight() {
     frame = 0;
-    if (chat.hidden || !prompts.length) return;
+    if (chat.hidden || !prompts?.length) return;
     const top = chat.getBoundingClientRect().top + Math.min(90, chat.clientHeight / 4);
     let lo = 0, hi = prompts.length;
     while (lo < hi) {
@@ -245,17 +294,53 @@ export function setupOutline(chat) {
     trigger.setAttribute('aria-expanded', String(open));
     if (open) {
       reveal();
-      if (focus) (links.children[current] || earlier).focus({ preventScroll: true });
+      filter();
+      if (focus) search.focus({ preventScroll: true });
     }
   }
-  function jump(index) {
-    const target = prompts[index];
-    if (!target) return;
+  function filter() {
+    const term = search.value.trim();
+    links.hidden = !!term;
+    hits.hidden = !term;
+    if (!term) {
+      hits.replaceChildren();
+      reveal();
+      return;
+    }
+    const results = [];
+    for (const block of chat.querySelectorAll(':scope > .chat-message:is(.user, .assistant) > .content')) {
+      const user = block.parentElement.classList.contains('user');
+      const raw = block.dataset.raw ?? block.textContent;
+      const snippet = searchSnippet(user ? promptSummary(raw) : raw, term);
+      if (!snippet) continue;
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.dataset.index = results.length;
+      const role = document.createElement('span');
+      role.textContent = user ? 'You' : 'Reply';
+      button.append(role, document.createTextNode(snippet));
+      button.onclick = () => jump(null, block, term);
+      results.push(button);
+    }
+    hits.replaceChildren(...(results.length ? results : ['No matching messages']));
+  }
+  search.oninput = filter;
+  function jump(index, target = prompts[index], term) {
+    if (!target || !chat.contains(target)) return;
     show(false);
-    chat.scrollTop += target.getBoundingClientRect().top - chat.getBoundingClientRect().top - 12;
-    jumped = {index, top: chat.scrollTop};
+    const match = term && visibleMatch(target, term);
+    const top = (match || target).getBoundingClientRect().top;
+    chat.scrollTop += top - chat.getBoundingClientRect().top - (match ? chat.clientHeight / 3 : 12);
+    if (match && globalThis.Highlight && CSS.highlights) {
+      const highlight = new Highlight(match);
+      CSS.highlights.set('conversation-match', highlight);
+      setTimeout(() => {
+        if (CSS.highlights.get('conversation-match') === highlight) CSS.highlights.delete('conversation-match');
+      }, 2400);
+    }
+    jumped = index == null ? null : {index, top: chat.scrollTop};
     if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      target.querySelector('.content')?.animate([
+      (target.matches('.content') ? target : target.querySelector('.content'))?.animate([
         {boxShadow: '0 0 0 2px var(--accent-border)'}, {boxShadow: '0 0 0 2px transparent'},
       ], {duration: 1300, easing: 'ease-in'});
     }
@@ -277,15 +362,22 @@ export function setupOutline(chat) {
   });
   earlier.onclick = () => chat.querySelector('.load-earlier')?.click();
   menu.addEventListener('keydown', e => {
+    if (imeKey(e)) return;
     if (e.key === 'Escape') {
       show(false);
       trigger.focus();
+    }
+    if (e.target === search && e.key === 'Enter') {
+      e.preventDefault();
+      if (!hits.hidden) hits.firstElementChild?.click();
+      return;
     }
     if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
     e.preventDefault();
     const index = Number(e.target.dataset.index ?? -1) + (e.key === 'ArrowDown' ? 1 : -1);
     if (index < 0 && !earlier.hidden) earlier.focus();
-    else links.children[index]?.focus();
+    else if (index < 0) search.focus();
+    else (hits.hidden ? links : hits).children[index]?.focus();
   });
   const outside = e => {
     if (!menu.hidden && !nav.contains(e.target) && !trigger.contains(e.target)) show(false);
@@ -308,15 +400,16 @@ export function setupOutline(chat) {
     earlier.hidden = !previous;
     earlier.disabled = !!previous?.disabled;
     const next = [...chat.querySelectorAll(':scope > .chat-message.user')];
-    nav.hidden = next.length < 2 && !previous;
-    if (prompts.length === next.length && prompts.every((p, i) => p === next[i])) {
+    nav.hidden = !next.length && !previous && !chat.querySelector('.assistant > .content');
+    if (!menu.hidden && search.value && !hits.contains(document.activeElement)) filter();
+    if (prompts?.length === next.length && prompts.every((p, i) => p === next[i])) {
       schedule();
       return;
     }
     current = -1;
     jumped = null;
     prompts = next;
-    trigger.lastChild.textContent = prompts.length;
+    trigger.lastChild.textContent = prompts.length || '';
     nav.querySelector('header span').textContent = `${prompts.length} ${previous ? 'loaded' : 'prompts'}`;
     links.replaceChildren(...prompts.map((prompt, i) => {
       const button = document.createElement('button');
@@ -329,10 +422,10 @@ export function setupOutline(chat) {
       button.append(number, document.createTextNode(title.length > 95 ? title.slice(0, 94) + '…' : title));
       return button;
     }));
-    const n = Math.min(16, prompts.length);
+    const n = Math.max(1, Math.min(16, prompts.length));
     rail.replaceChildren(...Array.from({length: n}, (_, i) => {
       const mark = document.createElement('span');
-      mark.dataset.index = Math.round(i * (prompts.length - 1) / Math.max(1, n - 1));
+      mark.dataset.index = Math.round(i * Math.max(0, prompts.length - 1) / Math.max(1, n - 1));
       return mark;
     }));
     schedule();

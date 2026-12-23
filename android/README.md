@@ -18,10 +18,10 @@ does not use a WebView or a cross-platform UI runtime.
 
 The inbox groups conversations by workspace. Tap the folder icon to jump
 to a workspace in the current view, the magnifying glass to search sessions,
-or the server name to switch servers. **Archived** and **New chat** stay at
+or the server name to switch servers or refresh the list. **Archived** and **New chat** stay at
 the bottom of the inbox as you scroll.
-A colored dot beside an agent shows running work, an unread reply or a request
-for review. When you leave a draft, the list shows its first line or photo
+The agent icon identifies the session provider. The second line shows its
+status, a draft or a message preview. When you leave a draft, the list shows its first line or photo
 count. Returning to that chat restores your draft while the app is open.
 For a chat you have opened, the app can also show a recent message preview
 until the next activity. It does not fetch every transcript to build the list.
@@ -37,13 +37,13 @@ appears first. Tap it again to return that workspace to its place by latest
 activity, including new agent replies. The app stores pins on this device
 for each server separately. Browser pins are saved in that browser.
 
-On foldables such as the Mate X6, SR Code uses two panes when the window
-has at least 600 dp of usable width. Select a session on the left to open
-its conversation on the right. Use the panel icon next to the chat menu to
-hide the sidebar while reading wide tables or code. Tap it again to bring the
-list back. Folding the phone or narrowing the window
-keeps the current chat, draft and attached images visible. Use Back to
-return to the session list. Changing the window size alone does not open
+On foldables such as the Mate X6, the panel button is available from 600 dp
+of usable width. The list and chat open side by side when there is room for
+at least 280 dp of list and 416 dp of conversation at standard text size.
+Increasing the system text size reserves more space for the conversation.
+In a narrower window, opening a chat gives it the full width. Tap the panel
+button to switch layouts. Folding the phone keeps the chat, draft and photos
+visible. Use Back to return to the session list. Resizing alone does not open
 a conversation or mark it as read.
 
 Swipe across the agent row in **New chat** and tap an agent to select it.
@@ -74,6 +74,17 @@ and **Unread**. All supported agents share the same
 [automation marker](../README.md#group-scheduled-runs). The parent and run
 must belong to the same agent. Kiro legacy transcripts remain read-only.
 
+Tap the magnifier in a chat to browse recent prompts or search the loaded
+prompts, replies and code. Tap a result to return to the matching message.
+Use **Load earlier messages** at the top of the conversation for older history.
+
+In a writable chat, select text in a reply or code block and choose **Quote**.
+When the agent records a patch, **Review** below the reply lets you select lines
+across files in that turn. **Add to draft** appends their paths and text
+to your existing message. Old and new line numbers come from the patch.
+Excerpts without coordinates use **added** or **removed**. Add your own
+comments and tap Send when ready.
+
 Replies support headings, nested lists, task lists, quotes, reference links,
 emphasis, strikethrough and code blocks. Tables keep Markdown column
 alignment and wrap long labels so short numbers stay together. Swipe sideways
@@ -82,10 +93,10 @@ Code wraps to fit by default. Tap **Unwrap** to view the original lines
 and scroll sideways. Tap **Wrap** to fit them to the screen again.
 The chat remembers wrapping for each reply block while the agent streams
 more text. The copy button on a code block copies just the source, including
-indentation. The one beside the agent name copies the full reply.
+indentation. The button beside the step count copies the full reply.
 
-Tap the activity summary above a reply to see the tool list. Tap a tool to
-inspect its output or recorded changes. Scroll up to pause automatic scrolling.
+Tap the step count below a reply to see the tool list and activity summary.
+Tap a tool to inspect its output or recorded changes. Scroll up to pause automatic scrolling.
 Tap **↓ Latest** above the message field to jump to the end of the last reply.
 The button reads **↓ New** when more text arrives while you read.
 
@@ -120,7 +131,7 @@ the APK as `META-INF/LICENSE.txt`.
 
 ## Screenshots
 
-The screens below use a local demo server with sample data.
+The screens below use sample conversations on an Android emulator.
 
 ### Switch servers
 

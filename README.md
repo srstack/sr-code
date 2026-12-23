@@ -48,6 +48,8 @@ starting a new one on the same port.
 | Task | Where to go |
 | --- | --- |
 | Find a conversation | Press **Ctrl+K** or **Cmd+K** to search by title, folder or agent. Pin a session or workspace in the sidebar. The last workspace you pin appears first. |
+| Find a message | Open the magnifier in the chat header. Browse prompts or search loaded prompts and replies, including code. Choose a result to jump to it. Use **Load earlier messages** to extend the search. |
+| Comment on lines | Open a related file in **Turn patch** or **Diff vs HEAD**, select changed lines with **+**, then choose **Add to draft**. Add your comments and send when ready. Only writable sessions offer this action. |
 | Check progress | **Running** shows active work. **Needs attention** groups sessions waiting for a decision. Enable notifications in **Settings** to follow work away from the tab. |
 | Inspect scheduled runs | Expand **Automations** under the parent session in the sidebar. **Subagents** expands independently. The **Automations** tab in Sessions lists all current runs. Recognized runs stay out of workspace activity, **Running** and **Unread**. Requests for approval still appear in **Needs attention**. |
 | Catch up on replies | **Unread** groups sessions that finished while you were away, newest first. Reach the bottom of the conversation or choose **Mark as read** from the session menu (long-press on mobile). Read status syncs across devices. |
@@ -133,7 +135,10 @@ Tap a photo in the conversation to enlarge it. You can
 also switch servers, search by project, attach multiple images, inspect tool
 output and respond to questions or approval requests. On unfolded phones
 and other wide windows, [view sessions and chat side by side](docs/images/android-unfolded.png)
-or tap the panel icon to give code and tables the full width.
+or tap the panel icon to give code and tables the full width. The default
+layout takes both window width and system text size into account. Tap the
+step count below a reply to inspect tools, or **Review** to quote changed
+lines from a recorded patch.
 
 ![Native Android session list](docs/images/android-sessions.png)
 

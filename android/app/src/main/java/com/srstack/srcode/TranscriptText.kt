@@ -65,7 +65,7 @@ internal fun Activity.richText(runs: List<InlineText>, size: Float, strong: Bool
     return label("", size).apply {
         if (strong) typeface = Typeface.DEFAULT_BOLD
         includeFontPadding = true
-        setLineSpacing(0f, if (strong) 1.22f else 1.38f)
+        setLineSpacing(0f, if (strong) 1.25f else 1.42f)
         if (Build.VERSION.SDK_INT >= 29) breakStrategy = LineBreaker.BREAK_STRATEGY_SIMPLE
         hyphenationFrequency = Layout.HYPHENATION_FREQUENCY_NONE
         setTextIsSelectable(interactive)
@@ -76,10 +76,10 @@ internal fun Activity.richText(runs: List<InlineText>, size: Float, strong: Bool
 
 private fun Activity.prose(block: ReplyBlock.Text): View {
     val size = when (block.level) {
-        0 -> 16f
-        1 -> 22f
-        2 -> 19f
-        else -> 17f
+        0 -> 17f
+        1 -> 23f
+        2 -> 20f
+        else -> 18f
     }
     return richText(block.runs, size, block.level != 0)
 }
@@ -106,12 +106,12 @@ private fun Activity.grid(block: ReplyBlock.Grid): View {
                 val label = cell.singleOrNull()
                 val heading = index == 0 && cells.size >= 4 && label != null && !label.code &&
                     label.text.length >= 9 && label.text.count { it == ' ' } == 1
-                val display = if (heading && label != null) listOf(label.copy(text = label.text.replace(' ', '\n'))) else cell
-                val view = richText(display, 13f, index == 0).apply {
+                val display = if (heading) listOf(label.copy(text = label.text.replace(' ', '\n'))) else cell
+                val view = richText(display, 14f, index == 0).apply {
                     gravity = Gravity.CENTER_VERTICAL or align
-                    setLineSpacing(0f, 1.18f)
-                    val inset = dp(if (cells.size < 4) 9 else 5)
-                    setPadding(inset, dp(10), inset, dp(10))
+                    setLineSpacing(0f, 1.28f)
+                    val inset = dp(if (cells.size < 4) 12 else 9)
+                    setPadding(inset, dp(13), inset, dp(13))
                 }
                 val width = kotlin.math.ceil(Layout.getDesiredWidth(view.text, view.paint)).toInt()
                 desired[column] = maxOf(desired[column], width + view.paddingLeft + view.paddingRight)
@@ -183,11 +183,11 @@ internal fun Activity.codePanel(
         clipToOutline = true
     }
     val hint = 0xffc2d1ea.toInt()
-    val code = label("", 13.5f, 0xffeef3ff.toInt()).apply {
+    val code = label("", 15f, 0xffeef3ff.toInt()).apply {
         typeface = Typeface.MONOSPACE
         includeFontPadding = true
-        setLineSpacing(0f, 1.32f)
-        setPadding(dp(14), dp(12), dp(14), dp(14))
+        setLineSpacing(0f, 1.45f)
+        setPadding(dp(16), dp(16), dp(16), dp(18))
         setTextIsSelectable(true)
         textDirection = View.TEXT_DIRECTION_LTR
         if (Build.VERSION.SDK_INT >= 29) breakStrategy = LineBreaker.BREAK_STRATEGY_SIMPLE
@@ -210,7 +210,10 @@ internal fun Activity.codePanel(
         }
     }
     panel.addView(horizontal().apply {
-        setBackgroundColor(0xff233249.toInt())
+        background = round(0xff233249.toInt(), 13).apply {
+            val radius = dp(13).toFloat()
+            cornerRadii = floatArrayOf(radius, radius, radius, radius, 0f, 0f, 0f, 0f)
+        }
         setPadding(dp(14), 0, dp(4), 0)
         stretch(label(language.ifBlank { "Code" }, 13f, hint, true).single())
         addView(label("Wrap", 13f, hint, true).apply {
@@ -253,10 +256,10 @@ internal fun Activity.replyView(source: String, unwrapped: MutableSet<Int> = mut
         for (block in blocks) {
             if (previous != null) {
                 space(when {
-                    block is ReplyBlock.Text && block.level > 0 -> 20
-                    block is ReplyBlock.Group && previous is ReplyBlock.Group -> 8
-                    depth > 0 -> 9
-                    else -> 13
+                    block is ReplyBlock.Text && block.level > 0 -> 26
+                    block is ReplyBlock.Group && previous is ReplyBlock.Group -> 12
+                    depth > 0 -> 12
+                    else -> 17
                 })
             }
             val child = when (block) {

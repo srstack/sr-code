@@ -15,11 +15,19 @@ internal fun draftLines(available: Int, lineHeight: Int): Int =
     (available / lineHeight.coerceAtLeast(1) / 5).coerceIn(1, 5)
 
 internal fun listWidthDp(width: Int): Int =
-    if (width < TWO_PANE_DP) 0 else (width * 37 / 100).coerceIn(248, 352)
+    if (width < TWO_PANE_DP) 0 else (width * 40 / 100).coerceIn(280, 360).coerceAtMost(width - 352)
+
+// Keep the list available on small inner displays, but open the chat at
+// full width when the two panes would crowd the text.
+internal fun defaultSplit(width: Int, fontScale: Float): Boolean {
+    val list = listWidthDp(width)
+    return list >= 280 && width - list - 1 >= 416 * fontScale.coerceAtLeast(1f)
+}
 
 @SuppressLint("ViewConstructor") // Constructed with a live sidebar, never inflated from XML.
 internal class Workspace(private val host: Activity, private val sidebar: LinearLayout, newChat: () -> Unit) : LinearLayout(host) {
-    private var focusedChat = false
+    private var splitOverride: Boolean? = null
+    private var split = false
     private var onPaneChange: ((Boolean, Boolean) -> Unit)? = null
     private val divider = View(host).apply { setBackgroundColor(host.edge) }
     private val detail = FrameLayout(host)
@@ -44,13 +52,13 @@ internal class Workspace(private val host: Activity, private val sidebar: Linear
     }
 
     fun toggleSidebar() {
-        focusedChat = !focusedChat
+        splitOverride = !split
         requestLayout()
     }
 
     fun show(chat: View?, onChange: ((Boolean, Boolean) -> Unit)? = null) {
         onPaneChange = onChange
-        focusedChat = false
+        splitOverride = null
         detail.removeAllViews()
         detail.addView(chat ?: prompt, MATCH, MATCH)
         requestLayout()
@@ -58,9 +66,11 @@ internal class Workspace(private val host: Activity, private val sidebar: Linear
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val width = MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
-        val rail = listWidthDp((width / resources.displayMetrics.density).toInt())
-        if (rail == 0) focusedChat = false
-        val wide = rail > 0 && !focusedChat
+        val widthDp = (width / resources.displayMetrics.density).toInt()
+        val rail = listWidthDp(widthDp)
+        if (rail == 0) splitOverride = null
+        val wide = rail > 0 && (splitOverride ?: defaultSplit(widthDp, resources.configuration.fontScale))
+        split = wide
         onPaneChange?.invoke(rail > 0, wide)
         val hasChat = detail.getChildAt(0) !== prompt
         sidebar.visibility = if (wide || !hasChat) VISIBLE else GONE

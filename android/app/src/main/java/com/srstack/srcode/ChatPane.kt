@@ -32,6 +32,7 @@ internal class ChatPane(
     private val photos = ChatPhotos(host, api, sessionId)
     private var backend = target.getString("backend").orEmpty()
     private var closed = false
+    private val back = host.toolbarButton(R.drawable.ic_back, "Back") { host.closeChat() }
     private val sidebar = host.toolbarButton(R.drawable.ic_panel, "Hide sidebar") { host.toggleSidebar() }
     private lateinit var stop: ImageView
     private var stopping = false
@@ -50,6 +51,7 @@ internal class ChatPane(
     private var conversation = Transcript(emptyList(), "", 0)
     private var pending: PendingInteraction? = null
     private var dialog: Dialog? = null
+    private var reader: Dialog? = null
     private var responding = false
     private var limit = 60
     private var following = true
@@ -62,6 +64,7 @@ internal class ChatPane(
     private val refresh = Runnable { load() }
 
     fun setPaneMode(wide: Boolean, visible: Boolean) {
+        back.visibility = if (wide && visible) View.GONE else View.VISIBLE
         sidebar.visibility = if (wide) View.VISIBLE else View.GONE
         val title = if (visible) "Hide sidebar" else "Show sidebar"
         if (sidebar.contentDescription != title) {
@@ -109,11 +112,12 @@ internal class ChatPane(
             }
         }
         root.addView(horizontal().apply {
-            setPadding(dp(4), 0, dp(4), dp(6))
-            addView(toolbarButton(R.drawable.ic_back, "Back") { closeChat() }, dp(44), dp(44))
+            setPadding(dp(6), dp(4), dp(6), dp(10))
+            addView(back, dp(44), dp(44))
+            addView(sidebar, dp(44), dp(44))
             space(4)
             stretch(vertical().apply { addView(heading); space(2); addView(subtitle) })
-            addView(sidebar, dp(44), dp(44))
+            addView(toolbarButton(R.drawable.ic_search, "Find in conversation") { findMessages() }, dp(44), dp(44))
             addView(toolbarButton(R.drawable.ic_more, "Session options") { options() }, dp(44), dp(44))
         })
         root.addView(dividerLine(), MATCH, 1)
@@ -228,6 +232,7 @@ internal class ChatPane(
         pause()
         closed = true
         photos.close()
+        reader?.dismiss()
         dialog?.dismiss()
         // The picker belongs to the activity and moves with the active composer.
         composer.removeView(host.pick)
@@ -401,6 +406,35 @@ internal class ChatPane(
         load()
     }
 
+    private fun findMessages() {
+        val start = conversation.total - conversation.turns.size
+        reader = host.searchMessages(conversation.turns) { position, term ->
+            val index = start + position - (conversation.total - conversation.turns.size)
+            if (closed || index !in conversation.turns.indices) return@searchMessages
+            list.smoothScrollBy(0, 0)
+            following = false
+            jumpPending = false
+            list.revealMessage(index + list.headerViewsCount, term)
+            showJump(false)
+        }
+    }
+
+    private fun canQuote() = !closed && composer.visibility == View.VISIBLE
+
+    private fun appendQuote(text: String) {
+        if (!canQuote()) return
+        input.append(quotedDraft(text, input.text))
+        input.setSelection(input.length())
+        input.requestFocus()
+        input.post {
+            if (input.hasFocus()) host.getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+                .showSoftInput(input, 0)
+        }
+    }
+
+    private fun reply(content: String, unwrapped: MutableSet<Int>) =
+        host.replyView(content, unwrapped).also { it.enableQuotes(::canQuote, ::appendQuote) }
+
     private fun options() {
         val session = info
         if (session != null) host.sessionOptions(session, inChat = true)
@@ -420,7 +454,7 @@ internal class ChatPane(
         override fun areAllItemsEnabled() = false
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View = with(host) {
             val turn = getItem(position)
-            val row = convertView as? LinearLayout ?: vertical(18, 10)
+            val row = convertView as? LinearLayout ?: vertical(20, 15)
             val index = conversation.total - count + position
             val open = expanded[index]
             val key = Triple(index, turn, open != null)
@@ -438,12 +472,12 @@ internal class ChatPane(
             val user = turn.role == "user"
             if (user) {
                 val (text, files) = splitUploads(turn.content.ifEmpty { turn.parts.joinToString("\n") { it.content } })
-                val bubble = label(text, 16f, ink).apply {
+                val bubble = label(text, 17f, ink).apply {
                     setTextIsSelectable(true)
                     includeFontPadding = true
-                    setLineSpacing(0f, 1.25f)
+                    setLineSpacing(0f, 1.35f)
                     background = round(soft, 20)
-                    setPadding(dp(16), dp(12), dp(16), dp(12))
+                    setPadding(dp(18), dp(14), dp(18), dp(14))
                 }
                 if (text.isNotBlank()) row.addView(bubble, LinearLayout.LayoutParams(WRAP, WRAP).apply {
                     gravity = Gravity.END
@@ -459,57 +493,92 @@ internal class ChatPane(
                 }
                 return row
             }
-            row.addView(horizontal().apply {
-                addView(agentIcon(backend), dp(30), dp(30))
-                space(8)
-                stretch(label(agentDisplayName(backend), 15f, ink, true))
-                if (turn.time > 0) {
-                    space(5)
-                    addView(label(chatTime(turn.time), 12f, muted))
-                    space(6)
+            val activity = turn.activitySummary()
+            val patches = turn.reviewPatches(position == conversation.turns.lastIndex && info?.running == true)
+            val text = (listOf(turn.content) + turn.parts.filter { it.type == "text" }.map { it.content })
+                .filter { it.isNotBlank() }.joinToString("\n")
+            val actions = horizontal().apply {
+                minimumHeight = dp(44)
+                if (activity != null) {
+                    val steps = turn.parts.count { it.isActivity && it.type != "thinking" }
+                    val summary = when {
+                        open != null -> "Hide activity"
+                        steps == 0 -> "Reasoning"
+                        steps == 1 -> "1 step"
+                        else -> "$steps steps"
+                    }
+                    stretch(horizontal().apply {
+                        minimumHeight = dp(44)
+                        background = ripple(Color.TRANSPARENT)
+                        val failed = activity.failed
+                        val title = if (failed == 0) summary else "$summary · $failed failed"
+                        addView(icon(R.drawable.ic_down).apply {
+                            rotation = if (open == null) -90f else 0f
+                        }, dp(18), dp(18))
+                        space(5)
+                        stretch(label(title, 14f, if (failed == 0) muted else color(R.color.danger)))
+                        contentDescription = (if (open == null) "Show " else "Hide ") + activity.label +
+                            if (failed > 0) ", $failed failed" else ""
+                        setOnClickListener {
+                            if (open == null) {
+                                expanded[index] = mutableSetOf()
+                                // The toggle moves above the tools. Reveal it even
+                                // when the answer spans several screens.
+                                following = false
+                                jumpPending = false
+                                showJump(false)
+                            } else expanded.remove(index)
+                            notifyDataSetChanged()
+                            if (open == null && row.top < list.paddingTop) {
+                                list.setSelectionFromTop(position + list.headerViewsCount, 0)
+                            }
+                        }
+                    })
+                } else {
+                    stretch(label(chatTime(turn.time), 13f, muted))
                 }
-                val text = (listOf(turn.content) + turn.parts.filter { it.type == "text" }.map { it.content })
-                    .filter { it.isNotBlank() }.joinToString("\n")
-                if (text.isNotEmpty()) addView(iconAction(R.drawable.ic_copy, "Copy reply") {
+                if (patches.isNotEmpty()) {
+                    val count = patches.distinctBy { it.path }.size
+                    addView(label("Review", 14f, accent, true).apply {
+                        contentDescription = "Review changes in $count " + if (count == 1) "file" else "files"
+                        gravity = Gravity.CENTER
+                        minimumHeight = dp(44)
+                        setPadding(dp(10), 0, dp(10), 0)
+                        background = ripple(Color.TRANSPARENT)
+                        setOnClickListener { reader = host.reviewChanges(patches, canQuote(), ::appendQuote) }
+                    })
+                }
+                if (text.isNotEmpty()) addView(toolbarButton(R.drawable.ic_copy, "Copy reply") {
                     getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Reply", text))
                     toast("Reply copied")
-                }.apply { background = ripple(Color.TRANSPARENT) }, dp(40), dp(40))
-            })
-            val activity = turn.activitySummary()
-            if (activity != null) row.addView(horizontal().apply {
-                minimumHeight = dp(44)
-                background = ripple(color(R.color.canvas), 12)
-                setPadding(dp(10), 0, dp(10), 0)
-                addView(icon(R.drawable.ic_down).apply {
-                    rotation = if (open == null) -90f else 0f
-                }, dp(18), dp(18))
-                space(6)
-                stretch(label(activity.label, 13f, muted).apply {
-                    setPadding(0, dp(8), 0, dp(8))
-                })
-                if (activity.failed > 0) {
-                    space(8)
-                    addView(label("${activity.failed} failed", 13f, color(R.color.danger), true))
+                }.apply { setColorFilter(muted) }, dp(44), dp(44))
+            }
+            // Keep the answer first. With activity open, put the collapse
+            // control above the tools so a long command cannot bury it.
+            if (open != null) {
+                row.addView(actions)
+                if (activity != null) {
+                    val stamp = chatTime(turn.time)
+                    val detail = if (stamp.isBlank()) activity.label else stamp + "  ·  " + activity.label
+                    row.addView(label(detail, 14f, muted))
                 }
-                contentDescription = (if (open == null) "Show " else "Hide ") + activity.label +
-                    if (activity.failed > 0) ", ${activity.failed} failed" else ""
-                setOnClickListener {
-                    if (open == null) expanded[index] = mutableSetOf() else expanded.remove(index)
-                    notifyDataSetChanged()
-                }
-            })
+            }
             if (turn.content.isNotBlank()) {
-                row.space(8)
-                row.addView(replyView(turn.content, unwrapped.getOrPut(index to -1) { mutableSetOf() }))
+                if (row.childCount > 0) row.space(16)
+                row.addView(reply(turn.content, unwrapped.getOrPut(index to -1) { mutableSetOf() }))
             }
             for ((partIndex, part) in turn.parts.withIndex()) {
                 if (part.isActivity && open == null) continue
-                row.space(10)
+                if (row.childCount > 0) row.space(if (part.isActivity) 12 else 16)
                 if (part.isActivity && open != null) {
                     row.addView(tool(part, partIndex in open) { show ->
                         if (show) open.add(partIndex) else open.remove(partIndex)
                     })
-                } else row.addView(replyView(part.content, unwrapped.getOrPut(index to partIndex) { mutableSetOf() }))
+                } else row.addView(reply(part.content, unwrapped.getOrPut(index to partIndex) { mutableSetOf() }))
+            }
+            if (open == null && (activity != null || text.isNotEmpty())) {
+                if (row.childCount > 0) row.space(10)
+                row.addView(actions)
             }
             return row
         }

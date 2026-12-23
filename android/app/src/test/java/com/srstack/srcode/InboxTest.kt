@@ -34,6 +34,17 @@ class InboxTest {
         assertEquals("You · Check this", TurnItem("user", "$path\nCheck this", emptyList()).snippet())
     }
 
+    @Test fun secondaryLinePrioritizesOneUsefulDetail() {
+        val item = SessionItem("id", "Title", "/demo", "codex", "idle", false, model = "a-long-model-name")
+        fun label(session: SessionItem) = session.previewLabel("", "Recent message", "12:34")
+        assertEquals("Recent message", label(item))
+        assertEquals("Codex  ·  12:34", item.previewLabel("", "", "12:34"))
+        assertEquals("Running  ·  12:34", label(item.copy(status = "running")))
+        assertEquals("Review needed  ·  12:34", label(item.copy(pending = true, unreadAt = "now")))
+        assertEquals("Draft · note", item.previewLabel("Draft · note", "Recent message", "12:34"))
+        assertEquals("Subagent", item.copy(subagent = true).previewLabel("", "", ""))
+    }
+
     @Test fun verticalScrollAndNormalTapDoNotTriggerSlide() {
         assertFalse(shouldSwipe(5f, 1f, 10))
         assertFalse(shouldSwipe(-30f, 50f, 10))

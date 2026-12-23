@@ -168,13 +168,14 @@ class MainActivity : ComposerActivity() {
         create.available(false)
         val logo = icon(R.drawable.sr_mark, null)
         val toolbar = horizontal().apply {
-            setPadding(dp(16), dp(10), dp(6), dp(6))
+            setPadding(dp(18), dp(14), dp(10), dp(8))
             stretch(horizontal().apply {
                 addView(logo, dp(36), dp(36))
                 space(10)
                 stretch(vertical().apply {
                     addView(label("SR Code", 20f, ink, true).single())
-                    addView(label(current.name + " ▾", 12f, muted).single())
+                    space(2)
+                    addView(label(current.name + " ▾", 13f, muted).single())
                 })
                 minimumHeight = dp(48)
                 background = ripple(Color.TRANSPARENT)
@@ -187,7 +188,6 @@ class MainActivity : ComposerActivity() {
                 query.requestFocus()
                 query.post { getSystemService(InputMethodManager::class.java).showSoftInput(query, 0) }
             }, dp(44), dp(44))
-            addView(toolbarButton(R.drawable.ic_refresh, "Refresh") { load(true) }, dp(44), dp(44))
         }
         toolbar.addOnLayoutChangeListener { _, l, _, r, _, _, _, _, _ ->
             logo.visibility = if (r - l < dp(286)) View.GONE else View.VISIBLE
@@ -217,10 +217,11 @@ class MainActivity : ComposerActivity() {
         }
         root.addView(status)
         sessionList = ListView(this).apply {
+            scrollBarStyle = View.SCROLLBARS_OUTSIDE_OVERLAY
             divider = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
             dividerHeight = 0
             selector = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
-            setPadding(dp(10), 0, dp(10), dp(4))
+            setPadding(dp(12), 0, dp(12), dp(4))
             clipToPadding = false
             adapter = this@MainActivity.adapter
             setOnScrollListener(object : AbsListView.OnScrollListener {
@@ -507,7 +508,8 @@ class MainActivity : ComposerActivity() {
                 sessions = emptyList()
                 create.available(false)
                 applyFilter()
-                notice("Sign in to continue · Tap refresh to retry")
+                notice("Sign in to continue · Tap to retry")
+                status.setOnClickListener { load(true) }
                 chatError(error)
             } else {
                 notice("Couldn’t refresh sessions · Tap to retry")
@@ -636,6 +638,12 @@ class MainActivity : ComposerActivity() {
         addView(action("Add server") { dialog.dismiss(); editServer(null) })
         space(10)
         addView(action("Edit current server", false) { dialog.dismiss(); editServer(server) })
+        space(10)
+        addView(action("Refresh sessions", false) { dialog.dismiss(); load(true) }.apply {
+            val refreshIcon = getDrawable(R.drawable.ic_refresh)?.mutate()?.apply { setTint(accent) }
+            setCompoundDrawablesRelativeWithIntrinsicBounds(refreshIcon, null, null, null)
+            compoundDrawablePadding = dp(8)
+        })
     }
 
     private fun editServer(item: ServerConfig?) {
@@ -708,15 +716,16 @@ class MainActivity : ComposerActivity() {
         }
 
         fun bind(item: SessionRow.Header) {
-            val gap = if (item.collapsed) dp(12) else 0
+            val gap = if (item.collapsed) dp(20) else 0
             val shape = groupSurface(paper, top = true, bottom = item.collapsed)
             background = android.graphics.drawable.InsetDrawable(shape, 0, 0, 0, gap)
-            minimumHeight = dp(48) + gap
-            setPadding(dp(10), 0, dp(4), gap)
+            minimumHeight = dp(56) + gap
+            setPadding(dp(14), 0, dp(4), gap)
             arrow.rotation = if (item.collapsed) -90f else 0f
             name.text = item.label
             tooltipText = item.cwd.ifBlank { item.label }
             count.text = "%d".format(item.count)
+            count.visibility = if (item.collapsed) View.VISIBLE else View.GONE
             val verb = if (item.collapsed) "Expand" else "Collapse"
             val unit = if (item.count == 1) "session" else "sessions"
             contentDescription = "$verb ${item.label}, ${count.text} $unit"

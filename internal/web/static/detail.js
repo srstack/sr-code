@@ -801,7 +801,7 @@ function setupTranscript(sess) {
   hiddenChatPosition = null;
   refreshOutline = setupOutline(chat);
   setupChatWidth(chat.parentElement);
-  setupFilesPanel(sess.id, sess.cwd);
+  setupFilesPanel(sess.id, sess.cwd, appendQuote);
   setupViewToggle();
   applyViewMode();
 }
@@ -2376,17 +2376,21 @@ function updateQuote() {
   quoteButton.style.left = Math.max(8, Math.min(innerWidth - quoteButton.offsetWidth - 8,
     rect.left + (rect.width - quoteButton.offsetWidth) / 2)) + 'px';
   quoteButton.style.top = Math.max(8, rect.top - quoteButton.offsetHeight - 6) + 'px';
-  quoteButton.onclick = () => {
-    const quoted = quote.text.replace(/\r\n?/g, '\n').replace(/^/gm, '> ');
-    const start = prompt.value.length;
-    prompt.setRangeText((start ? '\n\n' : '') + quoted + '\n\n', start, start, 'end');
-    prompt.dispatchEvent(new Event('input', {bubbles: true}));
-    quote.onQuote?.();
-    selection.removeAllRanges();
-    dismissQuote();
-    prompt.focus({preventScroll: true});
-    prompt.scrollTop = prompt.scrollHeight;
-  };
+  quoteButton.onclick = () => appendQuote(quote.text, quote.onQuote);
+}
+function appendQuote(text, onQuote) {
+  const prompt = document.querySelector('.session-dock #prompt');
+  if (!prompt || prompt.disabled || prompt.readOnly) return;
+  const quoted = text.replace(/\r\n?/g, '\n').replace(/^/gm, '> ');
+  const start = prompt.value.length;
+  const gap = !start || prompt.value.endsWith('\n\n') ? '' : prompt.value.endsWith('\n') ? '\n' : '\n\n';
+  prompt.setRangeText(gap + quoted + '\n\n', start, start, 'end');
+  prompt.dispatchEvent(new Event('input', {bubbles: true}));
+  onQuote?.();
+  window.getSelection()?.removeAllRanges();
+  dismissQuote();
+  prompt.focus({preventScroll: true});
+  prompt.scrollTop = prompt.scrollHeight;
 }
 document.addEventListener('selectionchange', updateQuote);
 document.addEventListener('scroll', dismissQuote, true);
