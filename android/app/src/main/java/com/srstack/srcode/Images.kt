@@ -131,7 +131,7 @@ abstract class ComposerActivity : Activity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         attachmentRow = horizontal()
-        pick = iconAction(R.drawable.ic_photo, "Attach images") { chooseImages() }
+        pick = toolbarButton(R.drawable.ic_photo, "Attach images") { chooseImages() }
         replacing = state?.getString("replacing")
         restoreImages(state)
     }

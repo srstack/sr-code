@@ -16,8 +16,10 @@ does not use a WebView or a cross-platform UI runtime.
 
 ## Using the app
 
-**Chats** groups conversations by workspace. Tap the magnifying glass to
-search, the compose icon to start a chat or the server name to switch servers.
+The inbox groups conversations by workspace. Tap the folder icon to jump
+to a workspace in the current view, the magnifying glass to search sessions,
+or the server name to switch servers. **Archived** and **New chat** stay at
+the bottom of the inbox as you scroll.
 A colored dot beside an agent shows running work, an unread reply or a request
 for review. When you leave a draft, the list shows its first line or photo
 count. Returning to that chat restores your draft while the app is open.
@@ -37,11 +39,15 @@ for each server separately. Browser pins are saved in that browser.
 
 On foldables such as the Mate X6, SR Code uses two panes when the window
 has at least 600 dp of usable width. Select a session on the left to open
-its conversation on the right. Folding the phone or narrowing the window
+its conversation on the right. Use the panel icon next to the chat menu to
+hide the sidebar while reading wide tables or code. Tap it again to bring the
+list back. Folding the phone or narrowing the window
 keeps the current chat, draft and attached images visible. Use Back to
 return to the session list. Changing the window size alone does not open
 a conversation or mark it as read.
 
+Swipe across the agent row in **New chat** and tap an agent to select it.
+The model, planner and reasoning choices follow the selected agent.
 On wide screens the new-session form places the task and attachments beside
 the workspace, agent and model settings. On narrow screens, choose the settings above the message box and tap **Send message** to start the conversation.
 
@@ -80,8 +86,12 @@ indentation. The one beside the agent name copies the full reply.
 
 Tap the activity summary above a reply to see the tool list. Tap a tool to
 inspect its output or recorded changes. Scroll up to pause automatic scrolling.
-Tap **↓ Latest** in the chat header to jump to the end of the last reply.
+Tap **↓ Latest** above the message field to jump to the end of the last reply.
 The button reads **↓ New** when more text arrives while you read.
+
+When the server identifies an active turn, the empty composer shows a stop
+button. Type a follow-up or attach a photo to switch the button to Send.
+**Stop current turn** remains available in the session menu.
 
 The photo button accepts PNG, JPEG, WebP and GIF images. Select several at
 once or open the picker again to append more. Tap a thumbnail to preview or

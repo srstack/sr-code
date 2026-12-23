@@ -26,7 +26,7 @@ class NewSessionActivity : ComposerActivity() {
         super.onCreate(state)
         store = ServerStore(this)
         server = store.get(intent.getStringExtra("server_id").orEmpty()) ?: return finish()
-        val root = vertical(14, 10)
+        val root = vertical(16, 10)
         root.isFocusableInTouchMode = true
         root.addView(bar("New chat"))
         root.space(12)
@@ -45,9 +45,10 @@ class NewSessionActivity : ComposerActivity() {
         val task = vertical().apply {
             addView(attachmentRow)
             addView(horizontal().apply {
-                background = round(paper, 20, edge)
+                background = round(paper, 20)
+                gravity = android.view.Gravity.BOTTOM
                 setPadding(dp(4), dp(5), dp(6), dp(5))
-                addView(pick)
+                addView(pick, dp(46), dp(46))
                 prompt.background = null
                 prompt.setOnFocusChangeListener(null)
                 prompt.setPadding(dp(10), dp(10), dp(6), dp(10))
@@ -58,8 +59,8 @@ class NewSessionActivity : ComposerActivity() {
             addView(settings)
             space(12)
             addView(horizontal().apply {
-                background = round(paper, 16, edge)
-                setPadding(dp(16), dp(15), dp(16), dp(15))
+                background = ripple(paper, 18)
+                setPadding(dp(16), dp(13), dp(16), dp(13))
                 stretch(vertical().apply {
                     addView(label("Auto-approve", 16f, ink, true))
                     space(4)
@@ -133,17 +134,20 @@ class NewSessionActivity : ComposerActivity() {
         return choices.find { it.id == id }?.id ?: if (backend == "codex") choices.firstOrNull()?.id ?: "default" else "default"
     }
 
-    private fun row(title: String, value: String, agent: Boolean = false, click: () -> Unit) {
-        settings.addView(horizontal().apply {
-            background = ripple(paper, 14, edge)
-            setPadding(dp(15), dp(13), dp(14), dp(13))
-            if (agent) {
-                addView(agentIcon(backend), dp(34), dp(34))
-                space(12)
-            }
+    private lateinit var fields: LinearLayout
+
+    private fun row(title: String, value: String, iconId: Int, click: () -> Unit) {
+        if (fields.childCount > 0) fields.addView(dividerLine(), LinearLayout.LayoutParams(MATCH, 1).apply {
+            marginStart = dp(48)
+        })
+        fields.addView(horizontal().apply {
+            background = ripple(android.graphics.Color.TRANSPARENT)
+            setPadding(dp(16), dp(10), dp(14), dp(10))
+            addView(icon(iconId, muted), dp(20), dp(20))
+            space(12)
             stretch(vertical().apply {
                 addView(label(title, 13f, muted))
-                space(3)
+                space(1)
                 addView(label(value, 16f, ink, true).apply {
                     if (title == "Workspace") {
                         single()
@@ -155,31 +159,73 @@ class NewSessionActivity : ComposerActivity() {
             addView(icon(R.drawable.ic_next), dp(17), dp(17))
             setOnClickListener { click() }
         })
-        settings.space(8)
+    }
+
+    private fun selectAgent(id: String) {
+        if (id == backend) return
+        backend = id
+        model = defaultModel()
+        effort = ""
+    }
+
+    private fun agents() = HorizontalScrollView(this).apply {
+        isHorizontalScrollBarEnabled = false
+        val strip = horizontal()
+        for (id in catalog.backends) {
+            val current = id == backend
+            val option = horizontal().apply {
+                background = ripple(if (current) soft else paper, 16, if (current) accent else null)
+                isSelected = current
+                minimumHeight = dp(54)
+                setPadding(dp(10), 0, dp(16), 0)
+                addView(agentIcon(id), dp(32), dp(32))
+                space(8)
+                addView(label(agentDisplayName(id), 15f, if (current) accent else ink, true))
+                setOnClickListener {
+                    if (current) return@setOnClickListener
+                    selectAgent(id)
+                    render()
+                }
+            }
+            strip.addView(option)
+            strip.space(8)
+            if (current) post { scrollTo((option.left + option.right - width) / 2, 0) }
+        }
+        addView(strip, WRAP, WRAP)
     }
 
     private fun render() {
         settings.removeAllViews()
         prompt.hint = "Message ${agentDisplayName(backend)}"
-        row("Workspace", workspace.ifBlank { "Custom path" }) {
+        settings.addView(horizontal().apply {
+            stretch(label("Agent", 14f, muted, true))
+            if (catalog.backends.size > 3) {
+                addView(label("All agents", 14f, accent, true).apply {
+                    gravity = android.view.Gravity.CENTER
+                    minHeight = dp(44)
+                    background = ripple(android.graphics.Color.TRANSPARENT)
+                    setOnClickListener {
+                        choose("Agent", catalog.backends.map { it to agentDisplayName(it) }, backend, true, ::selectAgent)
+                    }
+                })
+            } else minimumHeight = dp(32)
+        })
+        settings.addView(agents())
+        settings.space(16)
+        fields = vertical().apply { background = round(paper, 18) }
+        settings.addView(fields)
+        row("Workspace", workspace.ifBlank { "Custom path" }, R.drawable.ic_folder) {
             choose("Workspace", folders.map { it to it } + ("" to "Custom path…"), workspace) { workspace = it }
         }
         if (workspace.isEmpty()) {
-            settings.addView(custom)
-            settings.space(8)
-        }
-        row("Agent", agentDisplayName(backend), true) {
-            choose("Agent", catalog.backends.map { it to agentDisplayName(it) }, backend, true) {
-                if (backend != it) {
-                    backend = it
-                    model = defaultModel()
-                    effort = ""
-                }
-            }
+            (custom.parent as? LinearLayout)?.removeView(custom)
+            fields.addView(custom, LinearLayout.LayoutParams(MATCH, WRAP).apply {
+                setMargins(dp(12), 0, dp(12), dp(12))
+            })
         }
         val planners = choices.mapNotNull { opt -> opt.planner(backend)?.let { opt.id to it } }
         val planner = selected?.planner(backend)
-        row("Model", if (planner != null) "Orchestrator" else selected?.label ?: "Agent default") {
+        row("Model", if (planner != null) "Orchestrator" else selected?.label ?: "Agent default", R.drawable.ic_model) {
             val options = mutableListOf("default" to "Agent default")
             choices.forEach { opt ->
                 if (opt.planner(backend) == null) options.add(opt.id to opt.label)
@@ -190,13 +236,13 @@ class NewSessionActivity : ComposerActivity() {
                 effort = ""
             }
         }
-        if (planner != null) row("Planner", planner) {
+        if (planner != null) row("Planner", planner, R.drawable.ic_model) {
             choose("Planner", planners, model) { model = it; effort = "" }
         }
         val levels = selected?.efforts.orEmpty()
         if (levels.isNotEmpty()) {
             val auto = selected?.defaultEffort?.takeIf { it.isNotBlank() }?.let { "Auto ($it)" } ?: "Auto"
-            row("Reasoning", effort.ifBlank { auto }) {
+            row("Reasoning", effort.ifBlank { auto }, R.drawable.ic_effort) {
                 choose("Reasoning", listOf("" to auto) + levels.map { it to it }, effort) { effort = it }
             }
         }

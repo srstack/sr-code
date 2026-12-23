@@ -124,11 +124,16 @@ recently pinned workspace comes first. Other workspaces follow in order of
 latest activity. Pins are local to each browser or Android server profile.
 Inside each workspace, sessions from all agents appear in order of latest
 activity. Swipe left to reveal **Archive** or **Restore**, or tap **…** for
-session actions including deletion. **Chats** shows drafts and status beside
-each agent. Tap a photo in the conversation to enlarge it. You can
+session actions including deletion. The inbox shows drafts and agent status.
+Tap the folder icon to jump to a workspace. **Archived** and **New chat**
+stay below the list. Swipe across the agent row when starting a chat to
+choose the agent before picking a model.
+
+Tap a photo in the conversation to enlarge it. You can
 also switch servers, search by project, attach multiple images, inspect tool
 output and respond to questions or approval requests. On unfolded phones
-and other wide windows, [view sessions and chat side by side](docs/images/android-unfolded.png).
+and other wide windows, [view sessions and chat side by side](docs/images/android-unfolded.png)
+or tap the panel icon to give code and tables the full width.
 
 ![Native Android session list](docs/images/android-sessions.png)
 

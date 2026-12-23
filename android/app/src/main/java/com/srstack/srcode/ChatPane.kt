@@ -15,6 +15,12 @@ import android.view.ViewGroup
 import android.widget.*
 import org.json.JSONObject
 
+// The stop shortcut only takes the send button's place for an empty composer.
+internal fun stopTarget(session: SessionItem?, hasDraft: Boolean, sending: Boolean): String? {
+    if (session == null || !session.running || session.readOnly || hasDraft || sending) return null
+    return session.activeTurn.takeIf { it.isNotBlank() }
+}
+
 internal class ChatPane(
     private val host: MainActivity,
     private val server: ServerConfig,
@@ -26,6 +32,9 @@ internal class ChatPane(
     private val photos = ChatPhotos(host, api, sessionId)
     private var backend = target.getString("backend").orEmpty()
     private var closed = false
+    private val sidebar = host.toolbarButton(R.drawable.ic_panel, "Hide sidebar") { host.toggleSidebar() }
+    private lateinit var stop: ImageView
+    private var stopping = false
     private lateinit var heading: TextView
     private lateinit var subtitle: TextView
     private lateinit var review: TextView
@@ -52,6 +61,15 @@ internal class ChatPane(
     private val handler = Handler(Looper.getMainLooper())
     private val refresh = Runnable { load() }
 
+    fun setPaneMode(wide: Boolean, visible: Boolean) {
+        sidebar.visibility = if (wide) View.VISIBLE else View.GONE
+        val title = if (visible) "Hide sidebar" else "Show sidebar"
+        if (sidebar.contentDescription != title) {
+            sidebar.contentDescription = title
+            sidebar.tooltipText = title
+        }
+    }
+
     val view: View = with(host) {
         val root = object : LinearLayout(host) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -71,7 +89,7 @@ internal class ChatPane(
             }
         }.apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(8), dp(12), dp(8))
+            setPadding(0, dp(6), 0, dp(10))
             setBackgroundColor(paper)
         }
         root.isFocusableInTouchMode = true
@@ -80,7 +98,8 @@ internal class ChatPane(
         jump = label("", 14f, accent, true).apply {
             gravity = Gravity.CENTER
             minHeight = dp(44)
-            background = ripple(soft, 22)
+            background = ripple(paper, 22, edge)
+            elevation = dp(4).toFloat()
             setPadding(dp(12), 0, dp(12), 0)
             visibility = View.GONE
             setOnClickListener {
@@ -90,19 +109,14 @@ internal class ChatPane(
             }
         }
         root.addView(horizontal().apply {
-            addView(iconAction(R.drawable.ic_back, "Back") { closeChat() }.apply {
-                background = ripple(Color.TRANSPARENT)
-            }, dp(40), dp(44))
+            setPadding(dp(4), 0, dp(4), dp(6))
+            addView(toolbarButton(R.drawable.ic_back, "Back") { closeChat() }, dp(44), dp(44))
             space(4)
-            stretch(vertical().apply { addView(heading); space(3); addView(subtitle) })
-            space(8)
-            addView(jump)
-            addView(iconAction(R.drawable.ic_more, "Session options") { options() }.apply {
-                background = ripple(Color.TRANSPARENT)
-            }, dp(42), dp(44))
+            stretch(vertical().apply { addView(heading); space(2); addView(subtitle) })
+            addView(sidebar, dp(44), dp(44))
+            addView(toolbarButton(R.drawable.ic_more, "Session options") { options() }, dp(44), dp(44))
         })
-        root.space(6)
-        root.addView(View(this).apply { setBackgroundColor(edge) }, MATCH, dp(1))
+        root.addView(dividerLine(), MATCH, 1)
         earlier = action("Load earlier messages", false) { limit += 60; load() }
         earlier.visibility = View.GONE
         list = ListView(this).apply {
@@ -132,7 +146,12 @@ internal class ChatPane(
                 }
             })
         }
-        root.stretch(list)
+        root.stretch(FrameLayout(host).apply {
+            addView(list, MATCH, MATCH)
+            addView(jump, FrameLayout.LayoutParams(WRAP, WRAP, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+                bottomMargin = dp(12)
+            })
+        })
         review = action("", false) { pending?.let { showReview(it) } }.apply {
             visibility = View.GONE
             setTextColor(color(R.color.amber))
@@ -140,12 +159,32 @@ internal class ChatPane(
             maxLines = 2
             ellipsize = android.text.TextUtils.TruncateAt.END
         }
-        root.addView(review)
-        root.space(8)
+        val dock = vertical().apply {
+            setPadding(dp(12), dp(6), dp(12), 0)
+            addView(review)
+        }
+        root.addView(dock)
         progress = label("", 13f, muted).apply { visibility = View.GONE }
-        root.addView(progress)
-        root.addView(attachmentRow)
+        dock.addView(progress)
+        dock.addView(attachmentRow)
         send = iconAction(R.drawable.ic_up, "Send message", true) { sendMessage() }
+        stop = toolbarButton(R.drawable.ic_stop, "Stop current turn") {
+            val turn = stop.tag as? String ?: return@toolbarButton
+            stopping = true
+            onAttachmentChanged()
+            background({ api.stop(sessionId, turn) }, {
+                stopping = false
+                load()
+            }, { error ->
+                stopping = false
+                onAttachmentChanged()
+                host.chatError(error)
+            })
+        }.apply {
+            visibility = View.GONE
+            setColorFilter(ink)
+            background = ripple(paper, 22, edge)
+        }
         input = input("Message ${agentDisplayName(backend)}", true).apply {
             isVerticalScrollBarEnabled = true
             setOnFocusChangeListener(null)
@@ -156,14 +195,16 @@ internal class ChatPane(
             onChange { onAttachmentChanged() }
         }
         composer = horizontal().apply {
-            background = round(color(R.color.canvas), 24, edge)
-            setPadding(dp(6), dp(5), dp(6), dp(5))
-            addView(pick)
+            gravity = Gravity.BOTTOM
+            background = round(color(R.color.canvas), 26, edge)
+            setPadding(dp(4), dp(4), dp(6), dp(4))
+            addView(pick, dp(44), dp(46))
             stretch(input)
-            addView(send)
+            addView(stop, dp(44), dp(44))
+            addView(send, dp(44), dp(44))
             visibility = if (target.getBoolean("read_only", false)) View.GONE else View.VISIBLE
         }
-        root.addView(composer)
+        dock.addView(composer, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(6) })
         root
     }
 
@@ -251,7 +292,13 @@ internal class ChatPane(
                 session?.readOnly == true -> "Read only"
                 else -> session?.model?.ifBlank { "Ready" }
             }, session?.queued?.takeIf { it > 0 }?.let { "$it queued" }).joinToString("  ·  ")
+            subtitle.setTextColor(when {
+                requests.isNotEmpty() -> host.color(R.color.amber)
+                session?.running == true -> host.color(R.color.green)
+                else -> host.muted
+            })
             updateReview(requests)
+            onAttachmentChanged()
             if (conversation != next) {
                 val old = conversation
                 val follow = old.turns.isEmpty() || following
@@ -330,6 +377,11 @@ internal class ChatPane(
         progress.text = if (failed) "Not sent. Check the chat before resending." else status
         progress.setTextColor(if (failed) host.color(R.color.danger) else host.muted)
         progress.visibility = if (status != null || failed) View.VISIBLE else View.GONE
+        val target = stopTarget(info, ready, status != null)
+        stop.tag = target
+        stop.visibility = if (target != null) View.VISIBLE else View.GONE
+        stop.available(!stopping)
+        send.visibility = if (target != null) View.GONE else View.VISIBLE
         send.available(status == null && ready)
     }
 
@@ -368,7 +420,7 @@ internal class ChatPane(
         override fun areAllItemsEnabled() = false
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View = with(host) {
             val turn = getItem(position)
-            val row = convertView as? LinearLayout ?: vertical(6, 12)
+            val row = convertView as? LinearLayout ?: vertical(18, 10)
             val index = conversation.total - count + position
             val open = expanded[index]
             val key = Triple(index, turn, open != null)
@@ -386,11 +438,11 @@ internal class ChatPane(
             val user = turn.role == "user"
             if (user) {
                 val (text, files) = splitUploads(turn.content.ifEmpty { turn.parts.joinToString("\n") { it.content } })
-                val bubble = label(text, 16f, Color.WHITE).apply {
+                val bubble = label(text, 16f, ink).apply {
                     setTextIsSelectable(true)
                     includeFontPadding = true
                     setLineSpacing(0f, 1.25f)
-                    background = round(BLUE, 19)
+                    background = round(soft, 20)
                     setPadding(dp(16), dp(12), dp(16), dp(12))
                 }
                 if (text.isNotBlank()) row.addView(bubble, LinearLayout.LayoutParams(WRAP, WRAP).apply {
@@ -408,7 +460,7 @@ internal class ChatPane(
                 return row
             }
             row.addView(horizontal().apply {
-                addView(agentIcon(backend), dp(32), dp(32))
+                addView(agentIcon(backend), dp(30), dp(30))
                 space(8)
                 stretch(label(agentDisplayName(backend), 15f, ink, true))
                 if (turn.time > 0) {
@@ -426,7 +478,7 @@ internal class ChatPane(
             val activity = turn.activitySummary()
             if (activity != null) row.addView(horizontal().apply {
                 minimumHeight = dp(44)
-                background = ripple(paper, 14, edge)
+                background = ripple(color(R.color.canvas), 12)
                 setPadding(dp(10), 0, dp(10), 0)
                 addView(icon(R.drawable.ic_down).apply {
                     rotation = if (open == null) -90f else 0f

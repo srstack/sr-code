@@ -23,7 +23,7 @@ class FormattingTest {
     @Test
     fun usesFullAgentNames() {
         assertEquals("Claude Code", agentDisplayName("claude"))
-        assertEquals("DeepSeek Harness", agentDisplayName("dsh"))
+        assertEquals("DeepSeek", agentDisplayName("dsh"))
         assertEquals("Kimi Code", agentDisplayName("kimi"))
         assertEquals("OpenCode", agentDisplayName("opencode2"))
     }

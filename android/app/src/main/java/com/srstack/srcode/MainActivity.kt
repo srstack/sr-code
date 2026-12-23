@@ -44,8 +44,9 @@ class MainActivity : ComposerActivity() {
     private val adapter = SessionAdapter()
     private lateinit var query: EditText
     private lateinit var status: TextView
-    private lateinit var tabs: LinearLayout
-    private lateinit var create: ImageView
+    private lateinit var tabs: InboxFilters
+    private lateinit var archiveFilter: TextView
+    private lateinit var create: TextView
     private lateinit var search: LinearLayout
     private var revealed: InboxRow? = null
     private val snippets = mutableMapOf<String, Pair<Long, String>>()
@@ -152,37 +153,44 @@ class MainActivity : ComposerActivity() {
         workspacePins = store.workspacePins(current.id)
         val root = vertical().apply {
             isFocusableInTouchMode = true
-            setBackgroundColor(paper)
+            setBackgroundColor(color(R.color.canvas))
         }
-        create = iconAction(R.drawable.ic_compose, "New session", true) { newSession() }
+        create = action("New chat") { newSession() }.apply {
+            background = ripple(BLUE, 28)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            val pen = getDrawable(R.drawable.ic_compose)?.mutate()?.apply {
+                setTint(Color.WHITE)
+                setBounds(0, 0, dp(20), dp(20))
+            }
+            setCompoundDrawablesRelative(pen, null, null, null)
+            compoundDrawablePadding = dp(9)
+        }
         create.available(false)
         val logo = icon(R.drawable.sr_mark, null)
         val toolbar = horizontal().apply {
-            setPadding(dp(14), dp(8), dp(12), dp(4))
+            setPadding(dp(16), dp(10), dp(6), dp(6))
             stretch(horizontal().apply {
-                addView(logo, dp(32), dp(32))
-                space(8)
+                addView(logo, dp(36), dp(36))
+                space(10)
                 stretch(vertical().apply {
-                    addView(label("Chats", 20f, ink, true).single())
+                    addView(label("SR Code", 20f, ink, true).single())
                     addView(label(current.name + " ▾", 12f, muted).single())
                 })
                 minimumHeight = dp(48)
+                background = ripple(Color.TRANSPARENT)
                 contentDescription = "Servers, ${current.name}"
                 setOnClickListener { servers() }
             })
-            addView(iconAction(R.drawable.ic_search, "Search sessions") {
+            addView(toolbarButton(R.drawable.ic_folder, "Jump to workspace") { jumpToWorkspace() }, dp(44), dp(44))
+            addView(toolbarButton(R.drawable.ic_search, "Search sessions") {
                 search.visibility = View.VISIBLE
                 query.requestFocus()
                 query.post { getSystemService(InputMethodManager::class.java).showSoftInput(query, 0) }
-            }.apply { background = ripple(Color.TRANSPARENT) }, dp(44), dp(44))
-            addView(iconAction(R.drawable.ic_refresh, "Refresh") { load(true) }.apply {
-                background = ripple(Color.TRANSPARENT)
             }, dp(44), dp(44))
-            space(4)
-            addView(create, dp(44), dp(44))
+            addView(toolbarButton(R.drawable.ic_refresh, "Refresh") { load(true) }, dp(44), dp(44))
         }
         toolbar.addOnLayoutChangeListener { _, l, _, r, _, _, _, _, _ ->
-            logo.visibility = if (r - l < dp(310)) View.GONE else View.VISIBLE
+            logo.visibility = if (r - l < dp(286)) View.GONE else View.VISIBLE
         }
         root.addView(toolbar)
         query = searchBox("Search chats or folders") {
@@ -201,22 +209,18 @@ class MainActivity : ComposerActivity() {
             }.apply { background = ripple(Color.TRANSPARENT) })
         }
         root.addView(search)
-        tabs = horizontal().apply { setPadding(dp(5), dp(2), dp(5), dp(6)) }
-        root.addView(HorizontalScrollView(this).apply {
-            isFillViewport = true
-            isHorizontalScrollBarEnabled = false
-            addView(tabs, WRAP, WRAP)
-        })
+        tabs = InboxFilters(this, ::selectFilter)
+        root.addView(tabs)
         status = label("", 14f, muted).apply {
             gravity = Gravity.CENTER
-            setPadding(0, dp(14), 0, dp(10))
+            setPadding(dp(16), dp(14), dp(16), dp(10))
         }
         root.addView(status)
         sessionList = ListView(this).apply {
             divider = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
             dividerHeight = 0
             selector = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
-            setPadding(0, dp(4), 0, dp(18))
+            setPadding(dp(10), 0, dp(10), dp(4))
             clipToPadding = false
             adapter = this@MainActivity.adapter
             setOnScrollListener(object : AbsListView.OnScrollListener {
@@ -227,7 +231,25 @@ class MainActivity : ComposerActivity() {
             })
         }
         root.stretch(sessionList)
-        workspace = Workspace(this, root).also { showScreen(it) }
+        archiveFilter = action("Archived", false) {
+            selectFilter(if (filter == SessionFilter.Archived) SessionFilter.All else SessionFilter.Archived)
+        }.apply {
+            setPadding(dp(6), dp(8), dp(6), dp(8))
+            val archive = getDrawable(R.drawable.ic_archive)?.mutate()?.apply {
+                setTint(muted)
+                setBounds(0, 0, dp(19), dp(19))
+            }
+            setCompoundDrawablesRelative(archive, null, null, null)
+            compoundDrawablePadding = dp(6)
+        }
+        root.addView(dividerLine(), MATCH, 1)
+        root.addView(horizontal().apply {
+            setPadding(dp(10), dp(10), dp(12), dp(10))
+            stretch(archiveFilter)
+            space(8)
+            stretch(create)
+        })
+        workspace = Workspace(this, root) { newSession() }.also { showScreen(it) }
         applyFilter()
         if (active) load()
     }
@@ -287,6 +309,43 @@ class MainActivity : ComposerActivity() {
         updateRows()
     }
 
+    private fun jumpToWorkspace() {
+        val groups = adapter.headers()
+        if (groups.isEmpty()) return toast("No workspaces in this view")
+        sheet("Jump to workspace") { dialog ->
+            val choices = vertical()
+            fun show(term: String) {
+                choices.removeAllViews()
+                for (row in groups) {
+                    if (!row.cwd.contains(term, true) && !row.label.contains(term, true)) continue
+                    choices.addView(horizontal().apply {
+                        minimumHeight = dp(54)
+                        background = ripple(Color.TRANSPARENT)
+                        addView(icon(if (row.pinned) R.drawable.ic_pin else R.drawable.ic_folder, accent), dp(20), dp(20))
+                        space(12)
+                        stretch(label(row.label, 16f, ink, true))
+                        addView(label(row.count.toString(), 14f, muted))
+                        setOnClickListener {
+                            dialog.dismiss()
+                            val current = adapter.headers().find { it.cwd == row.cwd && it.automation == row.automation }
+                            if (current != null) {
+                                if (current.collapsed) toggleGroup(current)
+                                sessionList.setSelectionFromTop(adapter.position(current), 0)
+                            }
+                        }
+                    })
+                }
+                if (choices.childCount == 0) choices.addView(label("No matches", 14f, muted))
+            }
+            if (groups.size > 5) {
+                addView(searchBox("Find workspace", ::show))
+                space(10)
+            }
+            addView(choices)
+            show("")
+        }
+    }
+
     private fun toggleGroup(row: SessionRow.Header) {
         if (row.automation) {
             if (unfiltered) automationsExpanded = row.collapsed
@@ -332,13 +391,15 @@ class MainActivity : ComposerActivity() {
         val pane = ChatPane(this, current, target, draft)
         chat = pane
         pane.onAttachmentChanged()
-        workspace?.show(pane.view)
+        workspace?.show(pane.view, pane::setPaneMode)
         adapter.notifyDataSetChanged()
         if (android.os.Build.VERSION.SDK_INT >= 33) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(0, requireNotNull(back))
         }
         if (active) pane.resume()
     }
+
+    internal fun toggleSidebar() { workspace?.toggleSidebar() }
 
     internal fun closeChat() {
         val pane = chat ?: return
@@ -449,7 +510,8 @@ class MainActivity : ComposerActivity() {
                 notice("Sign in to continue · Tap refresh to retry")
                 chatError(error)
             } else {
-                notice(error.message ?: "Unable to connect")
+                notice("Couldn’t refresh sessions · Tap to retry")
+                status.setOnClickListener { load(true) }
                 handler.postDelayed(refresh, 20000)
             }
         })
@@ -476,44 +538,29 @@ class MainActivity : ComposerActivity() {
     }
 
     private fun notice(message: String) {
+        status.setOnClickListener(null)
+        status.isClickable = false
         status.text = message
         status.visibility = if (message.isEmpty()) View.GONE else View.VISIBLE
     }
 
-    private fun applyFilter() {
-        tabs.removeAllViews()
-        SessionFilter.entries.forEach { item ->
-            val count = sessions.count { it.matches(item, "") }
-            val selected = item == filter
-            val tint = when {
-                selected -> accent
-                count == 0 -> muted
-                item == SessionFilter.Review -> color(R.color.amber)
-                item == SessionFilter.Unread -> accent
-                item == SessionFilter.Running -> color(R.color.green)
-                else -> muted
-            }
-            tabs.addView(vertical(5, 3).apply {
-                isSelected = selected
-                gravity = Gravity.CENTER
-                minimumHeight = dp(46)
-                background = ripple(if (selected) soft else Color.TRANSPARENT, 14)
-                addView(label(count.toString(), 16f, tint, true).apply { gravity = Gravity.CENTER })
-                space(2)
-                addView(label(item.name, 13f, tint, selected).single(), WRAP, WRAP)
-                if (selected) addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
-                    view.requestRectangleOnScreen(android.graphics.Rect(0, 0, view.width, view.height), true)
-                }
-                setOnClickListener {
-                    if (filter != item) {
-                        filteredCollapsed.clear()
-                        filteredAutomationsCollapsed = false
-                    }
-                    filter = item
-                    applyFilter()
-                }
-            }, LinearLayout.LayoutParams(WRAP, WRAP, 1f))
+    private fun selectFilter(next: SessionFilter) {
+        if (filter != next) {
+            filteredCollapsed.clear()
+            filteredAutomationsCollapsed = false
+            filter = next
+            applyFilter()
         }
+        sessionList.setSelection(0)
+    }
+
+    private fun applyFilter() {
+        tabs.bind(filter, sessions)
+        val archived = filter == SessionFilter.Archived
+        archiveFilter.isSelected = archived
+        archiveFilter.background = ripple(if (archived) soft else Color.TRANSPARENT, 24)
+        archiveFilter.setTextColor(if (archived) accent else muted)
+        archiveFilter.compoundDrawablesRelative[0]?.setTint(archiveFilter.currentTextColor)
         updateRows()
     }
 
@@ -637,13 +684,13 @@ class MainActivity : ComposerActivity() {
         private val name = label("", 15f, ink, true).single().apply {
             ellipsize = android.text.TextUtils.TruncateAt.START
         }
-        private val count = label("", 13f, muted, true)
+        private val count = label("", 12f, muted, true)
         private val pin = icon(R.drawable.ic_pin).apply {
             setPadding(dp(12), dp(12), dp(12), dp(12))
             isFocusable = false
         }
-        private val add = label("+", 23f, accent).apply {
-            gravity = Gravity.CENTER
+        private val add = icon(R.drawable.ic_plus, ink).apply {
+            setPadding(dp(11), dp(11), dp(11), dp(11))
             background = ripple(Color.TRANSPARENT, 16)
             isFocusable = false
         }
@@ -651,13 +698,8 @@ class MainActivity : ComposerActivity() {
         init {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = ripple(color(R.color.canvas), 0)
-            minimumHeight = dp(44)
-            setPadding(dp(12), 0, dp(3), 0)
             addView(arrow, dp(18), dp(18))
             space(6)
-            addView(icon(R.drawable.ic_folder, accent), dp(18), dp(18))
-            space(8)
             stretch(name)
             space(6)
             addView(count)
@@ -666,6 +708,11 @@ class MainActivity : ComposerActivity() {
         }
 
         fun bind(item: SessionRow.Header) {
+            val gap = if (item.collapsed) dp(12) else 0
+            val shape = groupSurface(paper, top = true, bottom = item.collapsed)
+            background = android.graphics.drawable.InsetDrawable(shape, 0, 0, 0, gap)
+            minimumHeight = dp(48) + gap
+            setPadding(dp(10), 0, dp(4), gap)
             arrow.rotation = if (item.collapsed) -90f else 0f
             name.text = item.label
             tooltipText = item.cwd.ifBlank { item.label }
@@ -691,6 +738,11 @@ class MainActivity : ComposerActivity() {
 
     private inner class SessionAdapter : BaseAdapter() {
         private var items = emptyList<SessionRow>()
+        fun headers() = items.filterIsInstance<SessionRow.Header>()
+        fun position(header: SessionRow.Header) = items.indexOfFirst {
+            it is SessionRow.Header && it.cwd == header.cwd && it.automation == header.automation
+        }.coerceAtLeast(0)
+
         fun replace(value: List<SessionRow>) {
             if (items == value) return
             // A poll may move a row. Only close its action if its position or
@@ -717,7 +769,7 @@ class MainActivity : ComposerActivity() {
                     val hint = sending[item.id] ?: if (sendFailed(item.id)) "Not sent · Open to retry" else draftLabel(draft?.getString("draft").orEmpty(),
                         draft?.getStringArrayList("images")?.size ?: 0)
                     val snippet = snippets[item.id]?.takeIf { it.first == item.activityAt }?.second.orEmpty()
-                    bind(row, chat?.sessionId == item.id, hint, snippet,
+                    bind(row, chat?.sessionId == item.id, hint, snippet, items.getOrNull(position + 1) !is SessionRow.Chat,
                         { sessionOptions(item) }, { toggleArchive(item) },
                         { toggleBranch(expandedRuns, item.id) }, { toggleBranch(expandedAgents, item.id) })
                     setOnClickListener { openSession(item) }
