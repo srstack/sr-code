@@ -114,3 +114,41 @@ IFS= read -r stop
 		t.Fatal(err)
 	}
 }
+
+func TestPiSteerChecksNativeState(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer writer.Close()
+	c := &client{in: writer, pending: map[string]chan rpcResponse{}}
+	r := &Runtime{workers: map[string]*worker{"s": {busy: true, streaming: true, c: c}}}
+	decoder := json.NewDecoder(reader)
+	_ = reader.SetReadDeadline(time.Now().Add(3 * time.Second))
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	resp := func(kind, data string) {
+		var req struct{ ID, Type, Message string }
+		if err := decoder.Decode(&req); err != nil || req.Type != kind || kind == "steer" && req.Message != "update" {
+			t.Fatal(req, err)
+		}
+		c.mu.Lock()
+		ch := c.pending[req.ID]
+		delete(c.pending, req.ID)
+		c.mu.Unlock()
+		ch <- rpcResponse{Success: true, Data: json.RawMessage(data)}
+	}
+	done := make(chan error, 1)
+	go func() { done <- r.Inject(ctx, "s", "update") }()
+	resp("get_state", `{"sessionId":"s","isStreaming":true}`)
+	resp("steer", `{}`)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	go func() { done <- r.Inject(ctx, "s", "update") }()
+	resp("get_state", `{"sessionId":"s","isStreaming":false}`)
+	if err := <-done; err == nil {
+		t.Fatal("accepted insertion after turn ended")
+	}
+}

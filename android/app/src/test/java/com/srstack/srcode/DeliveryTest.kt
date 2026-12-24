@@ -8,6 +8,37 @@ class DeliveryTest {
     private val second = PendingMessage("b", "Run tests")
     private val empty = Transcript(emptyList(), "", 0)
 
+    @Test fun reviewPageIdentifiesSourceAndOffset() {
+        val page = ReviewPage(31, 1, false, listOf(ReviewItem(42, "assistant", "Reply", "test", "test")))
+        assertEquals("31–31 of 31 · Newest first", page.caption("messages", 30, false))
+        assertEquals("Latest recorded plan · 1 of 31 done", page.caption("plan", 0, false))
+        assertEquals("Current turn · 1 of 31 done", page.copy(live = true).caption("plan", 0, false))
+        assertEquals("No matches", page.copy(count = 0).caption("files", 0, true))
+    }
+
+    @Test fun activityDoesNotChangeDeliveryOrDeclareTimeout() {
+        val timer = TurnActivity("scheduled", "", 1000, 301000, 2)
+        assertEquals("Scheduled · 1m 1s · +1", timer.label(240500))
+        assertEquals("Waiting for timer", timer.label(301000))
+        assertEquals("No new activity for 1m 30s", timer.label(391000))
+        val response = TurnActivity("responding", "", 1000)
+        assertEquals("Responding", response.label(12999))
+        assertEquals("Waiting for agent", response.label(13000))
+        val state = Delivery(active = "a", items = listOf(head), activity = timer)
+        assertTrue(state.sameQueue(state.copy(activity = response)))
+        assertFalse(state.sameQueue(state.copy(active = "b")))
+    }
+
+    @Test fun queueOptionsRespectAgentAndDeliveryState() {
+        val first = head.copy(unconfirmed = false)
+        val running = Delivery(active = "turn", items = listOf(first, second), canSteer = true)
+        assertEquals(listOf(QueueAction.Insert, QueueAction.Next, QueueAction.Edit, QueueAction.Remove), running.actionsFor(second))
+        assertFalse(QueueAction.Next in running.actionsFor(first))
+        assertFalse(QueueAction.Insert in running.copy(canSteer = false).actionsFor(second))
+        assertEquals(listOf(QueueAction.Remove), running.actionsFor(head))
+        assertEquals(listOf(QueueAction.Remove), running.actionsFor(first.copy(managed = true)))
+    }
+
     @Test fun idleWithoutBacklogSendsNormally() {
         val state = Delivery()
         assertFalse(state.blocked)

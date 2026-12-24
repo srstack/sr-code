@@ -42,6 +42,7 @@ type AsyncQuestion struct {
 
 // TurnPart is one segment within a grouped assistant turn.
 type TurnPart struct {
+	Plan         []PlanStep      `json:"-"` // structured tool input for session review
 	Type         string          `json:"type"`
 	Questions    []AsyncQuestion `json:"questions,omitempty"`
 	QuestionID   string          `json:"question_id,omitempty"`
@@ -94,6 +95,7 @@ func (t *Turn) StampPartDurations() {
 // CacheRead/CacheWrite are counted separately, never inside Input. A turn's
 // total input is Input + CacheRead + CacheWrite.
 type TokenUsage struct {
+	Thought    int64 `json:"thought,omitempty"`
 	Input      int64 `json:"input"`
 	Output     int64 `json:"output"`
 	CacheRead  int64 `json:"cache_read,omitempty"`

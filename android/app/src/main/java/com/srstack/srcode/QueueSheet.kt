@@ -5,7 +5,7 @@ import android.app.AlertDialog
 import android.app.Dialog
 import android.widget.LinearLayout
 
-internal fun Activity.messageQueue(state: Delivery, change: (String, Boolean) -> Unit): Dialog =
+internal fun Activity.messageQueue(state: Delivery, change: (String, QueueAction, String) -> Unit): Dialog =
     sheet(state.caption) { dialog ->
         fun LinearLayout.message(title: String, text: String) {
             addView(label(title, 14f, muted, true))
@@ -25,7 +25,7 @@ internal fun Activity.messageQueue(state: Delivery, change: (String, Boolean) ->
             space(12)
             addView(action(if (first.unconfirmed) "Retry and resume" else "Resume queue") {
                 dialog.dismiss()
-                change(first.id, true)
+                change(first.id, QueueAction.Resume, "")
             })
             space(18)
         }
@@ -37,17 +37,43 @@ internal fun Activity.messageQueue(state: Delivery, change: (String, Boolean) ->
             space(14)
             val model = if (item.model.isBlank()) "" else " · " + item.model
             message("Message " + (index + 1) + model, item.displayText())
-            val remove = action("Remove from queue", false) {
-                AlertDialog.Builder(this@messageQueue)
-                    .setTitle("Remove this message?")
-                    .setMessage(truncated(item.displayText(), 180))
-                    .setNegativeButton("Cancel", null)
-                    .setPositiveButton("Remove") { _, _ ->
-                        dialog.dismiss()
-                        change(item.id, false)
-                    }.show()
+            val options = state.actionsFor(item)
+            fun applyAction(action: QueueAction, text: String = "") {
+                dialog.dismiss()
+                change(item.id, action, text)
             }
-            addView(remove)
+            if (item.unconfirmed) addView(label("Check delivery before retrying.", 14f, color(R.color.amber)))
+            addView(horizontal().apply {
+                if (QueueAction.Insert in options) stretch(action("Insert", false) { applyAction(QueueAction.Insert) })
+                if (QueueAction.Next in options) stretch(action("Send next", false) { applyAction(QueueAction.Next) })
+                addView(action("•••", false) {
+                    sheet("Message " + (index + 1)) { more ->
+                        if (QueueAction.Edit in options) addView(action("Edit message", false) {
+                            more.dismiss()
+                            val (body, files) = splitUploads(item.text)
+                            val editor = input("Message", multiline = true).apply { setText(body); setSelection(body.length) }
+                            AlertDialog.Builder(this@messageQueue)
+                                .setTitle("Edit queued message")
+                                .setMessage(files.takeIf { it.isNotEmpty() }?.joinToString(" · ") { "📎 " + it.name })
+                                .setView(editor)
+                                .setNegativeButton("Cancel", null)
+                                .setPositiveButton("Save") { _, _ ->
+                                    val next = editor.text.toString()
+                                    if (next.isNotBlank() || files.isNotEmpty()) applyAction(QueueAction.Edit, next)
+                                    else toast("A queued message cannot be empty")
+                                }.show()
+                        })
+                        addView(action("Remove from queue", false) {
+                            more.dismiss()
+                            AlertDialog.Builder(this@messageQueue)
+                                .setTitle("Remove this message?")
+                                .setMessage(truncated(item.displayText(), 180))
+                                .setNegativeButton("Cancel", null)
+                                .setPositiveButton("Remove") { _, _ -> applyAction(QueueAction.Remove) }.show()
+                        })
+                    }
+                }.apply { contentDescription = "Message options" })
+            })
             space(14)
         }
     }

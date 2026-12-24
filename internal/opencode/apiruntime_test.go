@@ -52,6 +52,8 @@ func TestRejectedModelNeverPostsPrompt(t *testing.T) {
 	var acknowledgements atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/api/session/persistent":
+			_, _ = w.Write([]byte(`{"data":{"model":{"providerID":"p","id":"m","variant":"persistent"}}}`))
 		case "/api/session/s", "/api/session/ignored":
 			_, _ = w.Write([]byte(`{"data":{"model":{"providerID":"p","id":"m","variant":"low"}}}`))
 		case "/api/session/ignored/model":
@@ -79,6 +81,12 @@ func TestRejectedModelNeverPostsPrompt(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt := NewAPIRuntime("true", dir, nil, nil, nil)
+	if err := rt.confirmModel(t.Context(), "persistent", "p/m"); err == nil {
+		t.Fatal("persistent variant remained active after selecting the default")
+	}
+	if err := rt.confirmModel(t.Context(), "persistent", "p/m#persistent"); err != nil {
+		t.Fatal(err)
+	}
 	if ch, err := rt.SendWithModel(t.Context(), "s", "blocked", dir, "p/m#high"); err == nil || ch != nil || !strings.Contains(err.Error(), "switch model") {
 		t.Fatalf("unexpected send result: %v %v", ch, err)
 	}
@@ -194,5 +202,38 @@ func TestToolOutputAndMetadataSurviveShadow(t *testing.T) {
 		if tc.name == "edit" && (len(parts[0].ToolEdits) != 1 || !strings.Contains(parts[0].Content, "missing")) {
 			t.Fatal(parts[0])
 		}
+	}
+}
+
+func TestInsertIntoRunningOpenCode(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", dir)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p struct {
+			Text, Delivery string
+			Resume         *bool
+		}
+		if r.URL.Path != "/api/session/s/prompt" || r.Method != "POST" || json.NewDecoder(r.Body).Decode(&p) != nil || p.Delivery != "steer" || p.Resume == nil || *p.Resume || p.Text != "update" {
+			t.Error("wrong insertion payload")
+		}
+		_, _ = w.Write([]byte(`{"data":{"sessionID":"s","id":"m","delivery":"steer"}}`))
+	}))
+	defer srv.Close()
+	if err := os.MkdirAll(filepath.Dir(v2ServicePath()), 0700); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(v2Service{URL: srv.URL})
+	if err := os.WriteFile(v2ServicePath(), b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	rt := NewAPIRuntime("true", dir, nil, nil, nil)
+	turn := &apiTurn{accepting: true}
+	rt.inflight["s"] = turn
+	if err := rt.Inject(t.Context(), "s", "update"); err != nil || rt.inflight["s"] != turn {
+		t.Fatal("stream replaced or injection failed", err)
+	}
+	turn.accepting = false
+	if rt.CanSteer("s") || rt.Inject(t.Context(), "s", "update") == nil {
+		t.Fatal("injected into settled session")
 	}
 }

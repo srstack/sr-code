@@ -20,6 +20,7 @@ class ApiClient(private val server: ServerConfig) {
             backend = item.optString("backend"),
             status = item.optString("status"),
             autoApprove = item.optBoolean("auto_approve"),
+            autoReview = item.optBoolean("auto_review"),
             archived = item.optBoolean("archived"),
             subagent = item.optBoolean("is_subagent"),
             parentId = item.optString("parent_id"),
@@ -47,8 +48,8 @@ class ApiClient(private val server: ServerConfig) {
             body = JSONObject().put("unread_at", stamp), expectedStatus = 204)
     }
 
-    fun autoApprove(id: String, enabled: Boolean) {
-        request("POST", "/api/sessions/${encode(id)}/auto-approve", body = JSONObject().put("enabled", enabled))
+    fun autoApprove(id: String, enabled: Boolean, review: Boolean = false) {
+        request("POST", "/api/sessions/${encode(id)}/auto-approve", body = JSONObject().put("enabled", enabled).put("auto_review", review))
     }
 
     fun deleteSession(id: String) {
@@ -106,9 +107,10 @@ class ApiClient(private val server: ServerConfig) {
         return ModelCatalog(backends, models, backends.associateWith { defaults?.optString(it).orEmpty() })
     }
 
-    fun createSession(cwd: String, prompt: String, backend: String, model: String, autoApprove: Boolean, images: List<PickedImage>): String {
+    fun createSession(cwd: String, prompt: String, backend: String, model: String, autoApprove: Boolean, images: List<PickedImage>, review: Boolean = false): String {
         val body = JSONObject()
             .put("auto_approve", autoApprove)
+            .put("auto_review", review)
             .put("cwd", cwd)
             .put("initial_message", prompt)
             .put("backend", backend)
@@ -140,7 +142,9 @@ class ApiClient(private val server: ServerConfig) {
                         )
                     }
                 }
-                add(TurnItem(turn.optString("role"), turn.optString("content"), parts, timestamp(turn.optString("ts"))))
+                val usage = turn.optJSONObject("usage")
+                val tokens = listOf("input", "output", "cache_read", "cache_write").sumOf { usage?.optLong(it) ?: 0L }
+                add(TurnItem(turn.optString("role"), turn.optString("content"), parts, timestamp(turn.optString("ts")), tokens))
             }
         }
         return Transcript(turns, response.header("X-Transcript-Unread"),
@@ -162,24 +166,61 @@ class ApiClient(private val server: ServerConfig) {
         }
     }.filter { it.isNotBlank() }.joinToString("\n")
 
+    fun forkSession(id: String, uuid: String): SessionItem {
+        val data = request("POST", "/api/sessions/${encode(id)}/fork",
+            body = JSONObject().put("after_uuid", uuid), expectedStatus = 201).jsonObject()
+        return sessionInfo(data.getString("id"))
+    }
+
+    fun sessionReview(id: String, scope: String, query: String, offset: Int): ReviewPage {
+        val result = request("POST", "/api/sessions/${encode(id)}/review",
+            body = JSONObject().put("scope", scope).put("query", query).put("offset", offset)).jsonObject()
+        val items = result.getJSONArray("items")
+        return ReviewPage(result.getInt("count"), result.optInt("completed"), result.optBoolean("live"),
+            List(items.length()) { i ->
+                val row = items.getJSONObject(i)
+                ReviewItem(row.getInt("turn"), row.getString("kind"), row.getString("title"),
+                    row.getString("excerpt"), row.getString("text"), row.optString("fork"), row.optBoolean("clipped"))
+            })
+    }
+
+    fun exportMarkdown(id: String, output: java.io.OutputStream) {
+        val connection = connect("/api/sessions/${encode(id)}/export.md")
+        try {
+            if (connection.responseCode != 200 || connection.contentType?.startsWith("text/markdown") != true) {
+                throw ApiException(connection.responseCode, "Unable to export this conversation")
+            }
+            connection.inputStream.use { it.copyTo(output) }
+        } finally {
+            connection.disconnect()
+        }
+    }
+
     fun stop(sessionId: String, turn: String): Delivery {
         require(turn.isNotBlank())
         return request("DELETE", "/api/sessions/${encode(sessionId)}/send?turn=${encode(turn)}")
             .jsonObject().getJSONObject("state").delivery()
     }
 
-    fun updateQueue(sessionId: String, item: String, resume: Boolean): Delivery {
-        val path = "/api/sessions/${encode(sessionId)}/queue/${encode(item)}"
-        val response = if (resume) request("POST", "$path/resume") else request("DELETE", path)
-        return response.jsonObject().getJSONObject("state").delivery()
+    fun updateQueue(sessionId: String, item: String, action: QueueAction, turn: String, text: String = ""): Delivery {
+        val base = "/api/sessions/${encode(sessionId)}"
+        val path = "$base/queue/${encode(item)}"
+        val response = when (action) {
+            QueueAction.Remove -> request("DELETE", path).jsonObject()
+            QueueAction.Resume -> request("POST", "$path/resume").jsonObject()
+            QueueAction.Insert -> submit(base, "steer", JSONObject().put("item", item).put("after", turn))
+            QueueAction.Edit, QueueAction.Next -> request("POST", path,
+                body = JSONObject().put("action", action.name.lowercase()).put("text", text)).jsonObject()
+        }
+        return response.getJSONObject("state").delivery()
     }
 
-    fun send(sessionId: String, text: String, after: String, images: List<PickedImage>, uploading: (Int) -> Unit): SendResult {
+    fun send(sessionId: String, text: String, after: String, images: List<PickedImage>, insert: Boolean = false, model: String = "", uploading: (Int) -> Unit): SendResult {
         // Recheck before uploading. A stopped or failed turn can have left
         // a paused FIFO since the last poll, including on another device.
         val current = sessionInfo(sessionId).delivery
         if (current.blocked) return SendResult.Blocked(current)
-        if (after.isNotBlank() && current.active != after) {
+        if ((insert && (!current.canSteer || after.isBlank())) || (after.isNotBlank() && current.active != after)) {
             throw ApiException(409, "The active turn changed. Check the conversation before sending.")
         }
         val references = images.mapIndexed { index, image ->
@@ -188,13 +229,20 @@ class ApiClient(private val server: ServerConfig) {
             "[file: " + result.jsonObject().getString("path") + "]"
         }
         val prompt = (listOf(text) + references).filter { it.isNotBlank() }.joinToString("\n")
-        val response = request(
-            "POST",
-            "/api/sessions/${encode(sessionId)}/send",
-            body = JSONObject().put("text", prompt).put("after", current.active),
-            expectedStatus = 202,
-        ).jsonObject()
+        val action = if (insert) "steer" else "send"
+        val response = submit("/api/sessions/${encode(sessionId)}", action, JSONObject()
+            .put("text", prompt).put("after", current.active).put("model", model))
         return SendResult.Accepted(response.getJSONObject("state").delivery(), response.optBoolean("queued"))
+    }
+
+    private fun submit(base: String, action: String, body: JSONObject): JSONObject {
+        val requestId = java.util.UUID.randomUUID().toString()
+        return try {
+            request("POST", "$base/$action", body = body.put("request_id", requestId), expectedStatus = 202).jsonObject()
+        } catch (error: IOException) {
+            if (error is ApiException) throw error
+            request("GET", "$base/receipts/$requestId", expectedStatus = 202).jsonObject()
+        }
     }
 
     fun interactions(sessionId: String? = null): List<PendingInteraction> {
@@ -318,11 +366,15 @@ private fun JSONObject.delivery(): Delivery {
     return Delivery(
         active = optString("active"),
         prompt = optString("active_prompt"),
+        canSteer = optBoolean("can_steer"),
+        activity = optJSONObject("activity")?.let {
+            TurnActivity(it.optString("phase"), it.optString("message"), it.optLong("updated"), it.optLong("until"), it.optInt("background"))
+        },
         paused = optBoolean("paused"),
         stopping = optBoolean("stopping"),
         items = List(queue.length()) { index ->
             val item = queue.getJSONObject(index)
-            PendingMessage(item.getString("id"), item.getString("text"), item.optString("model"), item.optBoolean("unconfirmed"))
+            PendingMessage(item.getString("id"), item.getString("text"), item.optString("model"), item.optBoolean("unconfirmed"), item.optBoolean("managed"))
         },
     )
 }

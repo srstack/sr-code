@@ -9,7 +9,7 @@ import (
 
 var profile = acpsession.Profile{
 	Name: "dsh", Args: []string{"--profile", "acp"},
-	EffortID: "reasoning_effort", ModelChoice: modelChoice,
+	EffortID: "reasoning_effort", ModelChoice: modelChoice, Open: openWithSteering,
 }
 
 type Runtime = acpsession.Runtime

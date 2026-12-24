@@ -285,3 +285,18 @@ func (m *Manager) Steer(ctx context.Context, id, turnID, text string) error {
 		"input": []map[string]any{{"type": "text", "text": text, "text_elements": []any{}}},
 	}, nil)
 }
+
+// ActiveTurn returns the provider's turn ID, never the router's queue token.
+func (m *Manager) ActiveTurn(id string) string {
+	m.mu.Lock()
+	w := m.workers[id]
+	if w == nil || w.ready != nil || !w.busy {
+		m.mu.Unlock()
+		return ""
+	}
+	c := w.client
+	m.mu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.active[id]
+}

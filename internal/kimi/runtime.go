@@ -41,7 +41,7 @@ func NewRuntime(cmd string, hooks *hook.Manager, maxLive int, logger *slog.Logge
 	}
 	r := &Runtime{logger: logger}
 	r.Runtime = acpsession.NewRuntime(acpsession.Profile{
-		Name: "Kimi Code", Args: []string{"acp"}, EffortID: "thinking", TextDeltas: true,
+		Name: "Kimi Code", Args: []string{"acp"}, EffortID: "thinking", TextDeltas: true, Steering: true,
 		AfterPrompt: r.afterPrompt,
 	}, cmd, hooks, maxLive, logger)
 	return r

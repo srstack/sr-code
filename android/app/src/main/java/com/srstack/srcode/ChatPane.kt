@@ -37,6 +37,12 @@ internal class ChatPane(
     private lateinit var stop: ImageView
     private var stopping = false
     private var delivery = Delivery()
+    private lateinit var insert: TextView
+    private var nextModel = draft?.getString("nextModel").orEmpty()
+    fun selectVariant(model: String) {
+        nextModel = model
+        onAttachmentChanged()
+    }
     private var changingQueue = false
     private var queueSheet: Dialog? = null
     private lateinit var queueBar: TextView
@@ -88,6 +94,7 @@ internal class ChatPane(
                 var available = height
                 if (attachmentRow.visibility == VISIBLE) available -= dp(84)
                 if (review.visibility == VISIBLE) available -= dp(48)
+                if (insert.visibility == VISIBLE) available -= dp(48)
                 if (queueBar.visibility == VISIBLE) available -= dp(48)
                 if (progress.visibility == VISIBLE) available -= progress.lineHeight
                 val lines = draftLines(available, input.lineHeight)
@@ -184,6 +191,8 @@ internal class ChatPane(
             compoundDrawablePadding = dp(8)
         }
         dock.addView(queueBar)
+        insert = action("Insert into current turn", false) { sendMessage(true) }.apply { visibility = View.GONE }
+        dock.addView(insert)
         dock.addView(attachmentRow)
         send = iconAction(R.drawable.ic_up, "Send message", true) { sendMessage() }
         stop = toolbarButton(R.drawable.ic_stop, "Stop current turn") {
@@ -229,6 +238,7 @@ internal class ChatPane(
 
     fun saveDraft() = Bundle().apply {
         putString("draft", input.text.toString())
+        putString("nextModel", nextModel)
         host.saveImages(this)
     }
 
@@ -322,7 +332,8 @@ internal class ChatPane(
                 delivery.blocked -> delivery.caption
                 requests == null -> "Reviews unavailable"
                 requests.isNotEmpty() -> "Review"
-                delivery.active.isNotEmpty() || session?.running == true -> "Running"
+                delivery.active.isNotEmpty() -> delivery.activity?.label(System.currentTimeMillis()) ?: "Running"
+                session?.running == true -> "Running"
                 next.turns.isEmpty() -> "Waiting for messages"
                 session?.readOnly == true -> "Read only"
                 else -> session?.model?.ifBlank { "Ready" }
@@ -408,7 +419,7 @@ internal class ChatPane(
 
     private fun applyDelivery(next: Delivery) {
         if (delivery != next) {
-            queueSheet?.dismiss()
+            if (!delivery.sameQueue(next)) queueSheet?.dismiss()
             delivery = next
         }
         renderQueue()
@@ -430,19 +441,20 @@ internal class ChatPane(
     private fun showQueue() {
         if (closed || changingQueue || queueSheet?.isShowing == true) return
         val snapshot = delivery
-        queueSheet = host.messageQueue(snapshot) { id, resume ->
+        queueSheet = host.messageQueue(snapshot) { id, action, text ->
             if (closed || changingQueue) return@messageQueue
-            if (delivery != snapshot) {
+            if (!delivery.sameQueue(snapshot)) {
                 host.toast("Queue changed. Check the current messages.")
                 return@messageQueue
             }
             changingQueue = true
             queueBar.available(false)
             onAttachmentChanged()
-            background({ api.updateQueue(sessionId, id, resume) }, { next ->
+            background({ api.updateQueue(sessionId, id, action, snapshot.active, text) }, { next ->
                 changingQueue = false
                 applyDelivery(next)
-                if (resume) bottom()
+                if (action == QueueAction.Resume) bottom()
+                if (action == QueueAction.Insert) host.toast("Inserted into current turn")
                 load()
             }, { error ->
                 changingQueue = false
@@ -466,7 +478,7 @@ internal class ChatPane(
         val status = host.sendStatus(sessionId)
         val ready = input.text.isNotBlank() || host.attachments.isNotEmpty()
         val failed = ready && host.sendFailed(sessionId)
-        progress.text = if (failed) "Not sent. Check the chat before resending." else status
+        progress.text = if (failed) "Delivery unconfirmed. Check before resending." else status
         progress.setTextColor(if (failed) host.color(R.color.danger) else host.muted)
         progress.visibility = if (status != null || failed) View.VISIBLE else View.GONE
         val target = stopTarget(info, ready, status != null)?.takeIf { it == delivery.active }
@@ -474,8 +486,12 @@ internal class ChatPane(
         stop.visibility = if (target != null) View.VISIBLE else View.GONE
         stop.available(!stopping && !delivery.stopping)
         send.visibility = if (target != null) View.GONE else View.VISIBLE
+        insert.visibility = if (delivery.canSteer && delivery.active.isNotBlank() && !delivery.blocked && ready)
+            View.VISIBLE else View.GONE
+        insert.available(status == null && !changingQueue && !stopping)
         val queued = delivery.active.isNotBlank()
         val hint = when {
+            nextModel.isNotBlank() -> "Next · " + nextModel.substringAfterLast('/')
             delivery.stopping -> "Stopping…"
             delivery.blocked -> "Queue paused"
             queued -> "Queue a follow-up…"
@@ -490,7 +506,7 @@ internal class ChatPane(
         send.available(status == null && ready && !changingQueue && !stopping && !delivery.stopping)
     }
 
-    private fun sendMessage() {
+    private fun sendMessage(steer: Boolean = false) {
         val draft = input.text.toString()
         val images = host.attachments
         if (draft.isBlank() && images.isEmpty()) return
@@ -498,10 +514,11 @@ internal class ChatPane(
             showQueue()
             return
         }
-        host.sendMessage(server, sessionId, draft, images, delivery.active)
+        host.sendMessage(server, sessionId, draft, images, delivery.active, steer, nextModel)
     }
 
-    fun sent(draft: String, images: List<PickedImage>, state: Delivery) {
+    fun sent(draft: String, images: List<PickedImage>, state: Delivery, model: String) {
+        if (nextModel == model) nextModel = ""
         applyDelivery(state)
         if (input.text.toString() == draft) input.text.clear()
         val sent = images.map { it.uri }.toSet()
@@ -513,7 +530,7 @@ internal class ChatPane(
 
     private fun findMessages() {
         val start = conversation.total - conversation.turns.size
-        reader = host.searchMessages(conversation.turns) { position, term ->
+        reader = host.searchMessages(conversation.turns, ::openReview) { position, term ->
             val index = start + position - (conversation.total - conversation.turns.size)
             if (closed || index !in conversation.turns.indices) return@searchMessages
             list.smoothScrollBy(0, 0)
@@ -521,6 +538,25 @@ internal class ChatPane(
             jumpPending = false
             list.revealMessage(index + list.headerViewsCount, term)
             showJump(false)
+        }
+    }
+
+    private fun openReview(scope: String, term: String) {
+        reader = host.sessionReview(api, sessionId, scope, term, ::canQuote, { uuid ->
+            background({ api.forkSession(sessionId, uuid) }, host::openSession, host::chatError)
+        }) { item ->
+            if (canQuote()) {
+                when (item.kind) {
+                    "user" -> {
+                        if (input.text.isNotEmpty()) input.append("\n\n")
+                        input.append(item.text)
+                        input.setSelection(input.length())
+                        input.requestFocus()
+                    }
+                    "file" -> appendQuote(item.title + "\n" + item.text)
+                    else -> appendQuote(item.text)
+                }
+            }
         }
     }
 
@@ -680,6 +716,10 @@ internal class ChatPane(
                         if (show) open.add(partIndex) else open.remove(partIndex)
                     })
                 } else row.addView(reply(part.content, unwrapped.getOrPut(index to partIndex) { mutableSetOf() }))
+            }
+            if (turn.tokens > 0 && backend == "agy") {
+                row.space(8)
+                row.addView(label("%,d tokens".format(turn.tokens), 13f, muted))
             }
             if (open == null && (activity != null || text.isNotEmpty())) {
                 if (row.childCount > 0) row.space(10)

@@ -406,6 +406,11 @@ func (s *replayTurnState) flushAssistant() {
 
 func (s *replayTurnState) feed(u acp.Update) {
 	switch u.SessionUpdate {
+	case "usage_update":
+		if latest := turnUsage(u.Meta); latest != nil {
+			s.flushAssistant()
+			s.write(usageLine(s.sessionID, latest, s.nextTime()))
+		}
 	case "user_message_chunk":
 		s.flushAssistant()
 		s.pendingUser.WriteString(u.Text())

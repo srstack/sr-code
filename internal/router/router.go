@@ -84,11 +84,17 @@ type sendToken struct {
 	cancel                       context.CancelFunc
 	starting, interrupt, stopped chan struct{}
 	stopping, hold, finished     bool
+	userSeen                     bool
+	inserted                     string     // last confirmed in-turn prompt, separate from the original queue item
 	webPrompt                    *QueueItem // only exposed to this session, never to global subscribers
 	restore                      bool       // failed to start or delivery could not be confirmed
 	lastStatus                   string     // deduplicate bursts of reasoning notifications
 	terminal                     bool       // written by the stream reader before releaseSend
 	hasReply                     bool       // assistant output observed before the terminal event
+	plan                         []core.PlanStep
+	activity                     Activity
+	tools                        map[string]string
+	steering                     chan struct{}
 	previewMu                    sync.Mutex
 	preview                      strings.Builder // uncommitted answer deltas
 	answerParts                  []string        // committed public text in this turn only
@@ -431,6 +437,15 @@ func (r *Router) SessionPath(id string) (string, bool) {
 	return r.discovery.Path(id)
 }
 
+// CanFork reports actual backend support for the recorded session.
+func (r *Router) CanFork(s core.Session) bool {
+	// A warm process is idle between turns.
+	if s.Status != core.StatusIdle && s.Status != core.StatusLive {
+		return false
+	}
+	return r.backends[r.backendOf(s.ID)].Forker != nil && !r.subagentReadOnly(s)
+}
+
 // ForkSession asks the source backend to branch the conversation after the
 // turn containing afterUUID and returns the new session id.
 func (r *Router) ForkSession(srcID, afterUUID string) (string, error) {
@@ -705,9 +720,20 @@ func (r *Router) runSend(ctx context.Context, sessionID, prompt, cwd, model stri
 }
 
 func (r *Router) publishTurn(id string, tok *sendToken, asm backendpkg.Assembler, ev sender.StreamEvent, started time.Time) []*jsonl.TurnPart {
+	if ev.Type == backendpkg.EventPlan {
+		if steps := core.ParsePlan(ev.Raw); steps != nil {
+			tok.previewMu.Lock()
+			tok.plan = steps
+			tok.previewMu.Unlock()
+		}
+		return nil
+	}
 	// Many agents emit one thought notification per token. Preserve room in
 	// the bounded broker for answer text and tool events.
 	if ev.Type == backendpkg.EventTurnStatus {
+		tok.previewMu.Lock()
+		tok.track(ev, nil)
+		tok.previewMu.Unlock()
 		if status := string(ev.Raw); status == tok.lastStatus {
 			return nil
 		}
@@ -755,8 +781,13 @@ func (r *Router) publishTurn(id string, tok *sendToken, asm backendpkg.Assembler
 	}
 	// Pair the snapshot and subscription with publication. The assembler
 	// can commit text from different raw record types on each backend.
+	if ev.Type == backendpkg.EventProcessStarted || ev.Type == backendpkg.EventTurnUser {
+		tok.previewMu.Lock()
+		tok.track(ev, nil)
+		tok.previewMu.Unlock()
+	}
 	if isControlEvent(ev.Type) && ev.Type != backendpkg.EventPartDelta && ev.Type != backendpkg.EventPart {
-		return r.publishStream(id, asm, ev)
+		return r.publishStream(id, tok, asm, ev)
 	}
 	tok.previewMu.Lock()
 	defer tok.previewMu.Unlock()
@@ -766,7 +797,8 @@ func (r *Router) publishTurn(id string, tok *sendToken, asm backendpkg.Assembler
 			tok.preview.WriteString(d.Delta)
 		}
 	}
-	parts := r.publishStream(id, asm, ev)
+	parts := r.publishStream(id, tok, asm, ev)
+	tok.track(ev, parts)
 	// Some native logs lag behind the live stream, including tool-only replies.
 	if len(parts) > 0 || ev.Type == backendpkg.EventPart || tok.preview.Len() > 0 {
 		tok.hasReply = true
@@ -824,7 +856,7 @@ func lineTimestamp(raw json.RawMessage) time.Time {
 	return o.Timestamp
 }
 
-func (r *Router) publishStream(sessionID string, asm backendpkg.Assembler, ev sender.StreamEvent) []*jsonl.TurnPart {
+func (r *Router) publishStream(sessionID string, tok *sendToken, asm backendpkg.Assembler, ev sender.StreamEvent) []*jsonl.TurnPart {
 	if ev.Type == backendpkg.EventRuntime {
 		var runtime core.SessionRuntime
 		if json.Unmarshal(ev.Raw, &runtime) == nil {
@@ -866,7 +898,14 @@ func (r *Router) publishStream(sessionID string, asm backendpkg.Assembler, ev se
 			// transcript truth-up; no event needed.
 			continue
 		}
-		raw, mErr := json.Marshal(map[string]any{"role": "user", "content": t.Content, "ts": t.Time})
+		// Codex and Pi publish the actual inserted user message in their
+		// running transcript. Start the next bubble at that exact boundary.
+		inserted := tok.userSeen && tok.logsInsert()
+		tok.userSeen = true
+		if inserted {
+			tok.beginReply(t.Content)
+		}
+		raw, mErr := json.Marshal(map[string]any{"role": "user", "content": t.Content, "ts": t.Time, "steered": inserted})
 		if mErr == nil {
 			r.broker.Publish(broker.Event{SessionID: sessionID, Type: backendpkg.EventTurnUser, Raw: raw})
 		}
@@ -1512,6 +1551,13 @@ func (r *Router) StartSessionWithBackend(backend, cwd, initialMsg, model string)
 // the first prompt. Existing sessions and clients without this choice keep
 // their current approval behavior.
 func (r *Router) StartSessionWithApproval(backend, cwd, initialMsg, model string, autoApprove bool) (string, error) {
+	return r.StartSessionWithPolicy(backend, cwd, initialMsg, model, autoApprove, false)
+}
+
+func (r *Router) StartSessionWithPolicy(backend, cwd, initialMsg, model string, autoApprove, review bool) (string, error) {
+	if review && (backend != "agy" || autoApprove) {
+		return "", errors.New("native review requires Antigravity without blanket approval")
+	}
 	cwd, err := validateCreateInputs(cwd, initialMsg)
 	if err != nil {
 		return "", err
@@ -1522,7 +1568,7 @@ func (r *Router) StartSessionWithApproval(backend, cwd, initialMsg, model string
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	id, ch, tok, err := r.beginNewSession(ctx, cancel, cwd, initialMsg, model, backend, autoApprove)
+	id, ch, tok, err := r.beginNewSession(ctx, cancel, cwd, initialMsg, model, backend, autoApprove, review)
 	if err != nil {
 		cancel()
 		return "", err
@@ -1566,7 +1612,7 @@ func (r *Router) resolveCreateBackend(ctx context.Context, backend, model string
 	return backend, nil
 }
 
-func (r *Router) beginNewSession(ctx context.Context, cancel context.CancelFunc, cwd, prompt, model, backendName string, autoApprove bool) (string, <-chan sender.StreamEvent, *sendToken, error) {
+func (r *Router) beginNewSession(ctx context.Context, cancel context.CancelFunc, cwd, prompt, model, backendName string, autoApprove, review bool) (string, <-chan sender.StreamEvent, *sendToken, error) {
 	if _, err := r.transcriptForBackend(backendName); err != nil {
 		return "", nil, nil, err
 	}
@@ -1574,9 +1620,11 @@ func (r *Router) beginNewSession(ctx context.Context, cancel context.CancelFunc,
 	if rt == nil {
 		return "", nil, nil, readOnlyError(backendName)
 	}
-	req := backendpkg.StartRequest{Cwd: cwd, Prompt: prompt, Model: model}
+	req := backendpkg.StartRequest{Cwd: cwd, Prompt: prompt, Model: model, AutoReview: review}
 	var enabledID string
-	if autoApprove {
+	if review {
+		req.OnSessionID = func(id string) { r.hooks.SetApproval(id, false, true); enabledID = id }
+	} else if autoApprove {
 		req.OnSessionID = func(id string) {
 			if !r.hooks.IsAutoApprove(id) {
 				r.hooks.SetAutoApprove(id, true)
@@ -1592,7 +1640,7 @@ func (r *Router) beginNewSession(ctx context.Context, cancel context.CancelFunc,
 		}
 		return "", nil, nil, err
 	}
-	tok := &sendToken{id: rand.Text(), backend: backendName, cancel: cancel}
+	tok := &sendToken{id: rand.Text(), backend: backendName, cancel: cancel, activity: waitingActivity()}
 	now := time.Now()
 	r.sendMu.Lock()
 	r.activeSend[id] = tok
@@ -1673,7 +1721,7 @@ func (r *Router) CreateSessionWithBackend(ctx context.Context, cwd, initialMsg, 
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	sessionID, ch, tok, err := r.beginNewSession(waitCtx, cancel, cwd, initialMsg, model, backend, false)
+	sessionID, ch, tok, err := r.beginNewSession(waitCtx, cancel, cwd, initialMsg, model, backend, false, false)
 	if err != nil {
 		return "", "", err
 	}
@@ -1711,7 +1759,7 @@ func (r *Router) CreateSessionRelayedWithBackend(cwd, initialMsg, backend, model
 
 	waitCtx, cancel := context.WithTimeout(context.Background(), relayWaitCeiling)
 
-	sessionID, ch, tok, err := r.beginNewSession(waitCtx, cancel, cwd, initialMsg, model, backend, false)
+	sessionID, ch, tok, err := r.beginNewSession(waitCtx, cancel, cwd, initialMsg, model, backend, false, false)
 	if err != nil {
 		cancel()
 		return "", err
@@ -1754,4 +1802,9 @@ func (r *Router) collectNewSessionText(sessionID, backendName string, ch <-chan 
 		}
 	}
 	return buf.String()
+}
+
+func (r *Router) IsAutoReview(id string) bool { return r.hooks != nil && r.hooks.IsAutoReview(id) }
+func (r *Router) SetApproval(id string, enabled, review bool) {
+	r.hooks.SetApproval(id, enabled, review)
 }

@@ -355,11 +355,12 @@ func (c *client) stop() {
 }
 
 type worker struct {
-	c    *client
-	busy bool
-	last time.Time
-	cwd  string
-	path string
+	streaming bool
+	c         *client
+	busy      bool
+	last      time.Time
+	cwd       string
+	path      string
 }
 
 // Runtime owns warm pi RPC processes. Persisted JSONL remains the content
@@ -516,6 +517,7 @@ func (r *Runtime) answerDialog(ctx context.Context, id, cwd string, req extensio
 }
 
 type rpcState struct {
+	IsStreaming   bool                          `json:"isStreaming"`
 	SessionID     string                        `json:"sessionId"`
 	SessionFile   string                        `json:"sessionFile"`
 	Model         struct{ Provider, ID string } `json:"model"`
@@ -634,6 +636,7 @@ func (r *Runtime) prompt(ctx context.Context, id string, w *worker, text string,
 		return nil, fmt.Errorf("pi session %s is busy", id)
 	}
 	w.busy = true
+	w.streaming = false
 	w.last = time.Now()
 	r.mu.Unlock()
 	if selection != "" && selection != "default" {
@@ -769,6 +772,11 @@ func (r *Runtime) prompt(ctx context.Context, id string, w *worker, text string,
 					continue
 				}
 				switch e.Type {
+				case "agent_start":
+					r.mu.Lock()
+					w.streaming = true
+					r.mu.Unlock()
+					out <- backend.Progress(backend.TurnStatusPayload{Status: "waiting"})
 				case "message_update":
 					if e.Assistant.Type == "text_delta" && e.Assistant.Delta != "" {
 						out <- backend.TextDelta(e.Assistant.Delta)
@@ -776,6 +784,9 @@ func (r *Runtime) prompt(ctx context.Context, id string, w *worker, text string,
 						out <- backend.ThinkingStatus()
 					}
 				case "agent_settled":
+					r.mu.Lock()
+					w.streaming = false
+					r.mu.Unlock()
 					settle()
 					if finalError == "" {
 						finalError = tailError
@@ -951,4 +962,31 @@ func (r *Runtime) Shutdown() {
 	for _, w := range ws {
 		w.c.stop()
 	}
+}
+
+func (r *Runtime) CanSteer(id string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	w := r.workers[id]
+	return w != nil && w.busy && w.streaming
+}
+
+func (r *Runtime) Inject(ctx context.Context, id, text string) error {
+	r.mu.Lock()
+	w := r.workers[id]
+	if w == nil || !w.busy || !w.streaming {
+		r.mu.Unlock()
+		return errors.New("pi turn ended")
+	}
+	r.mu.Unlock()
+	// Pi also accepts steer while idle, leaving it for a future prompt.
+	state, err := w.c.state(ctx, "")
+	if err != nil {
+		return err
+	}
+	if !state.IsStreaming || state.SessionID != id {
+		return errors.New("pi turn ended")
+	}
+	_, err = w.c.request(ctx, "steer", map[string]any{"message": text})
+	return err
 }

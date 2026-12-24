@@ -249,6 +249,7 @@ func (r *APIRuntime) ensureHub() *sseHub {
 
 // apiTurn is one in-flight prompt execution driven through the API.
 type apiTurn struct {
+	accepting  bool // protected by rt.mu
 	rt         *APIRuntime
 	id         string // session id
 	cwd        string
@@ -311,7 +312,7 @@ func (r *APIRuntime) confirmModel(ctx context.Context, id, model string) error {
 		return nil
 	}
 	current := v2SessionModel(ctx, r.cmd, id)
-	if current != model && (strings.Contains(model, "#") || !strings.HasPrefix(current, model+"#")) {
+	if current != model && (strings.Contains(model, "#") || strings.HasSuffix(current, "#persistent") || !strings.HasPrefix(current, model+"#")) {
 		return fmt.Errorf("opencode2 requested %q but session reports %q", model, current)
 	}
 	return nil
@@ -369,6 +370,9 @@ func (r *APIRuntime) prompt(ctx context.Context, id, prompt, cwd string, fresh b
 		r.mu.Unlock()
 		return nil, fmt.Errorf("opencode2 prompt: %w", err)
 	}
+	r.mu.Lock()
+	t.accepting = true
+	r.mu.Unlock()
 	go t.run(childCtx, events, func() {
 		unsubscribe()
 		release()
@@ -575,6 +579,9 @@ func (t *apiTurn) handleEvent(ctx context.Context, ev sseEvent) bool {
 // finish writes the authoritative shadow from the API and emits the closing
 // runtime/exit events.
 func (t *apiTurn) finish(ctx context.Context) {
+	t.rt.mu.Lock()
+	t.accepting = false
+	t.rt.mu.Unlock()
 	// The service flushes its own store before outcome is observable, but a
 	// just-finished turn can lag by a beat; one short grace settles it.
 	select {
@@ -973,4 +980,32 @@ func truncateForTitle(s string) string {
 		return string(rs[:60])
 	}
 	return string(rs)
+}
+
+func (r *APIRuntime) CanSteer(id string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t := r.inflight[id]
+	return t != nil && t.accepting
+}
+
+func (r *APIRuntime) Inject(ctx context.Context, id, text string) error {
+	if !r.CanSteer(id) {
+		return errors.New("OpenCode turn ended")
+	}
+	// Reuse the existing event subscription. Sending via prompt() would
+	// cancel its owner. Never wake an agent that has just gone idle.
+	raw, err := v2APIBody(ctx, r.cmd, http.MethodPost, "/api/session/"+id+"/prompt", map[string]any{
+		"text": text, "delivery": "steer", "resume": false,
+	})
+	if err != nil {
+		return err
+	}
+	var ack struct {
+		Data struct{ SessionID, Delivery, ID string }
+	}
+	if json.Unmarshal(raw, &ack) != nil || ack.Data.Delivery != "steer" || ack.Data.SessionID != id || ack.Data.ID == "" {
+		return errors.New("OpenCode did not confirm insertion")
+	}
+	return nil
 }

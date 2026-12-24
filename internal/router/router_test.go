@@ -38,7 +38,7 @@ func TestPublishStreamDerivesCodexTurns(t *testing.T) {
 	}
 	go func() {
 		for _, ln := range lines {
-			r.publishStream("s1", asm, sender.StreamEvent{Type: "event_msg", Raw: json.RawMessage(ln)})
+			r.publishStream("s1", &sendToken{}, asm, sender.StreamEvent{Type: "event_msg", Raw: json.RawMessage(ln)})
 		}
 		b.Publish(broker.Event{SessionID: "s1", Type: "done"})
 	}()
@@ -249,7 +249,7 @@ done
 	}, "codex", nil, h, nil, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	id, events, _, err := r.beginNewSession(ctx, cancel, dir, "hello", "model-a#high", "codex", true)
+	id, events, _, err := r.beginNewSession(ctx, cancel, dir, "hello", "model-a#high", "codex", true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -956,5 +956,188 @@ func TestNewSessionDefaultSkipsHistoryOnlyClaude(t *testing.T) {
 		if err != nil || got != "kimi" {
 			t.Fatalf("model %q: backend=%q, err=%v", model, got, err)
 		}
+	}
+}
+
+func TestActivityRestoredAcrossAllAgentStreams(t *testing.T) {
+	for _, name := range []string{"agy", "codex", "claude", "dsh", "kimi", "opencode2", "pi", "kiro", "kiro-legacy"} {
+		tok := &sendToken{id: "turn", backend: name}
+		r := &Router{broker: broker.New(), activeSend: map[string]*sendToken{"s": tok}}
+		for _, ev := range []backend.Event{backend.TextDelta("partial"), backend.Progress(backend.TurnStatusPayload{Status: "scheduled", Until: 12345, Background: 1})} {
+			r.publishTurn("s", tok, nil, ev, time.Time{})
+		}
+		_, leave, s := r.SubscribeWithState("s")
+		leave()
+		if s.Activity == nil || s.Activity.Phase != "scheduled" || s.Activity.Until != 12345 || s.Preview != "partial" || s.Active != "turn" {
+			t.Fatalf("%s: %+v", name, s)
+		}
+		r.publishTurn("s", tok, nil, backend.ThinkingStatus(), time.Time{})
+		if got := r.SendState("s").Activity; got.Phase != "thinking" || got.Until != 0 {
+			t.Fatal(got)
+		}
+	}
+}
+
+type insertRuntime struct{ routerStubRuntime }
+
+func (*insertRuntime) CanSteer(string) bool                         { return true }
+func (*insertRuntime) Inject(context.Context, string, string) error { return nil }
+
+func TestSteerReconnectDoesNotRepeatOriginalPrompt(t *testing.T) {
+	tok := &sendToken{backend: "kimi", id: "active", webPrompt: &QueueItem{Text: "original"}, answerParts: []string{"prior"}}
+	tok.preview.WriteString("old")
+	r := &Router{discovery: &discovery.Discovery{}, broker: broker.New(), backends: map[string]backend.Backend{"kimi": {Runtime: &insertRuntime{}}}, activeSend: map[string]*sendToken{"s": tok}}
+	if err := r.Steer(t.Context(), "s", "previous", "late"); !errors.Is(err, ErrTurnChanged) {
+		t.Fatal(err)
+	}
+	if err := r.Steer(t.Context(), "s", "active", "new"); err != nil {
+		t.Fatal(err)
+	}
+	r.publishTurn("s", tok, nil, backend.TextDelta("next"), time.Time{})
+	_, leave, s := r.SubscribeWithState("s")
+	defer leave()
+	if !s.CanSteer || s.ActivePrompt != "new" || s.Preview != "next" || len(s.AnswerParts) != 0 || len(s.Queue) != 0 || tok.webPrompt.Text != "original" {
+		t.Fatalf("unexpected state: %+v", s)
+	}
+}
+
+func TestToolActivityTracksParallelCalls(t *testing.T) {
+	tok := &sendToken{}
+	for _, step := range []struct {
+		id, output, phase string
+		count             int
+	}{
+		{"a", "", "running", 1}, {"b", "", "running", 2}, {"a", "ok", "running", 1}, {"b", "ok", "waiting", 0},
+	} {
+		raw, _ := json.Marshal(map[string]any{"tool_id": step.id, "part": core.TurnPart{Type: "tool", ToolName: "Bash", ToolCommand: "git status", Content: step.output}})
+		tok.track(backend.Event{Type: backend.EventPart, Raw: raw}, nil)
+		if got := tok.activity; got.Phase != step.phase || got.Background != step.count || (step.count == 1 && got.Message != "git") {
+			t.Fatal(got)
+		}
+	}
+}
+
+type blockedInsertion struct {
+	insertRuntime
+	entered chan string
+	result  chan error
+}
+
+func (b *blockedInsertion) Inject(ctx context.Context, id, text string) error {
+	b.entered <- text
+	select {
+	case err := <-b.result:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestQueuedInsertGuardsPromotionAndEditing(t *testing.T) {
+	for _, failed := range []bool{false, true} {
+		rt := &blockedInsertion{entered: make(chan string, 1), result: make(chan error, 1)}
+		tok := &sendToken{backend: "dsh", id: "active", cancel: func() {}, terminal: true}
+		r := &Router{broker: broker.New(), discovery: &discovery.Discovery{}, backends: map[string]backend.Backend{"dsh": {Runtime: rt}}, activeSend: map[string]*sendToken{"s": tok}, sendQueue: map[string][]pendingSend{"s": {
+			{web: true, QueueItem: QueueItem{ID: "a", Text: "first"}},
+			{web: true, QueueItem: QueueItem{ID: "b", Text: "old\n[file: /tmp/attachments/group/img.png]", Model: "m"}},
+			{web: false, QueueItem: QueueItem{ID: "c", Text: "relay"}},
+		}}}
+		if err := r.ChangeQueued("s", "b", "edit", "edited"); err != nil {
+			t.Fatal(err)
+		}
+		q := r.SendState("s").Queue
+		if q[1].Text != "edited\n[file: /tmp/attachments/group/img.png]" || q[1].Model != "m" || q[1].ID == "b" || !q[2].Managed {
+			t.Fatal(q)
+		}
+		for _, bad := range []string{"b", "c"} {
+			if r.ChangeQueued("s", bad, "next", "") == nil || r.Insert(t.Context(), "s", "active", "", bad) == nil {
+				t.Fatal("accepted stale or relay item")
+			}
+		}
+		id := q[1].ID
+		if err := r.ChangeQueued("s", id, "next", ""); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- r.Insert(t.Context(), "s", "active", "", id) }()
+		select {
+		case text := <-rt.entered:
+			if text != q[1].Text {
+				t.Fatal(text)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("no injection")
+		}
+		if r.RemoveQueued("s", id) == nil || r.ChangeQueued("s", id, "edit", "duplicate") == nil || r.Insert(t.Context(), "s", "active", "", id) == nil {
+			t.Fatal("race allowed")
+		}
+		if failed {
+			rt.result <- context.DeadlineExceeded
+		} else {
+			rt.result <- nil
+		}
+		if err := <-done; (err != nil) != failed {
+			t.Fatal(err)
+		}
+		state := r.SendState("s")
+		if failed {
+			r.releaseSend("s", tok)
+			state = r.SendState("s")
+			if !state.Paused || len(state.Queue) != 3 || !state.Queue[0].Unconfirmed {
+				t.Fatal(state)
+			}
+		} else if len(state.Queue) != 2 || state.Queue[0].ID != "a" || state.Queue[1].ID != "c" || state.ActivePrompt != q[1].Text {
+			t.Fatal(state)
+		}
+	}
+}
+
+func TestNativeSteerUsesOnlyTranscriptEcho(t *testing.T) {
+	tok := &sendToken{backend: "codex", id: "turn"}
+	r := &Router{broker: broker.New(), discovery: &discovery.Discovery{}, backends: map[string]backend.Backend{"codex": {Runtime: &insertRuntime{}}}, activeSend: map[string]*sendToken{"s": tok}}
+	asm := transcript.Codex{}.NewAssembler()
+	line := func(text string) {
+		r.publishTurn("s", tok, asm, backend.Event{Type: "event_msg", Raw: json.RawMessage(`{"type":"event_msg","payload":{"type":"user_message","message":"` + text + `"}}`)}, time.Time{})
+	}
+	line("first")
+	ch, leave := r.broker.Subscribe("s")
+	defer leave()
+	if err := r.Steer(t.Context(), "s", "turn", "update"); err != nil {
+		t.Fatal(err)
+	}
+	line("update")
+	seen := 0
+	for len(ch) > 0 {
+		ev := <-ch
+		if ev.Type == backend.EventTurnUser {
+			seen++
+			if !strings.Contains(string(ev.Raw), `"steered":true`) {
+				t.Fatal(string(ev.Raw))
+			}
+		}
+	}
+	if seen != 1 || r.SendState("s").ActivePrompt != "update" {
+		t.Fatal("missing or duplicate echo", seen)
+	}
+}
+
+func TestLivePlanBelongsToOneSend(t *testing.T) {
+	tok := &sendToken{}
+	r := &Router{activeSend: map[string]*sendToken{"s": tok}}
+	send := func(raw string) {
+		r.publishTurn("s", tok, nil, sender.StreamEvent{Type: backend.EventPlan, Raw: []byte(raw)}, time.Now())
+	}
+	send(`[{"content":"first","status":"in_progress"}]`)
+	send(`[{"bad":"ignore"}]`)
+	if p := r.LivePlan("s"); len(p) != 1 || p[0].Title != "first" || r.LivePlan("other") != nil {
+		t.Fatal(p)
+	}
+	send(`[]`)
+	if p := r.LivePlan("s"); p == nil || len(p) != 0 {
+		t.Fatal(p)
+	}
+	delete(r.activeSend, "s")
+	if r.LivePlan("s") != nil {
+		t.Fatal("plan survived turn")
 	}
 }

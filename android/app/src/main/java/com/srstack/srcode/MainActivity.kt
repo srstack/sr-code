@@ -24,7 +24,23 @@ class MainActivity : ComposerActivity() {
     private val back by lazy {
         if (android.os.Build.VERSION.SDK_INT >= 33) android.window.OnBackInvokedCallback { closeChat() } else null
     }
-    private companion object { const val NEW_SESSION = 22 }
+    private companion object {
+        const val NEW_SESSION = 22
+        const val EXPORT_MARKDOWN = 23
+    }
+    private var exportId: String? = null
+    private var exportServer: String? = null
+    internal fun exportConversation(id: String) {
+        exportId = id
+        exportServer = server?.id
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "text/markdown"
+            putExtra(Intent.EXTRA_TITLE, "sr-code-conversation.md")
+        }
+        try { startActivityForResult(intent, EXPORT_MARKDOWN) }
+        catch (_: android.content.ActivityNotFoundException) { toast("No document picker available") }
+    }
 
     private lateinit var store: ServerStore
     private var server: ServerConfig? = null
@@ -58,6 +74,8 @@ class MainActivity : ComposerActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        exportId = savedInstanceState?.getString("exportId")
+        exportServer = savedInstanceState?.getString("exportServer")
         store = ServerStore(this)
         val current = store.current()
         showServer(current)
@@ -90,6 +108,8 @@ class MainActivity : ComposerActivity() {
 
     override fun onSaveInstanceState(out: Bundle) {
         super.onSaveInstanceState(out)
+        out.putString("exportId", exportId)
+        out.putString("exportServer", exportServer)
         val current = server ?: return
         out.putString("server", current.id)
         out.putString("url", current.url)
@@ -262,7 +282,7 @@ class MainActivity : ComposerActivity() {
         }
     }
 
-    private fun openSession(item: SessionItem) {
+    fun openSession(item: SessionItem) {
         dismissKeyboard()
         revealed?.close()
         openChat(Bundle().apply {
@@ -372,6 +392,17 @@ class MainActivity : ComposerActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == EXPORT_MARKDOWN) {
+            val id = exportId ?: return
+            exportId = null
+            val current = server?.takeIf { it.id == exportServer } ?: return
+            val uri = data?.data?.takeIf { resultCode == RESULT_OK && it.scheme == "content" } ?: return
+            background({
+                val output = contentResolver.openOutputStream(uri) ?: throw java.io.IOException("Cannot open document")
+                output.use { ApiClient(current).exportMarkdown(id, it) }
+            }, { toast("Markdown saved") }, ::chatError)
+            return
+        }
         if (requestCode == NEW_SESSION && resultCode == RESULT_OK && data != null &&
             data.getStringExtra("server_id") == server?.id) {
             filter = SessionFilter.All
@@ -434,13 +465,13 @@ class MainActivity : ComposerActivity() {
 
     // A send can finish while a different session is on screen. Only clear the
     // submitted draft, never an edit made since or a different server's data.
-    internal fun sendMessage(current: ServerConfig, id: String, text: String, images: List<PickedImage>, after: String) {
+    internal fun sendMessage(current: ServerConfig, id: String, text: String, images: List<PickedImage>, after: String, insert: Boolean, model: String) {
         if (current !== server || id in sending) return
         failedSends.remove(id)
         sending[id] = "Sending…"
         onAttachmentChanged()
         background({
-            ApiClient(current).send(id, text.trim(), after, images) { index ->
+            ApiClient(current).send(id, text.trim(), after, images, insert, model) { index ->
                 runOnUiThread {
                     if (current === server && id in sending) {
                         sending[id] = "Uploading image $index of ${images.size}…"
@@ -458,13 +489,14 @@ class MainActivity : ComposerActivity() {
                 return@background
             }
             if (visible != null) {
-                visible.sent(text, images, result.state)
+                visible.sent(text, images, result.state, model)
             } else drafts[id]?.let { draft ->
                 if (draft.getString("draft") == text) draft.remove("draft")
                 draft.getStringArrayList("images")?.removeAll(images.map { it.uri.toString() }.toSet())
             }
             adapter.notifyDataSetChanged()
-            if (result is SendResult.Accepted && result.queued) toast("Message queued")
+            if (insert) toast("Inserted into current turn")
+            else if (result is SendResult.Accepted && result.queued) toast("Message queued")
             load()
         }, { error ->
             if (server !== current) return@background
@@ -523,6 +555,10 @@ class MainActivity : ComposerActivity() {
                 handler.postDelayed(refresh, 20000)
             }
         })
+    }
+
+    internal fun selectVariant(id: String, model: String) {
+        chat?.takeIf { it.sessionId == id }?.selectVariant(model)
     }
 
     internal fun sessionOptions(item: SessionItem, inChat: Boolean = false) {

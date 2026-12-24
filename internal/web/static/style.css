@@ -480,6 +480,7 @@ details[open] > .interfaces-toggle::after { transform: rotate(45deg); }
 }
 .app-modal-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 0.5rem;
   margin-top: 0.9rem;
@@ -3716,6 +3717,8 @@ pre.raw-markdown {
   min-width: 1.9rem;
 }
 .queue-title button { color: var(--accent); padding-inline: var(--space-2); }
+.send-queue button[data-action="insert"] { color: var(--accent); padding-inline: var(--space-2); }
+.queue-uncertain { color: var(--danger-text); }
 .send-queue button:enabled:hover { background: var(--bg-subtle); color: var(--text); }
 .send-queue button[data-action="remove"]:hover { color: var(--danger-text); }
 .session-dock .composer-context { display: flex; align-items: center; gap: var(--space-2); }
@@ -4435,3 +4438,64 @@ sr-diagram svg { display: block; margin: auto; max-width: 100%; height: auto; }
   cursor: pointer;
 }
 #diagram-viewer .diagram-close:hover { background: rgba(255, 255, 255, 0.2); }
+
+.insert-turn, .conversation-export {
+  color: var(--accent);
+  background: var(--bg-subtle);
+  border: 0;
+  border-radius: 9px;
+  cursor: pointer;
+  font: 600 0.8125rem var(--font-ui);
+  padding: 0.45rem 0.7rem;
+  white-space: nowrap;
+  text-decoration: none;
+}
+.insert-turn { flex-shrink: 0; margin-bottom: var(--space-2); }
+.conversation-export { display: block; text-align: center; }
+.insert-turn:disabled { opacity: .55; }
+.session-dock .session-activity-running { text-overflow: ellipsis; }
+
+/* Conversation-wide review stays separate from the loaded chat window. */
+.outline-scopes, .review-tabs, .session-review form, .session-review footer,
+.session-review header, .review-actions { display: flex; align-items: center; gap: 0.4rem; }
+.outline-scopes { flex-wrap: wrap; padding-bottom: 0.5rem; }
+.outline-list .outline-scopes button, .session-review button {
+  color: var(--text-muted); cursor: pointer; border: 0; border-radius: 0.6rem;
+  background: var(--bg-subtle); padding: 0.55rem 0.65rem; width: auto; font: 600 0.82rem var(--font-ui);
+}
+.session-review {
+  box-sizing: border-box; background: var(--bg-base); color: var(--text); width: min(44rem, 96vw);
+  max-width: 96vw; height: min(43rem, 88dvh); max-height: 92dvh; padding: 1rem; border-radius: 1.15rem;
+  border: 1px solid var(--border); margin: auto; box-shadow: 0 18px 80px rgb(0 0 0 / 16%);
+}
+.session-review::backdrop { background: rgb(13 20 36 / 36%); }
+.session-review[open], .review-main:not([hidden]), .review-preview:not([hidden]) {
+  display: flex; flex-direction: column; gap: 0.75rem; min-height: 0; overflow: hidden;
+}
+.review-main, .review-preview { flex: 1; }
+.session-review header { justify-content: space-between; }
+.session-review input {
+  min-width: 0; flex: 1; padding: 0.6rem; border: 1px solid var(--border); border-radius: 0.65rem;
+  font-size: 16px; background: var(--bg-canvas); color: var(--text);
+}
+.review-tabs { flex-wrap: wrap; }
+.review-tabs button[aria-pressed=true], .session-review button:hover { background: var(--accent-bg); color: var(--accent); }
+.review-status { color: var(--text-muted); font-size: 0.84rem; }
+.session-review progress { width: 100%; accent-color: var(--success); height: 0.5rem; }
+.review-results, .review-body { flex: 1; overflow: auto; overscroll-behavior: contain; overflow-wrap: anywhere; }
+.review-results button {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.28rem 0.6rem;
+  width: 100%; padding: 0.85rem 0.55rem; text-align: left; background: transparent;
+  font: inherit; border-bottom: 1px solid var(--border);
+}
+.review-results strong { grid-column: 1; font-size: 0.83rem; color: var(--accent); }
+.review-results small { grid-area: 1 / 2; color: var(--text-faint); }
+.review-results span { grid-column: 1 / -1; color: var(--text); font-size: 0.92rem; line-height: 1.55; }
+.review-results [data-kind="done"] strong { color: var(--success); }
+.review-results [data-kind="failure"] strong { color: var(--danger-text); }
+.review-results [data-kind="pending"] strong { color: var(--text-faint); }
+.session-review footer { justify-content: center; }
+.review-actions { flex-wrap: wrap; }
+.review-actions button:first-child { margin-right: auto; }
+.review-body h3 { margin: 0.5rem 0 1rem; font-size: 1rem; }
+.review-body > pre { font: 0.89rem/1.65 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }

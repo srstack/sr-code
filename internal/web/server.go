@@ -74,6 +74,7 @@ func init() {
 var _ usheragent.AgentAPI = (*router.Router)(nil)
 
 type Server struct {
+	receipts        receipts
 	terminalMu      sync.Mutex
 	terminalViewers map[string]map[chan struct{}]struct{}
 
@@ -377,7 +378,12 @@ func (s *Server) Run(ctx context.Context) error {
 	webMux.HandleFunc("GET /api/sessions/{id}/transcript", s.handleTranscript)
 	webMux.HandleFunc("POST /api/sessions/{id}/fork", s.handleFork)
 	webMux.HandleFunc("POST /api/sessions/{id}/send", s.handleSend)
+	webMux.HandleFunc("POST /api/sessions/{id}/steer", s.handleSteer)
+	webMux.HandleFunc("GET /api/sessions/{id}/receipts/{request}", s.handleReceipt)
+	webMux.HandleFunc("GET /api/sessions/{id}/export.md", s.handleMarkdown)
+	webMux.HandleFunc("POST /api/sessions/{id}/review", s.handleReview)
 	webMux.HandleFunc("DELETE /api/sessions/{id}/send", s.handleCancelSend)
+	webMux.HandleFunc("POST /api/sessions/{id}/queue/{item}", s.handleChangeQueued)
 	webMux.HandleFunc("DELETE /api/sessions/{id}/queue/{item}", s.handleRemoveQueued)
 	webMux.HandleFunc("POST /api/sessions/{id}/queue/{item}/resume", s.handleResumeQueue)
 	webMux.HandleFunc("POST /api/sessions/{id}/pause", s.handlePauseSession)
@@ -866,6 +872,7 @@ type sessionDTO struct {
 	core.Session
 	// Only populated on the individual session route, never on the sidebar.
 	SendState         *router.SendState `json:"send_state,omitempty"`
+	AutoReview        bool              `json:"auto_review,omitempty"`
 	AutoApprove       bool              `json:"auto_approve"`
 	UnreadAt          string            `json:"unread_at,omitempty"`
 	Archived          bool              `json:"archived"`
@@ -898,6 +905,7 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		}
 		out = append(out, sessionDTO{
 			Session:     sess,
+			AutoReview:  s.router.IsAutoReview(sess.ID),
 			AutoApprove: s.router.IsAutoApprove(sess.ID),
 			Archived:    archived,
 			UnreadAt:    s.router.UnreadAt(sess.ID),
@@ -909,6 +917,7 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 }
 
 type createSessionRequest struct {
+	AutoReview     bool   `json:"auto_review"`
 	AutoApprove    bool   `json:"auto_approve"`
 	Cwd            string `json:"cwd"`
 	InitialMessage string `json:"initial_message"`
@@ -946,7 +955,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	if model == "default" {
 		model = ""
 	}
-	id, err := s.router.StartSessionWithApproval(req.Backend, req.Cwd, req.InitialMessage, model, req.AutoApprove)
+	id, err := s.router.StartSessionWithPolicy(req.Backend, req.Cwd, req.InitialMessage, model, req.AutoApprove, req.AutoReview)
 	if err != nil {
 		if batch != "" {
 			_ = os.RemoveAll(batch)
@@ -1037,6 +1046,7 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, sessionDTO{
 		Session:           sess,
 		SendState:         &state,
+		AutoReview:        s.router.IsAutoReview(sess.ID),
 		AutoApprove:       s.router.IsAutoApprove(id),
 		Archived:          s.router.IsArchived(id),
 		UnreadAt:          s.router.UnreadAt(id),
@@ -1143,6 +1153,7 @@ func (s *Server) handleUnpin(w http.ResponseWriter, r *http.Request) {
 }
 
 type autoApproveRequest struct {
+	Review  bool `json:"auto_review"`
 	Enabled bool `json:"enabled"`
 }
 
@@ -1157,8 +1168,15 @@ func (s *Server) handleAutoApprove(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid body: "+err.Error())
 		return
 	}
-	s.router.SetAutoApprove(id, req.Enabled)
-	writeJSON(w, http.StatusOK, map[string]bool{"enabled": req.Enabled})
+	if req.Review {
+		sess, _ := s.router.GetSession(id)
+		if sess.Backend != "agy" || req.Enabled {
+			writeErr(w, 400, "Native review requires Antigravity without blanket approval")
+			return
+		}
+	}
+	s.router.SetApproval(id, req.Enabled, req.Review)
+	writeJSON(w, http.StatusOK, map[string]bool{"enabled": req.Enabled, "auto_review": req.Review})
 }
 
 type forkRequest struct {
@@ -1187,13 +1205,28 @@ func (s *Server) handleFork(w http.ResponseWriter, r *http.Request) {
 }
 
 type sendRequest struct {
-	After string `json:"after,omitempty"`
-	Text  string `json:"text"`
-	Model string `json:"model"`
+	Item      string `json:"item,omitempty"`
+	RequestID string `json:"request_id,omitempty"`
+	After     string `json:"after,omitempty"`
+	Text      string `json:"text"`
+	Model     string `json:"model"`
+}
+
+func (s *Server) handleSteer(w http.ResponseWriter, r *http.Request) {
+	var req sendRequest
+	if json.NewDecoder(r.Body).Decode(&req) != nil {
+		writeErr(w, http.StatusBadRequest, "Invalid insert request")
+		return
+	}
+	hasText, hasItem := strings.TrimSpace(req.Text) != "", req.Item != ""
+	if hasText == hasItem || req.After == "" || req.Model != "" {
+		writeErr(w, 400, "provide text or a queued item and the active turn")
+		return
+	}
+	s.submitOnce(w, r, req, "injected")
 }
 
 func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
 	var req sendRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid body: "+err.Error())
@@ -1203,16 +1236,10 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "text is required")
 		return
 	}
-	model := req.Model
-	if model == "default" {
-		model = ""
+	if req.Model == "default" {
+		req.Model = ""
 	}
-	queued, err := s.router.Submit(id, req.Text, model, req.After)
-	if err != nil {
-		s.sendFailure(w, id, err)
-		return
-	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"status": "accepted", "queued": queued, "state": s.router.SendState(id)})
+	s.submitOnce(w, r, req, "accepted")
 }
 
 func (s *Server) handleCancelSend(w http.ResponseWriter, r *http.Request) {
@@ -1228,6 +1255,20 @@ func (s *Server) handleCancelSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": "cancelled", "state": s.router.SendState(id)})
+}
+
+func (s *Server) handleChangeQueued(w http.ResponseWriter, r *http.Request) {
+	var body struct{ Action, Text string }
+	if json.NewDecoder(r.Body).Decode(&body) != nil || (body.Action != "next" && body.Action != "edit") {
+		writeErr(w, 400, "Expected next or edit")
+		return
+	}
+	id := r.PathValue("id")
+	if err := s.router.ChangeQueued(id, r.PathValue("item"), body.Action, body.Text); err != nil {
+		s.sendFailure(w, id, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"state": s.router.SendState(id)})
 }
 
 func (s *Server) handleRemoveQueued(w http.ResponseWriter, r *http.Request) {
@@ -1755,13 +1796,33 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	refreshState := func() error {
 		next := s.router.SendState(id)
-		if state.Revision == next.Revision || (state.Active == next.Active && state.Stopping == next.Stopping && state.Paused == next.Paused && slices.Equal(state.Queue, next.Queue)) {
+		if state.CanSteer == next.CanSteer && state.ActivePrompt == next.ActivePrompt &&
+			(state.Revision == next.Revision || (state.Active == next.Active && state.Stopping == next.Stopping &&
+				state.Paused == next.Paused && slices.Equal(state.Queue, next.Queue))) {
 			return nil
 		}
 		state = next
 		return writeState(router.EventSendState)
 	}
 
+	// Deliver the same activity as the polling API. Coalesce timestamp-only
+	// changes during token streams, and repair missed updates on heartbeat.
+	var last router.Activity
+	activity := func() error {
+		turn, next := s.router.Activity(id)
+		if turn == "" || turn != state.Active || next.Phase == "" {
+			return nil
+		}
+		prev := last
+		prev.Updated = next.Updated
+		if prev == next && next.Updated-last.Updated < 5000 {
+			return nil
+		}
+		last = next
+		b, _ := json.Marshal(map[string]any{"active": turn, "activity": next})
+		_, err := fmt.Fprintf(w, "event: turn.activity\ndata: %s\n\n", b)
+		return err
+	}
 	heartbeat := time.NewTicker(15 * time.Second)
 	defer heartbeat.Stop()
 
@@ -1771,7 +1832,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-heartbeat.C:
 			// Repair a missed transition if the bounded broker overflowed.
-			if refreshState() != nil {
+			if refreshState() != nil || activity() != nil {
 				return
 			}
 			if _, err := fmt.Fprint(w, ": heartbeat\n\n"); err != nil {
@@ -1783,10 +1844,13 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if ev.Type == router.EventSendState {
-				if refreshState() != nil {
+				if refreshState() != nil || activity() != nil {
 					return
 				}
 				continue
+			}
+			if (ev.Type == backend.EventProcessStarted || (ev.Type == backend.EventTurnStatus && !state.CanSteer)) && refreshState() != nil {
+				return
 			}
 			if !sseForward[ev.Type] {
 				continue
@@ -1795,7 +1859,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			if len(payload) == 0 {
 				payload = []byte("{}")
 			}
-			if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, payload); err != nil {
+			if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, payload); err != nil || activity() != nil {
 				return
 			}
 			flusher.Flush()

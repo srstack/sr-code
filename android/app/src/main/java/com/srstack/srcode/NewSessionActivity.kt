@@ -13,6 +13,7 @@ class NewSessionActivity : ComposerActivity() {
     private lateinit var create: TextView
     private lateinit var custom: EditText
     private lateinit var approval: Switch
+    private var nativeReview = false
     private lateinit var catalog: ModelCatalog
     private var folders = emptyList<String>()
     private var workspace = ""
@@ -36,6 +37,7 @@ class NewSessionActivity : ComposerActivity() {
             setText(state?.getString("task"))
         }
         custom = input("Absolute path or ~/project").apply { setText(state?.getString("path")) }
+        nativeReview = state?.getBoolean("nativeReview") ?: false
         approval = Switch(this).apply {
             isChecked = state?.getBoolean("auto") ?: true
             contentDescription = "Auto-approve tool calls"
@@ -68,7 +70,7 @@ class NewSessionActivity : ComposerActivity() {
                 })
                 space(10)
                 addView(approval)
-                setOnClickListener { approval.toggle() }
+                setOnClickListener { if (approval.isEnabled) approval.toggle() }
             })
             space(16)
         }
@@ -165,6 +167,7 @@ class NewSessionActivity : ComposerActivity() {
     private fun selectAgent(id: String) {
         if (id == backend) return
         backend = id
+        nativeReview = false
         model = defaultModel()
         effort = ""
     }
@@ -240,11 +243,18 @@ class NewSessionActivity : ComposerActivity() {
         if (planner != null) row("Planner", planner, R.drawable.ic_model) {
             choose("Planner", planners, model) { model = it; effort = "" }
         }
+        approval.isEnabled = !nativeReview
+        if (backend == "agy") row("Native review", if (nativeReview) "On" else "Off", R.drawable.ic_effort) {
+            nativeReview = !nativeReview
+            if (nativeReview) approval.isChecked = false
+            render()
+        }
         val levels = selected?.efforts.orEmpty()
         if (levels.isNotEmpty()) {
             val auto = selected?.defaultEffort?.takeIf { it.isNotBlank() }?.let { "Auto ($it)" } ?: "Auto"
-            row("Reasoning", effort.ifBlank { auto }, R.drawable.ic_effort) {
-                choose("Reasoning", listOf("" to auto) + levels.map { it to it }, effort) { effort = it }
+            val title = if (backend == "opencode2") "Variant" else "Reasoning"
+            row(title, effort.ifBlank { auto }, R.drawable.ic_effort) {
+                choose(title, listOf("" to auto) + levels.map { it to it.replaceFirstChar { c -> c.uppercase() } }, effort) { effort = it }
             }
         }
     }
@@ -295,9 +305,10 @@ class NewSessionActivity : ComposerActivity() {
             else -> "Uploading ${images.size} images…"
         }
         val agent = backend
-        val auto = approval.isChecked
+        val review = backend == "agy" && nativeReview
+        val auto = !review && approval.isChecked
         val modelId = if (effort.isEmpty()) model else "$model#$effort"
-        background({ ApiClient(server).createSession(cwd, task, agent, modelId, auto, images) }, { id ->
+        background({ ApiClient(server).createSession(cwd, task, agent, modelId, auto, images, review) }, { id ->
             getPreferences(MODE_PRIVATE).edit().putString(server.id, agent).apply()
             setResult(RESULT_OK, Intent().putExtra("server_id", server.id)
                 .putExtra("workspace", cwd).putExtra("session_id", id).putExtra("title", task.take(80)).putExtra("backend", agent))
@@ -313,6 +324,7 @@ class NewSessionActivity : ComposerActivity() {
         super.onSaveInstanceState(out)
         out.putString("task", prompt.text.toString())
         out.putString("path", custom.text.toString())
+        out.putBoolean("nativeReview", nativeReview)
         out.putBoolean("auto", approval.isChecked)
         if (backend.isEmpty()) return
         out.putString("workspace", workspace)

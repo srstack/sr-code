@@ -284,3 +284,40 @@ IFS= read -r eof`
 		t.Fatal("accepted unconfirmed planner")
 	}
 }
+
+func TestScheduledWaitAndCumulativeUsage(t *testing.T) {
+	start := time.Unix(100, 0)
+	tasks := jobs{}
+	schedule := acp.Update{ToolCallID: "timer", Name: "schedule", RawInput: []byte(`{"DurationSeconds":480}`), Status: "in_progress"}
+	tasks.observe(schedule, start)
+	tasks.observe(schedule, start.Add(time.Minute))
+	if got := tasks.status(true); got.Status != "scheduled" || got.Until != 580000 {
+		t.Fatal(got)
+	}
+	tasks.observe(acp.Update{ToolCallID: "run", Name: "run_command", RawInput: []byte(`{"CommandLine":"kubectl get pods","WaitMsBeforeAsync":1000}`)}, start)
+	if got := tasks.status(false); got.Status != "running" || got.Message != "kubectl" {
+		t.Fatal(got)
+	}
+	if got := tasks.status(true); got.Background != 2 || got.Status != "scheduled" {
+		t.Fatal(got)
+	}
+	schedule.Status = "completed"
+	tasks.observe(schedule, start)
+	if got := tasks.status(true); got.Background != 1 || got.Status != "background" {
+		t.Fatal(got)
+	}
+	tasks.observe(acp.Update{ToolCallID: "run", Status: "failed"}, start)
+	if got := tasks.status(true); got.Status != "waiting" {
+		t.Fatal(got)
+	}
+
+	var a jsonl.Assembler
+	a.FeedLine(assistantLine("s", textBlocks("OK"), "m", start, ""))
+	for _, raw := range []string{`{"antigravity":{"turnUsage":{"inputTokens":12}}}`, `{"antigravity":{"turnUsage":{"inputTokens":100,"outputTokens":50,"cachedReadTokens":22,"thoughtTokens":11}}}`} {
+		a.FeedLine(usageLine("s", turnUsage([]byte(raw)), start))
+	}
+	got := a.Flush()
+	if got == nil || got.Usage == nil || got.Usage.Input != 100 || got.Usage.Output != 50 || got.Usage.CacheRead != 22 || got.Usage.Thought != 11 {
+		t.Fatalf("usage: %+v", got)
+	}
+}

@@ -48,12 +48,12 @@ starting a new one on the same port.
 | Task | Where to go |
 | --- | --- |
 | Find a conversation | Press **Ctrl+K** or **Cmd+K** to search by title, folder or agent. Pin a session or workspace in the sidebar. The last workspace you pin appears first. |
-| Find a message | Open the magnifier in the chat header. Browse prompts or search loaded prompts and replies, including code. Choose a result to jump to it. Use **Load earlier messages** to extend the search. |
+| Find a message | Open the magnifier in the chat header. Browse prompts or search loaded prompts and replies, including code. Choose a result to jump to it. Choose **Search all** to search the entire recorded conversation without loading earlier messages. |
 | Comment on lines | Open a related file in **Turn patch** or **Diff vs HEAD**, select changed lines with **+**, then choose **Add to draft**. Add your comments and send when ready. Only writable sessions offer this action. |
 | Check progress | **Running** shows active work. **Needs attention** groups sessions waiting for a decision. Enable notifications in **Settings** to follow work away from the tab. |
 | Inspect scheduled runs | Expand **Automations** under the parent session in the sidebar. **Subagents** expands independently. The **Automations** tab in Sessions lists all current runs. Recognized runs stay out of workspace activity, **Running** and **Unread**. Requests for approval still appear in **Needs attention**. |
 | Catch up on replies | **Unread** groups sessions that finished while you were away, newest first. Reach the bottom of the conversation or choose **Mark as read** from the session menu (long-press on mobile). Read status syncs across devices. |
-| Send more context | Paste a screenshot or attach a file. Queue follow-ups during a turn, move a queued message back to the input to edit it, or remove it. |
+| Send more context | Paste a screenshot or attach a file. Queue follow-ups, edit them in place or move one to the front with **Send next**. On supported agents, **Insert** sends a queued message into the current turn. |
 | Review a change | Expand the activity summary in **Chat** for tool output and recorded patches. Switch to **Timeline** to follow the sequence of events. Open a related file for a read-only preview or compare it with Git HEAD. |
 | Check usage | Open **Quota** for usage, remaining balances and reset times where the provider reports them. Look under **DeepSeek** for your API balance. The model picker lists the models offered by the selected agent. |
 
@@ -72,6 +72,34 @@ in its working directory. Hiding it keeps the shell alive. Type `exit` to end it
 
 - **Desktop** — type directly, use **Tab** for completion and **Ctrl+C** to interrupt when no text is selected. **Shift+PageUp** and **Shift+PageDown** scroll up to 200 lines of history.
 - **Touch** — enter a command and tap **Run**, or use the shortcut keys. The keyboard button switches modes without restarting the shell.
+
+### Following an active turn
+
+Open a conversation on the web or Android to see the latest reported activity. The status can show thinking, streaming text, tools, retries or a wait. After 12 seconds without new text, **Responding** changes to **Waiting for agent**. After 90 seconds of silence, the status shows how long it has been quiet. A known timer counts down first. Silence never completes a turn or advances the queue.
+
+- **Antigravity** shows scheduled waits, background jobs and per-turn token usage when reported. **Review** delegates tool review to Antigravity from the next prompt. **Ask** and **Allow all** use SR Code's approval settings.
+- **Codex** shows MCP progress when supplied. Reconnecting to a running server restores the public reply in progress on the web.
+- **OpenCode 2** offers **Persistent** only for models that advertise this variant. Select the default variant to switch back.
+
+### Queue or insert
+
+- **Send** during a turn adds a follow-up. **Send next** puts an item first without interrupting the agent. Editing a queued message preserves its attachments, model and position. A stale edit cannot overwrite another device's change.
+- **Insert now** (Ctrl+Enter or Cmd+Enter on the web) submits your draft for the agent's next available step. **Insert** does the same for a queued item without changing your draft. Both use the model already running. An accepted insertion may still be waiting for a tool to finish.
+- The current integrations support insertion with Codex, DeepSeek, Kimi Code, OpenCode 2, Kiro (both engines) and Pi. Kimi must advertise steering. For DeepSeek, SR Code loads a temporary Cordis overlay in its own ACP process. If it cannot load, ordinary queueing stays available. Claude Code and Antigravity offer **Send next** through SR Code.
+- If a queued insertion cannot be confirmed, it stays in the queue. Automatic delivery stops at that item until you check the chat and remove it or explicitly retry it.
+
+If a send response is lost, the client checks its receipt before offering a retry. The server keeps up to 1,024 receipts in memory for up to 15 minutes. Check the conversation before resending an unconfirmed message, especially after a restart.
+
+### Review a session
+
+Open the chat magnifier on the web or Android.
+
+- **Search all** finds earlier prompts, replies and code, with 30 results per page. **Reuse text** appends a prompt to the draft. **Quote** appends a reply, patch or failure. Neither sends a message. Attachments are not reattached.
+- **Plan** shows a structured checklist when the agent supplies one. **Current turn** uses live updates. **Latest recorded plan** may belong to an older turn. Refresh or tap the tab again for new steps.
+- **Files** groups recorded edits by path, newest first. It skips reported failures and never reads the working tree. **Failures** shows failed tools with their commands and output when recorded. Long excerpts are marked.
+- **Fork** continues in a separate session from the selected reply. It appears on eligible idle Claude Code, Codex and Pi sessions with a recorded fork point. Forking leaves the workspace files in place.
+
+Open the web conversation search or Android session menu and choose **Export Markdown** to save the recorded conversation. The file includes tool commands, edits and results, which may contain sensitive information. It omits private reasoning, queued drafts and attachment contents.
 
 ## Supported agents
 

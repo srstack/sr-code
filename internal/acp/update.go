@@ -11,8 +11,9 @@ import (
 // Update is one session/update notification. Fields are the union of the
 // update kinds usher consumes; SessionUpdate discriminates.
 type Update struct {
-	SessionID     string `json:"-"` // stamped from the notification envelope
-	SessionUpdate string `json:"sessionUpdate"`
+	Entries       json.RawMessage `json:"entries"`
+	SessionID     string          `json:"-"` // stamped from the notification envelope
+	SessionUpdate string          `json:"sessionUpdate"`
 
 	// RawContent is the update's content payload: an object {type,text} for
 	// message/thought chunks, an array of blocks for tool_call_update.

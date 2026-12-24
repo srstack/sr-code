@@ -338,19 +338,28 @@ func (c *Client) dispatch(m rpcMessage) {
 		}
 		return
 	}
-	if m.Method == "item/agentMessage/delta" || m.Method == "item/reasoning/summaryTextDelta" || m.Method == "item/reasoning/textDelta" {
+	if m.Method == "turn/plan/updated" || m.Method == "item/mcpToolCall/progress" || m.Method == "item/agentMessage/delta" || m.Method == "item/reasoning/summaryTextDelta" || m.Method == "item/reasoning/textDelta" {
 		var p struct {
-			ThreadID string `json:"threadId"`
-			Delta    string `json:"delta"`
+			ThreadID string          `json:"threadId"`
+			Delta    string          `json:"delta"`
+			TurnID   string          `json:"turnId"`
+			Message  string          `json:"message"`
+			Plan     json.RawMessage `json:"plan"`
 		}
 		_ = json.Unmarshal(m.Params, &p)
 		kind := "text"
-		if m.Method != "item/agentMessage/delta" {
+		if m.Method == "turn/plan/updated" {
+			kind = "plan"
+			p.Delta = string(p.Plan)
+		} else if m.Method == "item/mcpToolCall/progress" {
+			kind = "mcp"
+			p.Delta = p.Message
+		} else if m.Method != "item/agentMessage/delta" {
 			kind = "reasoning"
 		}
 		c.mu.Lock()
 		stream := c.turns[p.ThreadID]
-		if stream != nil && p.Delta != "" {
+		if stream != nil && p.Delta != "" && (c.active[p.ThreadID] == "" || p.TurnID == "" || p.TurnID == c.active[p.ThreadID]) {
 			select {
 			case stream.deltas <- Delta{Kind: kind, Text: p.Delta}:
 			default: // preview may drop under backpressure; rollout truth-up repairs it

@@ -248,3 +248,18 @@ func waitForPending(t *testing.T, m *Manager) string {
 	t.Fatal("no pending interaction registered")
 	return ""
 }
+
+func TestNativeReviewDoesNotBlanketApprove(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	m := New(path)
+	m.SetAutoApprove("s", true)
+	m.SetApproval("s", false, true)
+	m = New(path)
+	if m.IsAutoApprove("s") || !m.IsAutoReview("s") {
+		t.Fatal("review must preserve permission prompts")
+	}
+	m.SetAutoApprove("s", true)
+	if !m.IsAutoApprove("s") || m.IsAutoReview("s") {
+		t.Fatal("policies overlap")
+	}
+}

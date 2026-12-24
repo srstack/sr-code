@@ -734,7 +734,9 @@ export function appModal(opts) {
     // removes it on every poll when no questions are pending.
     const inputHtml = opts.input
       ? `<label class="app-modal-label">${esc(opts.input.label || '')}</label>` +
-        `<input class="app-modal-input" type="text" value="${esc(opts.input.value || '')}" placeholder="${esc(opts.input.placeholder || '')}">`
+        (opts.input.multiline
+          ? `<textarea class="app-modal-input" rows="5" aria-label="${esc(opts.input.label)}"></textarea>`
+          : `<input class="app-modal-input" type="text" value="${esc(opts.input.value || '')}" placeholder="${esc(opts.input.placeholder || '')}">`)
       : '';
     const buttons = opts.actions.map(a =>
       `<button type="button" class="app-modal-btn app-modal-${a.kind || 'plain'}" data-action="${esc(a.name)}">${esc(a.label)}</button>`
@@ -749,7 +751,11 @@ export function appModal(opts) {
       </div>`;
     document.body.appendChild(wrap);
     const input = wrap.querySelector('.app-modal-input');
-    if (input) { input.focus(); input.select(); }
+    if (input) {
+      if (opts.input.multiline) input.value = opts.input.value || '';
+      input.focus();
+      if (!opts.input.multiline) input.select();
+    }
     const done = (action) => {
       wrap.remove();
       document.removeEventListener('keydown', onKey, true);
@@ -759,7 +765,7 @@ export function appModal(opts) {
     const onKey = (e) => {
       if (imeKey(e)) return;
       if (e.key === 'Escape') { e.stopPropagation(); done(null); }
-      if (e.key === 'Enter' && opts.input) { e.stopPropagation(); done(opts.actions[0].name); }
+      if (e.key === 'Enter' && opts.input && (!opts.input.multiline || e.ctrlKey || e.metaKey)) { e.preventDefault(); e.stopPropagation(); done(opts.actions[0].name); }
     };
     document.addEventListener('keydown', onKey, true);
     wrap.querySelector('.overlay').addEventListener('click', () => done(null));
