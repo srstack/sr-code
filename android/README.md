@@ -104,6 +104,14 @@ When the server identifies an active turn, the empty composer shows a stop
 button. Type a follow-up or attach a photo to switch the button to Send.
 **Stop current turn** remains available in the session menu.
 
+A bar above the composer shows the first waiting message and queue size.
+Tap it to read all waiting messages or remove one. Stopping a turn can
+leave an idle session with a paused queue. Choose **Resume queue** to send
+those messages in order. If delivery is unconfirmed, check the conversation
+before choosing **Retry and resume** to avoid a duplicate. While paused,
+the app keeps new text and photos in the draft. Removing a queued message
+does not stop an active turn.
+
 The photo button accepts PNG, JPEG, WebP and GIF images. Select several at
 once or open the picker again to append more. Tap a thumbnail to preview or
 replace it, or use its × to remove it. Files upload when you send. If sending

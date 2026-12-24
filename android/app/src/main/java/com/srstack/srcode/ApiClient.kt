@@ -30,8 +30,7 @@ class ApiClient(private val server: ServerConfig) {
             lastEventAt = eventAt,
             startedAt = timestamp(item.optString("started_at")),
             model = item.optJSONObject("runtime")?.optString("model").orEmpty(),
-            activeTurn = item.optJSONObject("send_state")?.optString("active").orEmpty(),
-            queued = item.optJSONObject("send_state")?.optJSONArray("queue")?.length() ?: 0,
+            delivery = item.optJSONObject("send_state")?.delivery() ?: Delivery(),
         )
     }
 
@@ -163,24 +162,39 @@ class ApiClient(private val server: ServerConfig) {
         }
     }.filter { it.isNotBlank() }.joinToString("\n")
 
-    fun stop(sessionId: String, turn: String) {
+    fun stop(sessionId: String, turn: String): Delivery {
         require(turn.isNotBlank())
-        request("DELETE", "/api/sessions/${encode(sessionId)}/send?turn=${encode(turn)}")
+        return request("DELETE", "/api/sessions/${encode(sessionId)}/send?turn=${encode(turn)}")
+            .jsonObject().getJSONObject("state").delivery()
     }
 
-    fun send(sessionId: String, text: String, after: String, images: List<PickedImage>, uploading: (Int) -> Unit): Boolean {
+    fun updateQueue(sessionId: String, item: String, resume: Boolean): Delivery {
+        val path = "/api/sessions/${encode(sessionId)}/queue/${encode(item)}"
+        val response = if (resume) request("POST", "$path/resume") else request("DELETE", path)
+        return response.jsonObject().getJSONObject("state").delivery()
+    }
+
+    fun send(sessionId: String, text: String, after: String, images: List<PickedImage>, uploading: (Int) -> Unit): SendResult {
+        // Recheck before uploading. A stopped or failed turn can have left
+        // a paused FIFO since the last poll, including on another device.
+        val current = sessionInfo(sessionId).delivery
+        if (current.blocked) return SendResult.Blocked(current)
+        if (after.isNotBlank() && current.active != after) {
+            throw ApiException(409, "The active turn changed. Check the conversation before sending.")
+        }
         val references = images.mapIndexed { index, image ->
             uploading(index + 1)
             val result = request("POST", "/api/sessions/${encode(sessionId)}/upload", images = listOf(image))
             "[file: " + result.jsonObject().getString("path") + "]"
         }
         val prompt = (listOf(text) + references).filter { it.isNotBlank() }.joinToString("\n")
-        return request(
+        val response = request(
             "POST",
             "/api/sessions/${encode(sessionId)}/send",
-            body = JSONObject().put("text", prompt).put("after", after),
+            body = JSONObject().put("text", prompt).put("after", current.active),
             expectedStatus = 202,
-        ).jsonObject().optBoolean("queued")
+        ).jsonObject()
+        return SendResult.Accepted(response.getJSONObject("state").delivery(), response.optBoolean("queued"))
     }
 
     fun interactions(sessionId: String? = null): List<PendingInteraction> {
@@ -298,3 +312,17 @@ private fun JSONArray.toStrings(): List<String> =
     buildList {
         for (index in 0 until length()) add(getString(index))
     }
+
+private fun JSONObject.delivery(): Delivery {
+    val queue = getJSONArray("queue")
+    return Delivery(
+        active = optString("active"),
+        prompt = optString("active_prompt"),
+        paused = optBoolean("paused"),
+        stopping = optBoolean("stopping"),
+        items = List(queue.length()) { index ->
+            val item = queue.getJSONObject(index)
+            PendingMessage(item.getString("id"), item.getString("text"), item.optString("model"), item.optBoolean("unconfirmed"))
+        },
+    )
+}

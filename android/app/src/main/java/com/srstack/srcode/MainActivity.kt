@@ -448,23 +448,29 @@ class MainActivity : ComposerActivity() {
                     }
                 }
             }
-        }, { queued ->
+        }, { result ->
             if (server !== current) return@background
             sending.remove(id)
             val visible = chat?.takeIf { it.sessionId == id }
+            if (result is SendResult.Blocked) {
+                visible?.blocked(result.state)
+                if (visible == null) toast("Check the message queue. Your draft was kept.")
+                return@background
+            }
             if (visible != null) {
-                visible.sent(text, images)
+                visible.sent(text, images, result.state)
             } else drafts[id]?.let { draft ->
                 if (draft.getString("draft") == text) draft.remove("draft")
                 draft.getStringArrayList("images")?.removeAll(images.map { it.uri.toString() }.toSet())
             }
             adapter.notifyDataSetChanged()
-            if (queued) toast("Message queued")
+            if (result is SendResult.Accepted && result.queued) toast("Message queued")
             load()
         }, { error ->
             if (server !== current) return@background
             sending.remove(id)
             failedSends.add(id)
+            chat?.takeIf { it.sessionId == id }?.refreshDelivery()
             adapter.notifyDataSetChanged()
             onAttachmentChanged()
             chatError(error)

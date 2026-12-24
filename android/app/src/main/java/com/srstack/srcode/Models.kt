@@ -19,8 +19,7 @@ data class SessionItem(
     val updatedAt: Long = 0L,
     val pending: Boolean = false,
     val model: String = "",
-    val activeTurn: String = "",
-    val queued: Int = 0,
+    val delivery: Delivery = Delivery(),
     val lastEventAt: Long = 0L,
     val startedAt: Long = 0L,
     val archived: Boolean = false,
@@ -28,6 +27,7 @@ data class SessionItem(
     val parentId: String = "",
     val automation: Boolean = false,
 ) {
+    val activeTurn get() = delivery.active
     val activityAt get() = maxOf(updatedAt, lastEventAt, startedAt)
     val review get() = pending || status == "awaiting_permission"
     val running get() = !review && status == "running"

@@ -36,6 +36,10 @@ internal class ChatPane(
     private val sidebar = host.toolbarButton(R.drawable.ic_panel, "Hide sidebar") { host.toggleSidebar() }
     private lateinit var stop: ImageView
     private var stopping = false
+    private var delivery = Delivery()
+    private var changingQueue = false
+    private var queueSheet: Dialog? = null
+    private lateinit var queueBar: TextView
     private lateinit var heading: TextView
     private lateinit var subtitle: TextView
     private lateinit var review: TextView
@@ -84,6 +88,7 @@ internal class ChatPane(
                 var available = height
                 if (attachmentRow.visibility == VISIBLE) available -= dp(84)
                 if (review.visibility == VISIBLE) available -= dp(48)
+                if (queueBar.visibility == VISIBLE) available -= dp(48)
                 if (progress.visibility == VISIBLE) available -= progress.lineHeight
                 val lines = draftLines(available, input.lineHeight)
                 val cap = input.lineHeight * lines + input.compoundPaddingTop + input.compoundPaddingBottom + dp(4)
@@ -170,6 +175,15 @@ internal class ChatPane(
         root.addView(dock)
         progress = label("", 13f, muted).apply { visibility = View.GONE }
         dock.addView(progress)
+        queueBar = action("", false) { showQueue() }.apply {
+            visibility = View.GONE
+            gravity = Gravity.CENTER_VERTICAL
+            setSingleLine()
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setCompoundDrawablesRelativeWithIntrinsicBounds(null, null, getDrawable(R.drawable.ic_next)?.mutate(), null)
+            compoundDrawablePadding = dp(8)
+        }
+        dock.addView(queueBar)
         dock.addView(attachmentRow)
         send = iconAction(R.drawable.ic_up, "Send message", true) { sendMessage() }
         stop = toolbarButton(R.drawable.ic_stop, "Stop current turn") {
@@ -178,6 +192,7 @@ internal class ChatPane(
             onAttachmentChanged()
             background({ api.stop(sessionId, turn) }, {
                 stopping = false
+                applyDelivery(it)
                 load()
             }, { error ->
                 stopping = false
@@ -233,6 +248,7 @@ internal class ChatPane(
         closed = true
         photos.close()
         reader?.dismiss()
+        queueSheet?.dismiss()
         dialog?.dismiss()
         // The picker belongs to the activity and moves with the active composer.
         composer.removeView(host.pick)
@@ -274,10 +290,23 @@ internal class ChatPane(
         val ticket = ++generation
         val count = limit
         background({
-            val next = api.transcript(sessionId, count)
-            val requests = api.interactions(sessionId)
             val session = try { api.sessionInfo(sessionId) } catch (error: ApiException) {
                 if (error.status == 404) null else throw error
+            }
+            // A missing transcript or a slow approvals request must not
+            // prevent the user from seeing and resuming a paused queue.
+            host.runOnUiThread {
+                if (!closed && ticket == generation && session != null) {
+                    info = session
+                    applyDelivery(session.delivery)
+                }
+            }
+            val next = api.transcript(sessionId, count)
+            // A review outage shouldn't hide the transcript the user needs
+            // to check before retrying an unconfirmed message.
+            val requests = try { api.interactions(sessionId) } catch (error: java.io.IOException) {
+                if (error is ApiException && error.status == 401) throw error
+                null
             }
             Triple(next, requests, session)
         }, { (next, requests, session) ->
@@ -286,23 +315,24 @@ internal class ChatPane(
             subtitle.setOnClickListener(null)
             if (session != null) {
                 backend = session.backend
-                input.hint = "Message ${agentDisplayName(backend)}"
                 heading.text = sessionTitle(session)
                 composer.visibility = if (session.readOnly) View.GONE else View.VISIBLE
             }
             subtitle.text = listOfNotNull(agentDisplayName(backend), when {
+                delivery.blocked -> delivery.caption
+                requests == null -> "Reviews unavailable"
                 requests.isNotEmpty() -> "Review"
-                session?.running == true -> "Running"
+                delivery.active.isNotEmpty() || session?.running == true -> "Running"
                 next.turns.isEmpty() -> "Waiting for messages"
                 session?.readOnly == true -> "Read only"
                 else -> session?.model?.ifBlank { "Ready" }
-            }, session?.queued?.takeIf { it > 0 }?.let { "$it queued" }).joinToString("  ·  ")
+            }).joinToString("  ·  ")
             subtitle.setTextColor(when {
-                requests.isNotEmpty() -> host.color(R.color.amber)
-                session?.running == true -> host.color(R.color.green)
+                delivery.blocked || requests == null || requests.isNotEmpty() -> host.color(R.color.amber)
+                delivery.active.isNotEmpty() || session?.running == true -> host.color(R.color.green)
                 else -> host.muted
             })
-            updateReview(requests)
+            if (requests != null) updateReview(requests)
             onAttachmentChanged()
             if (conversation != next) {
                 val old = conversation
@@ -321,8 +351,9 @@ internal class ChatPane(
                     }
                 }
             }
+            renderQueue()
             list.post { acknowledge() }
-            handler.postDelayed(refresh, if (session?.running == true) 2500L else 5000L)
+            handler.postDelayed(refresh, if (session?.running == true || delivery.active.isNotEmpty()) 2500L else 5000L)
         }, { error ->
             if (ticket != generation) return@background
             subtitle.setText(R.string.disconnected)
@@ -375,6 +406,62 @@ internal class ChatPane(
         })
     }
 
+    private fun applyDelivery(next: Delivery) {
+        if (delivery != next) {
+            queueSheet?.dismiss()
+            delivery = next
+        }
+        renderQueue()
+        onAttachmentChanged()
+    }
+
+    private fun renderQueue() {
+        val preview = delivery.preview(conversation)
+        queueBar.visibility = if (preview == null) View.GONE else View.VISIBLE
+        if (preview == null) return
+        val tint = if (delivery.blocked) host.color(R.color.amber) else host.accent
+        queueBar.setTextColor(tint)
+        queueBar.compoundDrawablesRelative[2]?.setTint(tint)
+        queueBar.background = host.ripple((tint and 0xffffff) or 0x16000000)
+        queueBar.text = host.getString(R.string.queue_preview, delivery.caption, preview.lineSequence().first())
+        queueBar.available(!changingQueue)
+    }
+
+    private fun showQueue() {
+        if (closed || changingQueue || queueSheet?.isShowing == true) return
+        val snapshot = delivery
+        queueSheet = host.messageQueue(snapshot) { id, resume ->
+            if (closed || changingQueue) return@messageQueue
+            if (delivery != snapshot) {
+                host.toast("Queue changed. Check the current messages.")
+                return@messageQueue
+            }
+            changingQueue = true
+            queueBar.available(false)
+            onAttachmentChanged()
+            background({ api.updateQueue(sessionId, id, resume) }, { next ->
+                changingQueue = false
+                applyDelivery(next)
+                if (resume) bottom()
+                load()
+            }, { error ->
+                changingQueue = false
+                renderQueue()
+                onAttachmentChanged()
+                load()
+                host.chatError(error)
+            })
+        }
+    }
+
+    fun refreshDelivery() = load()
+
+    fun blocked(state: Delivery) {
+        applyDelivery(state)
+        if (state.items.isNotEmpty()) showQueue() else host.toast("Stopping. Your draft was kept.")
+        load()
+    }
+
     fun onAttachmentChanged() {
         val status = host.sendStatus(sessionId)
         val ready = input.text.isNotBlank() || host.attachments.isNotEmpty()
@@ -382,22 +469,40 @@ internal class ChatPane(
         progress.text = if (failed) "Not sent. Check the chat before resending." else status
         progress.setTextColor(if (failed) host.color(R.color.danger) else host.muted)
         progress.visibility = if (status != null || failed) View.VISIBLE else View.GONE
-        val target = stopTarget(info, ready, status != null)
+        val target = stopTarget(info, ready, status != null)?.takeIf { it == delivery.active }
         stop.tag = target
         stop.visibility = if (target != null) View.VISIBLE else View.GONE
-        stop.available(!stopping)
+        stop.available(!stopping && !delivery.stopping)
         send.visibility = if (target != null) View.GONE else View.VISIBLE
-        send.available(status == null && ready)
+        val queued = delivery.active.isNotBlank()
+        val hint = when {
+            delivery.stopping -> "Stopping…"
+            delivery.blocked -> "Queue paused"
+            queued -> "Queue a follow-up…"
+            else -> "Message " + agentDisplayName(backend)
+        }
+        if (input.hint != hint) input.hint = hint
+        send.contentDescription = when {
+            delivery.blocked -> "View queue"
+            queued -> "Queue message"
+            else -> "Send message"
+        }
+        send.available(status == null && ready && !changingQueue && !stopping && !delivery.stopping)
     }
 
     private fun sendMessage() {
         val draft = input.text.toString()
         val images = host.attachments
         if (draft.isBlank() && images.isEmpty()) return
-        host.sendMessage(server, sessionId, draft, images, info?.activeTurn.orEmpty())
+        if (delivery.blocked) {
+            showQueue()
+            return
+        }
+        host.sendMessage(server, sessionId, draft, images, delivery.active)
     }
 
-    fun sent(draft: String, images: List<PickedImage>) {
+    fun sent(draft: String, images: List<PickedImage>, state: Delivery) {
+        applyDelivery(state)
         if (input.text.toString() == draft) input.text.clear()
         val sent = images.map { it.uri }.toSet()
         host.setImages(host.attachments.filterNot { it.uri in sent })
