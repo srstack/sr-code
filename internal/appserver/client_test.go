@@ -395,7 +395,8 @@ func TestSteerUsesNativeTurnID(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- m.Steer(ctx, "s", "turn-id", "A") }()
+	c.active["s"] = "turn-id"
+	go func() { done <- m.Steer(ctx, "s", m.ActiveTurn("s"), "A") }()
 	_ = r.SetReadDeadline(time.Now().Add(time.Second))
 	var msg rpcMessage
 	if err := json.NewDecoder(r).Decode(&msg); err != nil {
@@ -409,7 +410,48 @@ func TestSteerUsesNativeTurnID(t *testing.T) {
 		t.Fatalf("request %s %s", msg.Method, msg.Params)
 	}
 	m.workers["s"].busy = false
+	if m.ActiveTurn("s") != "" {
+		t.Fatal("stale active turn")
+	}
 	if err := m.Steer(ctx, "s", "turn-id", "A"); err == nil {
 		t.Fatal("steered idle worker")
+	}
+}
+
+func TestMCPProgressIsScopedAndNotAnswerText(t *testing.T) {
+	c := New("codex", hook.New(""), nil, nil, nil, nil)
+	s := &turnStream{deltas: make(chan Delta, 2)}
+	c.turns["thread"] = s
+	c.active["thread"] = "turn"
+	for _, params := range []string{
+		`{"threadId":"thread","turnId":"old","message":"stale"}`,
+		`{"threadId":"thread","turnId":"turn","itemId":"x","message":"44%"}`,
+	} {
+		c.dispatch(rpcMessage{Method: "item/mcpToolCall/progress", Params: json.RawMessage(params)})
+	}
+	if len(s.deltas) != 1 {
+		t.Fatal(len(s.deltas))
+	}
+	if d := <-s.deltas; d.Kind != "mcp" || d.Text != "44%" {
+		t.Fatal(d)
+	}
+}
+
+func TestPlanUpdatesAreScopedAndNotAnswerText(t *testing.T) {
+	c := New("codex", hook.New(""), nil, nil, nil, nil)
+	s := &turnStream{deltas: make(chan Delta, 2)}
+	c.turns["thread"] = s
+	c.active["thread"] = "turn"
+	for _, params := range []string{
+		`{"threadId":"thread","turnId":"old","plan":[]}`,
+		`{"threadId":"thread","turnId":"turn","plan":[{"step":"check"}]}`,
+	} {
+		c.dispatch(rpcMessage{Method: "turn/plan/updated", Params: json.RawMessage(params)})
+	}
+	if len(s.deltas) != 1 {
+		t.Fatal(len(s.deltas))
+	}
+	if d := <-s.deltas; d.Kind != "plan" || d.Text != `[{"step":"check"}]` {
+		t.Fatal(d)
 	}
 }

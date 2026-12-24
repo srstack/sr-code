@@ -18,6 +18,7 @@ import {
 import { readingPosition, restoreReadingPosition, updateTurnActivity, setupOutline } from './conversation.js';
 import { byRecent } from './workspaces.js';
 import { setupTerminal } from './terminal.js';
+import { missingAnswer } from './activity.js';
 import { setupSendQueue } from './sendqueue.js';
 import { setupFilesPanel, fileQuote } from './filesview.js';
 import { render as renderTrajectory } from './trajectory.js';
@@ -481,8 +482,12 @@ function makeModelDropdown(opts, plannerRow) {
 function setEffortOptions(dropdown, mount, entry, preferred, current = '') {
   const levels = entry?.thinking_levels || [];
   mount.hidden = !levels.length;
+  const persistent = levels.includes('persistent');
+  const label = mount.querySelector('.settings-label');
+  if (label) label.textContent = persistent ? 'variant' : 'effort';
+  mount.title = persistent ? 'Persistent keeps working until the task is verified and may use more quota.' : '';
   const options = levels.map(id => ({id, label: effortLabel(id)}));
-  if (!levels.includes(current)) options.unshift({id: '', label: 'Auto'});
+  if (persistent || !levels.includes(current)) options.unshift({id: '', label: 'Auto'});
   dropdown.setOptions(options);
   dropdown.setValue([preferred, current].find(id => levels.includes(id)) || '');
 }
@@ -496,9 +501,18 @@ function autoApproveButton(id, enabled) {
 </button>`;
 }
 
-function setAutoApproveButton(button, enabled) {
-  button.setAttribute('aria-pressed', String(enabled));
-  button.querySelector('.toggle-val').textContent = enabled ? 'Auto' : 'Ask';
+function setAutoApproveButton(button, enabled, review = false, agy = false) {
+  button.setAttribute('aria-pressed', review ? 'mixed' : String(enabled));
+  const label = review ? 'Review' : enabled ? (agy ? 'Allow all' : 'Auto') : 'Ask';
+  button.querySelector('.toggle-val').textContent = label;
+  button.title = agy ? 'Ask, let Antigravity review actions, or allow all tools. Native mode applies on the next prompt.' :
+    'Automatically allow tool calls, including commands and file edits';
+  button.setAttribute('aria-label', label + '. ' + button.title);
+}
+
+function nextPolicy(button, agy) {
+  const current = button.getAttribute('aria-pressed');
+  return {enabled: agy ? current === 'mixed' : current !== 'true', auto_review: agy && current === 'false'};
 }
 
 export function mountSessionComposer(host, { prefillCwd, focus = false } = {}) {
@@ -553,7 +567,9 @@ export function mountSessionComposer(host, { prefillCwd, focus = false } = {}) {
   const effortMount = host.querySelector('#new-effort');
   const autoBtn = host.querySelector('#new-auto-approve');
   autoBtn.addEventListener('click', () => {
-    setAutoApproveButton(autoBtn, autoBtn.getAttribute('aria-pressed') !== 'true');
+    const agy = backendDD.getValue() === 'agy';
+    const next = nextPolicy(autoBtn, agy);
+    setAutoApproveButton(autoBtn, next.enabled, next.auto_review, agy);
   });
   if (prefillCwd) cwdEl.value = prefillCwd;
   if (focus) focusOnDesktop(promptEl);
@@ -607,6 +623,9 @@ export function mountSessionComposer(host, { prefillCwd, focus = false } = {}) {
   function renderModels() {
     const backend = backendDD.getValue();
     const models = catalog.models[backend] || [];
+    const agy = backend === 'agy';
+    setAutoApproveButton(autoBtn, autoBtn.getAttribute('aria-pressed') === 'true',
+      agy && autoBtn.getAttribute('aria-pressed') === 'mixed', agy);
     const def = defaultModelId(backend, models, catalog.defaults);
     const options = [
       { id: backend === 'agy' && def ? def : 'default', label: models.find(m => m.id === def)?.display_name || def || 'Default' },
@@ -684,6 +703,7 @@ export function mountSessionComposer(host, { prefillCwd, focus = false } = {}) {
     try {
       const session = JSON.stringify({
         cwd: cwdEl.value.trim(), initial_message: promptEl.value, backend, model,
+        auto_review: autoBtn.getAttribute('aria-pressed') === 'mixed',
         auto_approve: autoBtn.getAttribute('aria-pressed') === 'true',
       });
       const request = {method:'POST', body:session};
@@ -799,7 +819,17 @@ function setupTranscript(sess) {
   chat.dataset.cwd = sess.cwd || '';
   chat.tabIndex = -1;
   hiddenChatPosition = null;
-  refreshOutline = setupOutline(chat);
+  refreshOutline = setupOutline(chat, async (scope, term) => {
+    const {reviewSession} = await import('./review.js');
+    if (!chat.isConnected || currentDetailId !== sess.id) return;
+    reviewSession(sess.id, scope, term, {
+      quote: appendQuote,
+      reuse(text) {
+        appendDraft('s:' + sess.id, text);
+        document.getElementById('prompt')?.focus({preventScroll:true});
+      },
+    });
+  });
   setupChatWidth(chat.parentElement);
   setupFilesPanel(sess.id, sess.cwd, appendQuote);
   setupViewToggle();
@@ -883,6 +913,7 @@ export async function showDetail(id) {
             <span class="session-activity-running" role="status">Waiting for agent</span>
             <span class="session-activity-review" role="status">Approval required</span>
           </div>`}
+          <button id="steer" type="button" class="insert-turn" title="Insert into the running turn with its current model (Ctrl/⌘ + Enter)" hidden>Insert now</button>
           <div id="session-bar" class="session-bar" hidden>
             <span id="session-bar-stats" class="session-bar-stats"></span>
             <div class="session-bar-usage-wrap">
@@ -1050,8 +1081,8 @@ export async function showDetail(id) {
       level = variant || level || '';
       if (pending && (base !== baseId() || (effort() && effort() !== level))) return;
       pending = false;
-      if (restingId === base && (!level || restingEffort === level) && !modelDD.getValue()) return;
-      restingEffort = level || (base === restingId ? restingEffort : '');
+      if (restingId === base && ((!level && backend !== 'opencode2') || restingEffort === level) && !modelDD.getValue()) return;
+      restingEffort = level || (backend !== 'opencode2' && base === restingId ? restingEffort : '');
       restingId = base;
       renderModels();
     };
@@ -1066,7 +1097,7 @@ export async function showDetail(id) {
       const base = baseId();
       // Re-selecting the current planner while a different one is queued
       // must send its ID explicitly, even though its dropdown ID is empty.
-      if (backend === 'agy' && pending && base && !effort()) return base;
+      if ((backend === 'agy' || backend === 'opencode2') && pending && base && !effort()) return base;
       return effort() && base ? base + '#' + effort() : modelDD.getValue() || '';
     };
   }
@@ -1146,17 +1177,20 @@ export async function showDetail(id) {
 
   const autoBtn = document.getElementById('auto-approve-toggle');
   if (autoBtn) {
+    const agy = sess.backend === 'agy';
+    setAutoApproveButton(autoBtn, sess.auto_approve, sess.auto_review, agy);
     autoBtn.addEventListener('click', async () => {
-      const next = autoBtn.getAttribute('aria-pressed') !== 'true';
+      const next = nextPolicy(autoBtn, agy);
       autoBtn.disabled = true;
       try {
         const res = await fetch('/api/sessions/' + encodeURIComponent(id) + '/auto-approve', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ enabled: next }),
+          body: JSON.stringify(next),
         });
         if (!res.ok) throw new Error('HTTP ' + res.status);
-        setAutoApproveButton(autoBtn, next);
+        const result = await res.json();
+        setAutoApproveButton(autoBtn, result.enabled, result.auto_review, agy);
         loadSidebar(); // refresh sidebar marker immediately
       } catch (e) {
         appendChatMessage({ role: 'error', content: 'auto-approve toggle failed: ' + String(e), ts: new Date().toISOString() });
@@ -1321,25 +1355,14 @@ function openEventStream(id, chatEl, queue, followSessionModel) {
         node.querySelectorAll(':scope > .turn-footer, :scope > .related-files').forEach(n => n.remove());
         ensureLiveTurn(node, partial);
       }
-      if (d.answer_parts?.length) {
-        let shown = liveTurn?.parts.filter(p => p.type === 'text').map(p => p.content).join('') || '';
-        for (const text of d.answer_parts) {
-          if (shown.startsWith(text)) {
-            shown = shown.slice(text.length);
-            continue;
-          }
-          // A different native rendering is reconciled from disk at exit.
-          if (!text.startsWith(shown)) break;
-          appendLivePart({part: {type: 'text', content: text.slice(shown.length)}});
-          shown = '';
-        }
+      const shown = liveTurn?.parts.filter(p => p.type === 'text').map(p => p.content).join('') || '';
+      const missing = missingAnswer(shown, d.answer_parts, d.preview);
+      if (missing && (d.preview || d.answer_parts?.length)) {
+        if (liveTurn?.preview) finishPreview(liveTurn, false);
+        if (missing.text) appendLivePart({part: {type: 'text', content: missing.text}});
+        if (missing.preview) appendLiveDelta({delta: missing.preview});
       }
-      if (d.preview) {
-        const seen = liveTurn?.previewText || '';
-        const continuation = d.preview.startsWith(seen);
-        if (!continuation) finishPreview(liveTurn, false);
-        appendLiveDelta({delta: continuation ? d.preview.slice(seen.length) : d.preview});
-      }
+      if (d.activity) queue.activity(d.activity);
     },
     // Counterpart to turn.active: the server says no turn is running. If we still
     // think one is — our subprocess.exit was dropped on a broken connection and
@@ -1376,6 +1399,9 @@ function openEventStream(id, chatEl, queue, followSessionModel) {
       if (d?.delta) queue.setPhase('Responding');
       appendLiveDelta(d);
     },
+    'turn.activity': d => {
+      if (d.active === queue.current()?.active) queue.activity(d.activity);
+    },
     'turn.status': (d) => {
       beginTurn();
       if (d?.status === 'warning' && d.message) {
@@ -1393,6 +1419,11 @@ function openEventStream(id, chatEl, queue, followSessionModel) {
     // assistant output this client may not have witnessed, so the turn-end
     // fetch still reconciles the complete canonical order.
     'turn.user': (d) => {
+      if (d?.steered) {
+        if (liveTurn?.preview) finishPreview(liveTurn, true);
+        liveTurn = null;
+        liveTurnDirty = true;
+      }
       if (!d || !d.content) return;
       const el = document.getElementById('chat-scroll');
       if (!el) return;

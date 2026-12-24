@@ -44,12 +44,12 @@ internal fun View.enableQuotes(allowed: () -> Boolean, quote: (String) -> Unit) 
     }
 }
 
-private fun Activity.readerList() = ListView(this).apply {
+internal fun Activity.readerList() = ListView(this).apply {
     divider = null
     layoutParams = LinearLayout.LayoutParams(MATCH, dp(380), 1f)
 }
 
-internal fun Activity.searchMessages(turns: List<TurnItem>, jump: (Int, String) -> Unit): Dialog {
+internal fun Activity.searchMessages(turns: List<TurnItem>, review: (String, String) -> Unit, jump: (Int, String) -> Unit): Dialog {
     val messages = turns.map { it.searchText() }
     return sheet("Find in conversation", scroll = false) { dialog ->
         val results = readerList()
@@ -92,6 +92,11 @@ internal fun Activity.searchMessages(turns: List<TurnItem>, jump: (Int, String) 
             results.setSelection(0)
         }
         addView(searchBox("Search loaded messages", ::filter))
+        space(8)
+        addView(reviewChoices { scope ->
+            dialog.dismiss()
+            review(scope, if (scope == "messages") term else "")
+        })
         space(12)
         addView(info)
         addView(results)

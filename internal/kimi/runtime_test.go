@@ -157,3 +157,55 @@ func TestForegroundCompletesWithBackgroundLock(t *testing.T) {
 		t.Fatal("worker's lock removed")
 	}
 }
+
+func TestNegotiatedSteerWhilePromptIsOpen(t *testing.T) {
+	const script = `#!/bin/sh
+i=0
+while IFS= read -r line; do
+ i=$((i+1))
+ case "$line" in
+  *initialize*) result='{"_meta":{"steering":{"supported":true}}}' ;;
+  *session/new*) result='{"sessionId":"session_test"}' ;;
+  *session/prompt*) turn=$i; printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_test","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ready"}}}}';continue ;;
+  *_session/steering*inject*) result='{"outcome":"injected"}' ;;
+  *_session/steering*) result='{"outcome":"promptRequired"}' ;;
+  *) result='{}' ;;
+ esac
+ printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$i" "$result"
+ case "$result" in
+  *injected*) printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$turn" ;;
+ esac
+done
+`
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "kimi")
+	if err := os.WriteFile(bin, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	rt := NewRuntime(bin, nil, 2, nil)
+	defer rt.Shutdown()
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	id, ch, err := rt.Start(ctx, backend.StartRequest{Cwd: dir, Prompt: "start"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	injected := false
+	for ev := range ch {
+		if ev.Type == backend.EventPartDelta {
+			if !rt.CanSteer(id) {
+				t.Fatal("steering capability missing")
+			}
+			if err := rt.Inject(ctx, id, "late"); err == nil {
+				t.Fatal("promptRequired must preserve draft")
+			}
+			if err := rt.Inject(ctx, id, "inject"); err != nil {
+				t.Fatal(err)
+			}
+			injected = true
+		}
+	}
+	if !injected || rt.CanSteer(id) {
+		t.Fatal("incorrect steering lifecycle")
+	}
+}

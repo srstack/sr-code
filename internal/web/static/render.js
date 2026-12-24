@@ -221,7 +221,7 @@ export async function copyText(source) {
   field.value = source;
   field.style.position = 'fixed';
   field.style.opacity = '0';
-  document.body.appendChild(field);
+  (document.querySelector('dialog.session-review[open]') || document.body).appendChild(field);
   field.select();
   let copied = false;
   try { copied = document.execCommand('copy'); } catch {/* Clipboard unavailable. */}
@@ -320,6 +320,7 @@ export function turnMetaHTML(m) {
   const cacheRead = u.cache_read || 0, cacheWrite = u.cache_write || 0;
   const total = input + output + cacheRead + cacheWrite;
   if (total > 0) segs.push(formatTokens(total) + ' tok');
+  if (u.thought > 0) segs.push(formatTokens(u.thought) + ' reasoning');
   if (cacheRead > 0) segs.push('cache ' + Math.round(cacheRead / (input + cacheRead) * 100) + '%');
   const dur = turnDuration(m);
   if (dur) segs.push(dur);

@@ -76,7 +76,13 @@ must belong to the same agent. Kiro legacy transcripts remain read-only.
 
 Tap the magnifier in a chat to browse recent prompts or search the loaded
 prompts, replies and code. Tap a result to return to the matching message.
-Use **Load earlier messages** at the top of the conversation for older history.
+Tap **Search all** to find older prompts and replies without loading the full chat.
+**Plan** shows the current checklist or labels the last recorded plan. Tap the
+tab again to refresh it. **Files** groups recorded edits by path. **Failures**
+collects failed commands and tool results. Open an item to copy it, quote it
+or reuse a prompt in your draft. Long excerpts are marked. **Fork from this reply**
+opens a separate session when an idle Claude Code, Codex or Pi conversation
+has a supported fork point. This leaves the files on disk unchanged.
 
 In a writable chat, select text in a reply or code block and choose **Quote**.
 When the agent records a patch, **Review** below the reply lets you select lines
@@ -103,6 +109,18 @@ The button reads **↓ New** when more text arrives while you read.
 When the server identifies an active turn, the empty composer shows a stop
 button. Type a follow-up or attach a photo to switch the button to Send.
 **Stop current turn** remains available in the session menu.
+
+With an updated server, the chat header shows the current activity, including
+Codex MCP progress and Antigravity timer countdowns. After 90 seconds without
+new activity or 90 seconds past a known timer, the header shows the quiet
+period. The turn stays active. If a send loses its response, the app checks the
+server's receipt. Check the chat before retrying an unconfirmed message.
+
+- **Send** queues a follow-up. **Insert into current turn** sends the draft to the running agent when supported (Codex, DeepSeek, Kimi Code, OpenCode 2, Kiro and Pi).
+- Tap the queue bar to see waiting messages. **Insert** uses the running model and leaves the draft alone. **Send next** moves a message to the front of the queue. Use **•••** to edit the text in place or remove a message. Editing preserves the attachments, selected model and position.
+- In an Antigravity session, choose **Let Antigravity review tool calls** for native review starting with the next prompt.
+- For OpenCode 2, **Model variant** lists the model's available options, including **Persistent** where supported.
+- **Export Markdown** in the session menu opens Android's document picker. The file includes recorded tool commands, edits and results. Review it before sharing.
 
 A bar above the composer shows the first waiting message and queue size.
 Tap it to read all waiting messages or remove one. Stopping a turn can

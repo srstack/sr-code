@@ -329,6 +329,10 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 		var answer acpsession.AnswerStream
 		tools := make(map[string]acp.Update)
 		observed, err := w.conn.StreamPrompt(ctx, w.id, prompt, func(u acp.Update) {
+			if u.SessionUpdate == "plan" {
+				emit(backend.Event{Type: backend.EventPlan, Raw: u.Entries})
+				return
+			}
 			if pct := u.ContextUsagePct(); pct > 0 {
 				usagePct = pct
 			}
@@ -593,4 +597,26 @@ func Locate(root, id string) string {
 		return nil
 	})
 	return found
+}
+
+func (r *Runtime) CanSteer(id string) bool { return r.Has(id) }
+
+func (r *Runtime) Inject(ctx context.Context, id, text string) error {
+	r.mu.Lock()
+	w := r.workers[id]
+	if w == nil || !w.busy {
+		r.mu.Unlock()
+		return errors.New("Kiro turn ended")
+	}
+	r.mu.Unlock()
+	// Both engines confirm the steering inbox. Only v3 adds a message ID.
+	raw, err := w.conn.Call(ctx, "_session/steer", map[string]string{"sessionId": id, "message": text})
+	if err != nil {
+		return err
+	}
+	var ack struct{ Queued bool }
+	if json.Unmarshal(raw, &ack) != nil || !ack.Queued {
+		return errors.New("Kiro did not confirm insertion")
+	}
+	return nil
 }

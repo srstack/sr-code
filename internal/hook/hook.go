@@ -438,8 +438,27 @@ func newID() string {
 // SetAutoApprove flips the blanket "allow every tool call" flag for a
 // session and persists the change to disk so it survives restarts.
 func (m *Manager) SetAutoApprove(sessionID string, enabled bool) {
+	m.SetApproval(sessionID, enabled, false)
+}
+
+// Reserve a non-path key in the existing preferences file. Older versions
+// continue to read native review sessions as manual approval.
+const reviewPrefix = "\x00agy-review:"
+
+func (m *Manager) IsAutoReview(id string) bool {
 	m.autoMu.Lock()
 	defer m.autoMu.Unlock()
+	return m.autoApprove[reviewPrefix+id]
+}
+
+func (m *Manager) SetApproval(sessionID string, enabled, review bool) {
+	m.autoMu.Lock()
+	defer m.autoMu.Unlock()
+	delete(m.autoApprove, reviewPrefix+sessionID)
+	if review {
+		m.autoApprove[reviewPrefix+sessionID] = true
+		enabled = false
+	}
 	if enabled {
 		m.autoApprove[sessionID] = true
 	} else {

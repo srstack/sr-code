@@ -45,6 +45,7 @@ type worker struct {
 	cwd      string
 	model    string // base model id
 	effort   string // thought_level
+	review   bool
 	busy     bool
 	lastUsed time.Time
 }
@@ -242,6 +243,7 @@ func (r *Runtime) workerFor(ctx context.Context, id, cwd string) (*worker, error
 			w.conn.Close()
 			return nil, fmt.Errorf("agy resume %s: %w", id, err)
 		}
+		w.review = currentMode(raw) == "auto"
 		model, effort := parseLoadConfig(raw)
 		if model == "" {
 			model, _ = r.models.DefaultModel(ctx)
@@ -294,8 +296,9 @@ func (r *Runtime) Start(ctx context.Context, req backend.StartRequest) (string, 
 		return "", nil, err
 	}
 	w.id = id
+	w.review = settings["mode"] == "auto"
 	w.model, w.effort = settings["model"], settings["thought_level"]
-	if err := r.applyModel(ctx, w, req.Model); err != nil {
+	if err := r.configure(ctx, w, req.Model, req.AutoReview); err != nil {
 		r.releaseStart()
 		w.conn.Close()
 		return "", nil, err
@@ -321,7 +324,7 @@ func (r *Runtime) SendWithModel(ctx context.Context, id, prompt, cwd, model stri
 	if err != nil {
 		return nil, err
 	}
-	if err := r.applyModel(ctx, w, model); err != nil {
+	if err := r.configure(ctx, w, model, r.hooks != nil && r.hooks.IsAutoReview(id)); err != nil {
 		r.mu.Lock()
 		w.busy = false
 		r.mu.Unlock()
@@ -515,6 +518,8 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 		lt := newLiveTurn(w.id, w.cwd, w.modelRef(), emitLine)
 
 		var used, size int64
+		var usage *core.TokenUsage
+		pending := jobs{}
 		finish := func(observed bool, err error) {
 			lt.flushAssistant()
 			// Emit any tool call that never produced a completion update.
@@ -528,6 +533,9 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 				}
 			}
 			now := time.Now().UTC()
+			if usage != nil {
+				appendLine(usageLine(w.id, usage, now))
+			}
 			complete := turnCompleteLine(w.id, now, "")
 			appendLine(complete)
 			appendLine(syncMetaLine(w.id, now.Unix(), "", now))
@@ -541,6 +549,10 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 		}
 
 		observed, err := w.conn.StreamPrompt(ctx, w.id, prompt, func(u acp.Update) {
+			if u.SessionUpdate == "plan" {
+				emit(backend.Event{Type: backend.EventPlan, Raw: u.Entries})
+				return
+			}
 			if u.SessionUpdate == "config_option_update" {
 				if model, effort := parseOptions(u.ConfigOptions); model != "" {
 					w.model, w.effort = model, effort
@@ -548,8 +560,16 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 				}
 				return
 			}
-			if u.SessionUpdate == "usage_update" && (u.Used > 0 || u.Size > 0) {
-				used, size = u.Used, u.Size
+			if u.SessionUpdate == "usage_update" {
+				if u.Used > 0 || u.Size > 0 {
+					used, size = u.Used, u.Size
+				}
+				if latest := turnUsage(u.Meta); latest != nil {
+					usage = latest
+				}
+				lt.flushAssistant()
+				emit(backend.Progress(pending.status(true)))
+				return
 			}
 			lt.feed(u)
 			switch u.SessionUpdate {
@@ -566,6 +586,10 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 				if text := u.Text(); text != "" {
 					emit(backend.TextDelta(text))
 				}
+			}
+			if u.SessionUpdate == "tool_call" || u.SessionUpdate == "tool_call_update" {
+				pending.observe(lt.tools[u.ToolCallID], time.Now())
+				emit(backend.Progress(pending.status(false)))
 			}
 		})
 		if ctx.Err() == nil {
@@ -628,4 +652,43 @@ func (r *Runtime) Shutdown() {
 	for _, w := range workers {
 		r.closeWorker(w)
 	}
+}
+
+func currentMode(raw json.RawMessage) string {
+	var doc struct {
+		Modes         struct{ CurrentModeID string }
+		ConfigOptions []struct {
+			ID           string
+			CurrentValue any
+		}
+	}
+	json.Unmarshal(raw, &doc)
+	for _, o := range doc.ConfigOptions {
+		if o.ID == "mode" {
+			v, _ := o.CurrentValue.(string)
+			return v
+		}
+	}
+	return doc.Modes.CurrentModeID
+}
+
+func (r *Runtime) configure(ctx context.Context, w *worker, model string, review bool) error {
+	if err := r.applyModel(ctx, w, model); err != nil {
+		return err
+	}
+	if w.review == review {
+		return nil
+	}
+	mode := "default"
+	if review {
+		if !w.conn.AutoReview {
+			return errors.New("Antigravity does not advertise automatic review")
+		}
+		mode = "auto"
+	}
+	if _, err := w.conn.SessionSetConfigOption(ctx, w.id, "mode", mode); err != nil {
+		return fmt.Errorf("set Antigravity review mode: %w", err)
+	}
+	w.review = review
+	return nil
 }

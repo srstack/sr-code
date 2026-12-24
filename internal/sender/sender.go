@@ -436,6 +436,12 @@ func (s *Sender) appTurnModel(ctx context.Context, id, prompt, cwd, model string
 }
 
 func emitLiveDelta(ctx context.Context, out chan<- StreamEvent, kind, delta string) bool {
+	if kind == "plan" {
+		return sendEvent(ctx, out, backend.Event{Type: backend.EventPlan, Raw: json.RawMessage(delta)})
+	}
+	if kind == "mcp" {
+		return sendEvent(ctx, out, backend.Progress(backend.TurnStatusPayload{Status: "mcp", Message: delta}))
+	}
 	if kind == "reasoning" {
 		return sendEvent(ctx, out, backend.ThinkingStatus())
 	}
@@ -539,4 +545,15 @@ func (s *Sender) Steer(ctx context.Context, id, turnID, text string) error {
 		return errors.New("turn steering requires Codex")
 	}
 	return s.app.Steer(ctx, id, turnID, text)
+}
+
+func (s *Sender) CanSteer(id string) bool {
+	return s.app != nil && s.app.ActiveTurn(id) != ""
+}
+
+func (s *Sender) Inject(ctx context.Context, id, text string) error {
+	if s.app == nil {
+		return errors.New("this session cannot accept an insertion")
+	}
+	return s.Steer(ctx, id, s.app.ActiveTurn(id), text)
 }

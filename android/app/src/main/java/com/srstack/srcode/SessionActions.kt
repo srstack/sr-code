@@ -44,11 +44,34 @@ internal fun MainActivity.sessionActions(
                 setTextColor(if (danger) color(R.color.danger) else ink)
             })
         }
+        option("Export Markdown") { exportConversation(item.id) }
         if (!item.subagent) option(if (item.archived) "Restore session" else "Archive session") {
             toggleArchive(item)
         }
         if (item.unread) option("Mark as read") { runAction { api.markRead(item.id, item.unreadAt) } }
         if (!item.readOnly) {
+            if (item.backend == "agy") {
+                option(if (item.autoReview) "Disable Antigravity review" else "Let Antigravity review tool calls") {
+                    runAction { api.autoApprove(item.id, false, !item.autoReview) }
+                }
+                addView(label("Native review applies on the next prompt and asks before irreversible actions.", 13f, muted))
+            }
+            if (inChat && item.backend == "opencode2") option("Model variant") {
+                background({ api.models() }, { catalog ->
+                    val base = item.model.substringBefore('#').ifBlank { catalog.defaults[item.backend].orEmpty() }
+                    val model = catalog.models[item.backend]?.find { it.id == base }
+                    if (model == null || model.efforts.isEmpty()) toast("This model has no variants")
+                    else sheet("Model variant") { picker ->
+                        addView(action("Default", false) { selectVariant(item.id, base); picker.dismiss() })
+                        model.efforts.forEach { variant ->
+                            addView(action(variant.replaceFirstChar { it.uppercase() }, false) {
+                                selectVariant(item.id, "$base#$variant")
+                                picker.dismiss()
+                            })
+                        }
+                    }
+                }, ::chatError)
+            }
             option(if (item.autoApprove) "Ask before tool calls" else "Auto-approve tool calls") {
                 runAction { api.autoApprove(item.id, !item.autoApprove) }
             }

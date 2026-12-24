@@ -101,36 +101,30 @@ func (p *TurnPart) RecordToolInput(raw json.RawMessage) {
 		if string(args["active_only"]) == "true" {
 			p.ToolTarget = "Active only"
 		}
-	case "todolist", "todowrite", "updateplan":
-		var items []struct{ Title, Content, Status, Step string }
-		raw := args["todos"]
-		if len(raw) == 0 {
-			raw = args["plan"]
+	case "todolist", "todowrite", "settodo", "settodos", "updateplan":
+		data := args["todos"]
+		if len(data) == 0 {
+			data = args["plan"]
 		}
-		if json.Unmarshal(raw, &items) != nil {
+		if len(data) == 0 {
+			data = args["items"]
+		}
+		items := ParsePlan(data)
+		if items == nil {
 			return
 		}
+		p.Plan = items
 		var lines []string
 		for _, item := range items {
-			title := item.Title
-			if title == "" {
-				title = item.Content
-			}
-			if title == "" {
-				title = item.Step
-			}
-			if title == "" {
-				continue
-			}
-			if item.Status != "" {
-				title = "[" + strings.ReplaceAll(item.Status, "_", " ") + "] " + title
-			}
-			line, _ := bounded(title, 512)
-			lines = append(lines, line)
-			if len(lines) == 32 && len(items) > 32 {
+			if len(lines) == 32 {
 				lines = append(lines, "… (truncated)")
 				break
 			}
+			line := item.Title
+			if item.Status != "" {
+				line = "[" + strings.ReplaceAll(item.Status, "_", " ") + "] " + line
+			}
+			lines = append(lines, line)
 		}
 		if len(lines) > 0 {
 			p.ToolTarget = fmt.Sprintf("%d tasks", len(items))
@@ -329,4 +323,36 @@ func (p *TurnPart) RecordExit(code int) {
 		detail += " · " + p.ToolDetail
 	}
 	p.ToolDetail = detail
+}
+
+// PlanStep is one public checklist entry. Preserve native status rather
+// than guessing completion from the end of the enclosing agent turn.
+type PlanStep struct{ Title, Status string }
+
+func ParsePlan(data json.RawMessage) []PlanStep {
+	var entries []struct{ Title, Step, Content, Status string }
+	if json.Unmarshal(data, &entries) != nil || entries == nil {
+		return nil
+	}
+	steps := make([]PlanStep, 0, len(entries))
+	for _, entry := range entries {
+		text := entry.Title
+		if text == "" {
+			text = entry.Content
+		}
+		if text == "" {
+			text = entry.Step
+		}
+		text = strings.TrimSpace(text)
+		if text == "" {
+			continue
+		}
+		title, _ := bounded(text, 512)
+		state, _ := bounded(entry.Status, 48)
+		steps = append(steps, PlanStep{Title: title, Status: state})
+	}
+	if len(entries) > 0 && len(steps) == 0 {
+		return nil
+	}
+	return steps
 }

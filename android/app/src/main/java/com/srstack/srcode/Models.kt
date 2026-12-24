@@ -26,6 +26,7 @@ data class SessionItem(
     val subagent: Boolean = false,
     val parentId: String = "",
     val automation: Boolean = false,
+    val autoReview: Boolean = false,
 ) {
     val activeTurn get() = delivery.active
     val activityAt get() = maxOf(updatedAt, lastEventAt, startedAt)
@@ -75,6 +76,7 @@ data class TurnItem(
     val content: String,
     val parts: List<TurnPart>,
     val time: Long = 0,
+    val tokens: Long = 0,
 )
 
 data class ModelOption(

@@ -21,10 +21,13 @@ import (
 // Profile describes the protocol differences between the agents.
 // ModelChoice is optional. The default uses the literal ACP alias.
 type Profile struct {
+	// Open optionally supplies a native steering channel alongside an initialized ACP connection.
+	Open        func(context.Context, string, []string, string, *hook.Manager) (*acp.Conn, InjectFunc, error)
 	Name        string
 	Args        []string
 	EffortID    string
 	TextDeltas  bool
+	Steering    bool
 	ModelChoice func(group, item Choice) backend.Model
 	// AfterPrompt runs after a successful RPC with streaming still attached.
 	AfterPrompt func(ctx context.Context, conn *acp.Conn, id string, fresh bool, started time.Time) error
@@ -43,7 +46,10 @@ type Runtime struct {
 	starting int
 }
 
+type InjectFunc func(context.Context, string, string) error
+
 type worker struct {
+	inject   InjectFunc
 	profile  Profile
 	conn     *acp.Conn
 	id       string
@@ -114,6 +120,17 @@ func (r *Runtime) closeWorker(w *worker) {
 
 func (r *Runtime) spawn(ctx context.Context, id, cwd string) (*worker, error) {
 	w := &worker{profile: r.profile, id: id, cwd: cwd, lastUsed: time.Now()}
+	if r.profile.Open != nil {
+		conn, inject, err := r.profile.Open(ctx, r.cmd, r.profile.Args, cwd, r.hooks)
+		if err == nil {
+			w.conn, w.inject = conn, inject
+			return w, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		r.logger.Warn("native insert unavailable, using standard ACP", "agent", r.profile.Name, "err", err)
+	}
 	conn, err := acp.StartWorker(r.cmd, r.profile.Args, cwd, r.hooks)
 	if err != nil {
 		return nil, err
@@ -290,6 +307,10 @@ func (r *Runtime) runTurn(ctx context.Context, w *worker, prompt string, fresh b
 			settle = func(ctx context.Context) error { return after(ctx, w.conn, w.id, fresh, startedAt) }
 		}
 		observed, err := w.conn.StreamPromptUntil(ctx, w.id, prompt, func(u acp.Update) {
+			if u.SessionUpdate == "plan" {
+				emit(backend.Event{Type: backend.EventPlan, Raw: u.Entries})
+				return
+			}
 			if r.profile.TextDeltas && answer.Feed(u, emit) {
 				return
 			}
@@ -512,4 +533,37 @@ func (r *Runtime) Shutdown() {
 		}(w)
 	}
 	wg.Wait()
+}
+
+// Use a native channel or a negotiated steering extension. A second
+// session/prompt would take ownership of the stream or start another turn.
+func (r *Runtime) CanSteer(id string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	w := r.workers[id]
+	return w != nil && w.busy && (w.inject != nil || (r.profile.Steering && w.conn.Steering))
+}
+
+func (r *Runtime) Inject(ctx context.Context, id, text string) error {
+	r.mu.Lock()
+	w := r.workers[id]
+	if w == nil || !w.busy || (w.inject == nil && (!r.profile.Steering || !w.conn.Steering)) {
+		r.mu.Unlock()
+		return fmt.Errorf("no steerable turn")
+	}
+	r.mu.Unlock()
+	if w.inject != nil {
+		return w.inject(ctx, id, text)
+	}
+	raw, err := w.conn.Call(ctx, "_session/steering", map[string]any{
+		"sessionId": id, "prompt": []map[string]string{{"type": "text", "text": text}},
+	})
+	if err != nil {
+		return err
+	}
+	var result struct{ Outcome string }
+	if json.Unmarshal(raw, &result) != nil || result.Outcome != "injected" {
+		return fmt.Errorf("insertion not confirmed. Check the conversation before sending again")
+	}
+	return nil
 }

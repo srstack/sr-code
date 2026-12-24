@@ -29,6 +29,8 @@ type Conn struct {
 	pending map[int64]chan rpcResult
 	nextID  int64
 
+	Steering   bool // immutable after initialize
+	AutoReview bool
 	onUpdate   func(Update)
 	hooks      *hook.Manager
 	cwd        string
@@ -107,8 +109,8 @@ type PermissionParams struct {
 // StartWorker starts a reusable session process. A turn's context only
 // governs its own RPCs. Cancelling it after the turn must not kill the
 // process already handling the next queued prompt. The owner calls Close.
-func StartWorker(name string, args []string, dir string, hooks *hook.Manager) (*Conn, error) {
-	return start(context.Background(), name, args, dir, nil, nil, hooks)
+func StartWorker(name string, args []string, dir string, hooks *hook.Manager, files ...*os.File) (*Conn, error) {
+	return start(context.Background(), name, args, dir, nil, nil, hooks, files...)
 }
 
 // Start launches cmd and reads its stdout as the ACP stream. onUpdate receives
@@ -118,8 +120,9 @@ func Start(ctx context.Context, name string, args []string, dir string, onUpdate
 	return start(ctx, name, args, dir, onUpdate, onRequest, nil)
 }
 
-func start(ctx context.Context, name string, args []string, dir string, onUpdate func(Update), onRequest func(id json.RawMessage, m ServerRequest), hooks *hook.Manager) (*Conn, error) {
+func start(ctx context.Context, name string, args []string, dir string, onUpdate func(Update), onRequest func(id json.RawMessage, m ServerRequest), hooks *hook.Manager, files ...*os.File) (*Conn, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.ExtraFiles = files
 	if dir != "" {
 		cmd.Dir = dir
 	}
@@ -345,10 +348,20 @@ func (c *Conn) Initialize(ctx context.Context) error {
 	if c.hooks != nil {
 		caps["elicitation"] = map[string]any{"form": map[string]any{}}
 	}
-	_, err := c.Call(ctx, "initialize", map[string]any{
+	raw, err := c.Call(ctx, "initialize", map[string]any{
 		"protocolVersion":    1,
 		"clientCapabilities": caps,
 	})
+	var init struct {
+		Meta              struct{ Steering struct{ Supported bool } } `json:"_meta"`
+		AgentCapabilities struct {
+			Meta struct{ Antigravity struct{ AutoReview bool } } `json:"_meta"`
+		}
+	}
+	if err == nil && json.Unmarshal(raw, &init) == nil {
+		c.Steering = init.Meta.Steering.Supported
+		c.AutoReview = init.AgentCapabilities.Meta.Antigravity.AutoReview
+	}
 	return err
 }
 

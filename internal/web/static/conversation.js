@@ -224,14 +224,21 @@ function visibleMatch(block, term) {
 
 // The outline is derived from loaded user messages. Keep long histories
 // usable with a bounded number of rail marks and a scrollable full list.
-export function setupOutline(chat) {
+export function setupOutline(chat, openReview) {
   const nav = document.createElement('nav');
   nav.className = 'chat-outline';
   nav.setAttribute('aria-label', 'Conversation outline');
   nav.innerHTML = `<div class="outline-rail" aria-hidden="true"></div>
     <div id="outline-list" class="outline-list" hidden>
       <header>In this conversation <span></span></header>
+      <a class="conversation-export" href="/api/sessions/${encodeURIComponent(chat.dataset.sessionId)}/export.md" download>Export Markdown</a>
       <input type="search" class="outline-search" placeholder="Search loaded messages" aria-label="Search loaded messages">
+      <div class="outline-scopes">
+        <button type="button" data-scope="messages">Search all</button>
+        <button type="button" data-scope="plan">Plan</button>
+        <button type="button" data-scope="files">Files</button>
+        <button type="button" data-scope="failures">Failures</button>
+      </div>
       <button type="button" class="outline-earlier">Load earlier messages</button>
       <div class="outline-links"></div>
       <div class="outline-links outline-hits" hidden></div>
@@ -325,6 +332,12 @@ export function setupOutline(chat) {
     hits.replaceChildren(...(results.length ? results : ['No matching messages']));
   }
   search.oninput = filter;
+  for (const b of nav.querySelectorAll('[data-scope]')) {
+    b.onclick = () => {
+      show(false);
+      openReview(b.dataset.scope, b.dataset.scope === 'messages' ? search.value : '');
+    };
+  }
   function jump(index, target = prompts[index], term) {
     if (!target || !chat.contains(target)) return;
     show(false);

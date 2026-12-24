@@ -22,13 +22,14 @@ import (
 // Event is one line of a session jsonl. Common fields are extracted; the full
 // raw payload is retained for type-specific decoding by callers.
 type Event struct {
-	Type      string          `json:"type"`
-	Subtype   string          `json:"subtype,omitempty"` // e.g. "turn_duration" on type=system
-	SessionID string          `json:"sessionId,omitempty"`
-	Timestamp time.Time       `json:"timestamp,omitempty"`
-	Cwd       string          `json:"cwd,omitempty"`
-	UUID      string          `json:"uuid,omitempty"`
-	Message   json.RawMessage `json:"message,omitempty"`
+	TurnUsage *core.TokenUsage `json:"turn_usage,omitempty"`
+	Type      string           `json:"type"`
+	Subtype   string           `json:"subtype,omitempty"` // e.g. "turn_duration" on type=system
+	SessionID string           `json:"sessionId,omitempty"`
+	Timestamp time.Time        `json:"timestamp,omitempty"`
+	Cwd       string           `json:"cwd,omitempty"`
+	UUID      string           `json:"uuid,omitempty"`
+	Message   json.RawMessage  `json:"message,omitempty"`
 
 	// ToolUseResult is a line-level sibling of Message that Claude Code attaches
 	// to tool_result events. It carries the rich payload — Edit/Write diff
@@ -363,6 +364,10 @@ func (a *Assembler) Feed(ev Event) (completed []Turn, part *TurnPart) {
 }
 
 func (a *Assembler) feed(ev Event) (completed []Turn, parts []*TurnPart) {
+	if ev.Type == "system" && ev.Subtype == "agy-usage" && a.cur != nil && ev.TurnUsage != nil {
+		a.cur.Usage = ev.TurnUsage
+		return nil, nil
+	}
 	if ev.Type == "system" && ev.Subtype == "compact_boundary" {
 		if t := a.Flush(); t != nil {
 			completed = append(completed, *t)

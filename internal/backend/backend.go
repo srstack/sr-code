@@ -26,6 +26,7 @@ const (
 	EventError          = "error"
 	EventPartDelta      = "part.delta"
 	EventTurnStatus     = "turn.status"
+	EventPlan           = "turn.plan"
 	EventRuntime        = "session.runtime"
 	EventTurnUser       = "turn.user"
 	EventPart           = "part"
@@ -47,8 +48,10 @@ type PartDeltaPayload struct {
 }
 
 type TurnStatusPayload struct {
-	Status  string `json:"status"`
-	Message string `json:"message,omitempty"`
+	Status     string `json:"status"`
+	Until      int64  `json:"until,omitempty"`
+	Background int    `json:"background,omitempty"`
+	Message    string `json:"message,omitempty"`
 }
 
 // Only user-facing text belongs in part.delta. Reasoning streams carry a
@@ -67,7 +70,7 @@ func ThinkingStatus() Event {
 func IsControlEvent(t string) bool {
 	switch t {
 	case EventProcessStarted, EventProcessExit, EventError, EventPartDelta,
-		EventTurnStatus, EventRuntime, EventPart, EventTurnUser:
+		EventTurnStatus, EventRuntime, EventPart, EventTurnUser, EventPlan:
 		return true
 	default:
 		return false
@@ -97,9 +100,10 @@ type Transcript interface {
 
 // StartRequest describes the first turn of a new backend session.
 type StartRequest struct {
-	Cwd    string
-	Prompt string
-	Model  string
+	AutoReview bool
+	Cwd        string
+	Prompt     string
+	Model      string
 
 	// OnSessionID runs synchronously once the backend assigns an ID, before
 	// submitting the first prompt. The first tool can request permission
@@ -167,4 +171,9 @@ type Backend struct {
 	// sessions can be sent to, but it is never offered as a new-session
 	// choice and explicit creation is rejected.
 	NoCreate bool
+}
+
+func Progress(s TurnStatusPayload) Event {
+	raw, _ := json.Marshal(s)
+	return Event{Type: EventTurnStatus, Raw: raw}
 }

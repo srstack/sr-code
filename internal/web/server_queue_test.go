@@ -77,6 +77,43 @@ func TestSessionQueueSnapshotWithoutEventStream(t *testing.T) {
 			}
 		}
 	}
+	// Simulate a lost POST response and an identical retry. Only one
+	// additional message may enter the queue, even with a second client.
+	for i := 0; i < 2; i++ {
+		req := httptest.NewRequest("POST", "/send", strings.NewReader(`{"request_id":"r","text":"once"}`))
+		req.SetPathValue("id", "codex")
+		rec := httptest.NewRecorder()
+		s.handleSend(rec, req)
+		if rec.Code != 202 {
+			t.Fatal(rec.Body)
+		}
+	}
+	conflict := httptest.NewRequest("POST", "/send", strings.NewReader(`{"request_id":"r","text":"different"}`))
+	conflict.SetPathValue("id", "codex")
+	rejected := httptest.NewRecorder()
+	s.handleSend(rejected, conflict)
+	if rejected.Code != http.StatusConflict {
+		t.Fatal("reused receipt ID accepted for different message")
+	}
+	if q := r.SendState("codex").Queue; len(q) != 2 || q[1].Text != "once" {
+		t.Fatal(q)
+	} else if err := r.RemoveQueued("codex", q[1].ID); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("GET", "/receipt", nil)
+	req.SetPathValue("id", "codex")
+	req.SetPathValue("request", "r")
+	receipt := httptest.NewRecorder()
+	s.handleReceipt(receipt, req)
+	if receipt.Code != 202 || !strings.Contains(receipt.Body.String(), `"queued":true`) {
+		t.Fatal(receipt.Body)
+	}
+	req.SetPathValue("id", "agy")
+	receipt = httptest.NewRecorder()
+	s.handleReceipt(receipt, req)
+	if receipt.Code != 404 {
+		t.Fatal("cross-session receipt")
+	}
 	list := httptest.NewRecorder()
 	s.handleListSessions(list, httptest.NewRequest(http.MethodGet, "/api/sessions", nil))
 	if list.Code != http.StatusOK || strings.Contains(list.Body.String(), "send_state") {
@@ -90,6 +127,15 @@ func TestSessionQueueSnapshotWithoutEventStream(t *testing.T) {
 		var sess sessionDTO
 		if err := json.Unmarshal(rec.Body.Bytes(), &sess); err != nil {
 			t.Fatal(err)
+		}
+		// Search only the recorded conversation, never in-flight or queued prompts.
+		review := httptest.NewRequest("POST", "/api/sessions/"+id+"/review", strings.NewReader(`{"scope":"messages"}`))
+		review.SetPathValue("id", id)
+		response := httptest.NewRecorder()
+		s.handleReview(response, review)
+		var page reviewPage
+		if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &page) != nil || page.Count != 1 || len(page.Items) != 1 || page.Items[0].Text != "seed" || page.Items[0].Fork != "" {
+			t.Fatalf("%s: invalid review while busy: %s", id, response.Body)
 		}
 		state := sess.SendState
 		if rec.Header().Get("Cache-Control") != "no-store" || sess.Backend != id || state == nil || state.ActivePrompt != "active-"+id || len(state.Queue) != 1 || state.Queue[0].Text != "pending-"+id {
