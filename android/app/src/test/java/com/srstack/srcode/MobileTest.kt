@@ -8,11 +8,11 @@ class MobileTest {
         unreadAt = "stamp", model = "Gemini")
 
     @Test fun composerStopsOnlyTheIdentifiedTurnWithoutADraft() {
-        val running = session.copy(status = "running", activeTurn = "turn-1")
+        val running = session.copy(status = "running", delivery = Delivery(active = "turn-1"))
         assertEquals("turn-1", stopTarget(running, hasDraft = false, sending = false))
         assertNull(stopTarget(running, hasDraft = true, sending = false))
         assertNull(stopTarget(running, hasDraft = false, sending = true))
-        assertNull(stopTarget(running.copy(activeTurn = ""), false, false))
+        assertNull(stopTarget(running.copy(delivery = Delivery()), false, false))
         assertNull(stopTarget(running.copy(pending = true), false, false))
         assertNull(stopTarget(running.copy(readOnly = true), false, false))
         assertNull(stopTarget(session, false, false))
